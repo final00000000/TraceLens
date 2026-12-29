@@ -121,19 +121,51 @@ pub struct PluginManifest {
     pub capabilities: Vec<PluginCapability>,
 }
 
+const MAX_PLUGIN_ID_BYTES: usize = 128;
+const RESERVED_WINDOWS_DEVICE_NAMES: [&str; 22] = [
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+/// Validates that a plugin ID is a single, safe, Windows-compatible path
+/// component. IDs are used as directory names inside the private package
+/// store, so empty names, dot aliases, separators, drive or UNC prefixes,
+/// control characters, trailing dots, and reserved device names are rejected.
+pub fn validate_plugin_id(plugin_id: &str) -> Result<(), String> {
+    if plugin_id.is_empty() || plugin_id.len() > MAX_PLUGIN_ID_BYTES {
+        return Err("plugin_id must be 1-128 bytes".into());
+    }
+    if !plugin_id.bytes().all(|byte| {
+        byte.is_ascii_lowercase()
+            || byte.is_ascii_digit()
+            || byte == b'.'
+            || byte == b'_'
+            || byte == b'-'
+    }) {
+        return Err(
+            "plugin_id must be lowercase ASCII letters, digits, '.', '_' or '-' only".into(),
+        );
+    }
+    if plugin_id == "." || plugin_id == ".." || plugin_id.contains("..") {
+        return Err("plugin_id must not contain dot-only path segments".into());
+    }
+    if plugin_id.starts_with('.') || plugin_id.ends_with('.') {
+        return Err("plugin_id must not start or end with '.'".into());
+    }
+    if plugin_id.eq_ignore_ascii_case("state.json") {
+        return Err("plugin_id must not collide with the package store state file".into());
+    }
+    let stem = plugin_id.split('.').next().unwrap_or(plugin_id);
+    if RESERVED_WINDOWS_DEVICE_NAMES.contains(&stem) {
+        return Err("plugin_id must not use a reserved Windows device name".into());
+    }
+    Ok(())
+}
+
 impl PluginManifest {
     /// Checks metadata that is independent from the module bytes.
     pub fn validate(&self) -> Result<(), PluginError> {
-        if self.plugin_id.is_empty()
-            || self.plugin_id.len() > 128
-            || !self.plugin_id.bytes().all(|byte| {
-                byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"._-".contains(&byte)
-            })
-        {
-            return Err(PluginError::InvalidManifest(
-                "plugin_id must be 1-128 lowercase ASCII letters, digits, '.', '_' or '-'".into(),
-            ));
-        }
+        validate_plugin_id(&self.plugin_id).map_err(PluginError::InvalidManifest)?;
         if self.name.trim().is_empty() || self.name.len() > 256 {
             return Err(PluginError::InvalidManifest(
                 "name must be non-empty and at most 256 bytes".into(),
@@ -443,6 +475,13 @@ struct RegisteredPlugin {
     manifest: PluginManifest,
     module: Module,
     enabled: bool,
+    /// Effective ceilings for the module: the smaller of the host runtime
+    /// limit, any package-declared request, and the module's own memory
+    /// maximum. A package can lower its budget but never raise the host's.
+    max_memory_bytes: usize,
+    max_input_bytes: usize,
+    max_output_bytes: usize,
+    fuel_per_invocation: u64,
 }
 
 /// In-process registry for validated, sandboxed WebAssembly plugins.
@@ -479,6 +518,18 @@ impl PluginRegistry {
         &mut self,
         manifest: PluginManifest,
         module_bytes: &[u8],
+    ) -> Result<(), PluginError> {
+        self.register_with_package_limits(manifest, module_bytes, None)
+    }
+
+    /// Registers a plugin while honoring package-declared resource limits as
+    /// upper bounds. Each effective limit is the smaller of the declared
+    /// value and the host runtime configuration.
+    pub fn register_with_package_limits(
+        &mut self,
+        manifest: PluginManifest,
+        module_bytes: &[u8],
+        limits: Option<&PluginPackageLimits>,
     ) -> Result<(), PluginError> {
         manifest.validate()?;
         if self.plugins.contains_key(&manifest.plugin_id) {
@@ -531,19 +582,55 @@ impl PluginRegistry {
         if memory_type.is_64() {
             return Err(PluginError::InvalidExport("memory (must be memory32)"));
         }
+        let requested_memory = limits
+            .map(|limits| limits.max_memory_bytes.min(self.config.max_memory_bytes))
+            .unwrap_or(self.config.max_memory_bytes);
+        // Wasm memory grows only in whole pages; floor the declared budget so
+        // StoreLimits and ensure_memory_size agree on the usable ceiling.
+        let requested_memory = (requested_memory / WASM_PAGE_BYTES) * WASM_PAGE_BYTES;
+        if requested_memory < WASM_PAGE_BYTES {
+            return Err(PluginError::ResourceLimit(
+                "plugin memory budget must allow at least one Wasm page".into(),
+            ));
+        }
         let initial_memory_bytes = usize::try_from(memory_type.minimum())
             .ok()
             .and_then(|pages| pages.checked_mul(WASM_PAGE_BYTES))
             .ok_or(PluginError::InitialMemoryTooLarge {
                 actual: usize::MAX,
-                maximum: self.config.max_memory_bytes,
+                maximum: requested_memory,
             })?;
-        if initial_memory_bytes > self.config.max_memory_bytes {
+        if initial_memory_bytes > requested_memory {
             return Err(PluginError::InitialMemoryTooLarge {
                 actual: initial_memory_bytes,
-                maximum: self.config.max_memory_bytes,
+                maximum: requested_memory,
             });
         }
+        let max_memory_bytes = match memory_type.maximum() {
+            Some(pages) => usize::try_from(pages.saturating_mul(WASM_PAGE_BYTES as u64))
+                .unwrap_or(usize::MAX)
+                .min(requested_memory),
+            None => requested_memory,
+        };
+        if max_memory_bytes < initial_memory_bytes {
+            return Err(PluginError::InitialMemoryTooLarge {
+                actual: initial_memory_bytes,
+                maximum: max_memory_bytes,
+            });
+        }
+        let max_input_bytes = limits
+            .map(|limits| limits.max_input_bytes.min(self.config.max_input_bytes))
+            .unwrap_or(self.config.max_input_bytes);
+        let max_output_bytes = limits
+            .map(|limits| limits.max_output_bytes.min(self.config.max_output_bytes))
+            .unwrap_or(self.config.max_output_bytes);
+        let fuel_per_invocation = limits
+            .map(|limits| {
+                limits
+                    .fuel_per_invocation
+                    .min(self.config.fuel_per_invocation)
+            })
+            .unwrap_or(self.config.fuel_per_invocation);
 
         self.plugins.insert(
             manifest.plugin_id.clone(),
@@ -551,15 +638,24 @@ impl PluginRegistry {
                 manifest,
                 module,
                 enabled: false,
+                max_memory_bytes,
+                max_input_bytes,
+                max_output_bytes,
+                fuel_per_invocation,
             },
         );
         Ok(())
     }
 
     /// Loads exactly the two caller-selected files and registers them as one
-    /// plugin package. No directory enumeration or background discovery is
-    /// performed. Both files are size-checked before allocation and read with
-    /// a one-byte-over-limit cap to handle concurrent file growth.
+    /// plugin. Both flat [`PluginManifest`] files and full P18 package
+    /// manifests are accepted. Package manifests are verified for digest,
+    /// signature, and the default trust policy before registration; flat
+    /// manifests retain the pre-P18 validation behavior.
+    ///
+    /// No directory enumeration or background discovery is performed. Both
+    /// files are size-checked before allocation and read with a one-byte-over
+    /// limit cap to handle concurrent file growth.
     pub fn register_package(
         &mut self,
         manifest_path: impl AsRef<Path>,
@@ -568,6 +664,30 @@ impl PluginRegistry {
         let manifest_path = manifest_path.as_ref();
         let manifest_bytes =
             read_bounded_file(manifest_path, self.config.max_manifest_bytes, "manifest")?;
+
+        // Full package manifests carry author/digest/signature fields. Try
+        // them first so installed examples and packages are verified with the
+        // package trust policy instead of being rejected as unknown fields.
+        if let Ok(package_manifest) =
+            serde_json::from_slice::<PluginPackageManifest>(&manifest_bytes)
+        {
+            let module_bytes =
+                read_bounded_file(module_path.as_ref(), self.config.max_module_bytes, "module")?;
+            package::verify_package(
+                &package_manifest,
+                &module_bytes,
+                &PluginInstallPolicy::default(),
+            )
+            .map_err(|error| {
+                PluginError::InvalidManifest(format!("package validation failed: {error}"))
+            })?;
+            return self.register_with_package_limits(
+                package_manifest.to_plugin_manifest(),
+                &module_bytes,
+                Some(&package_manifest.resource_limits),
+            );
+        }
+
         let manifest: PluginManifest = serde_json::from_slice(&manifest_bytes)
             .map_err(|error| PluginError::InvalidManifest(error.to_string()))?;
         manifest.validate()?;
@@ -575,6 +695,17 @@ impl PluginRegistry {
         let module_bytes =
             read_bounded_file(module_path.as_ref(), self.config.max_module_bytes, "module")?;
         self.register(manifest, &module_bytes)
+    }
+
+    /// Removes a registered plugin from the in-memory registry. Persisted
+    /// package state is managed separately by `PluginPackageManager`.
+    pub fn unregister(&mut self, plugin_id: &str) -> Option<PluginManifest> {
+        self.plugins.remove(plugin_id).map(|plugin| plugin.manifest)
+    }
+
+    /// Returns whether a plugin ID is currently registered in memory.
+    pub fn is_registered(&self, plugin_id: &str) -> bool {
+        self.plugins.contains_key(plugin_id)
     }
 
     /// Enables or disables one registered plugin.
@@ -686,19 +817,30 @@ impl PluginRegistry {
             });
         }
 
-        let input_bytes = serialize_bounded_input(input, self.config.max_input_bytes)?;
+        let input_bytes = serialize_bounded_input(input, plugin.max_input_bytes)?;
+        // Reserve as much output space as the module's effective memory
+        // ceiling can accommodate after the input. Modules or packages may
+        // declare a smaller maximum than the host budget (the official smoke
+        // packages declare 1 MiB total), so the guest capacity is clamped.
+        let available_output_bytes = plugin
+            .max_memory_bytes
+            .checked_sub(input_bytes.len())
+            .ok_or_else(|| {
+                PluginError::ResourceLimit("input exceeds plugin memory budget".into())
+            })?;
+        let output_capacity_bytes = plugin.max_output_bytes.min(available_output_bytes);
         let transfer_len = input_bytes
             .len()
-            .checked_add(self.config.max_output_bytes)
+            .checked_add(output_capacity_bytes)
             .ok_or_else(|| PluginError::ResourceLimit("input/output size overflow".into()))?;
-        if transfer_len > self.config.max_memory_bytes {
+        if transfer_len > self.config.max_memory_bytes || transfer_len > plugin.max_memory_bytes {
             return Err(PluginError::ResourceLimit(
                 "input and output buffers exceed the memory budget".into(),
             ));
         }
 
         let limits = StoreLimitsBuilder::new()
-            .memory_size(self.config.max_memory_bytes)
+            .memory_size(plugin.max_memory_bytes)
             .table_elements(self.config.max_table_elements)
             .instances(1)
             .tables(1)
@@ -708,7 +850,7 @@ impl PluginRegistry {
         let mut store = Store::new(&self.engine, limits);
         store.limiter(|limits| limits);
         store
-            .set_fuel(self.config.fuel_per_invocation)
+            .set_fuel(plugin.fuel_per_invocation)
             .map_err(wasmi_error)?;
 
         let linker = Linker::<StoreLimits>::new(&self.engine);
@@ -749,7 +891,7 @@ impl PluginRegistry {
                 actual: input_bytes.len(),
                 maximum: i32::MAX as usize,
             })?;
-        let output_capacity = i32::try_from(self.config.max_output_bytes).map_err(|_| {
+        let output_capacity = i32::try_from(output_capacity_bytes).map_err(|_| {
             PluginError::InvalidConfig("output limit must fit the 32-bit ABI".into())
         })?;
         let output_ptr = input_len;
@@ -760,10 +902,10 @@ impl PluginRegistry {
             return Err(PluginError::PluginRejected(output_len));
         }
         let output_len = output_len as usize;
-        if output_len > self.config.max_output_bytes {
+        if output_len > output_capacity_bytes {
             return Err(PluginError::OutputTooLarge {
                 actual: output_len,
-                maximum: self.config.max_output_bytes,
+                maximum: output_capacity_bytes,
             });
         }
         let mut output_bytes = vec![0; output_len];
