@@ -25,8 +25,8 @@ use windows::Win32::NetworkManagement::IpHelper::{
 use windows::Win32::System::Performance::{
     PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE,
     PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
-    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
-    PdhGetFormattedCounterValue, PdhOpenQueryW,
+    PDH_NO_DATA, PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData,
+    PdhGetFormattedCounterArrayW, PdhGetFormattedCounterValue, PdhOpenQueryW,
 };
 use windows::Win32::System::ProcessStatus::{
     EnumProcesses, GetPerformanceInfo, GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -123,7 +123,11 @@ impl PdhQuery {
     fn collect(&mut self) -> Result<bool, String> {
         // SAFETY: The query handle is owned by this object and remains open.
         let status = unsafe { PdhCollectQueryData(self.handle) };
-        if status != 0 {
+        // PDH_NO_DATA means no registered counter produced data for this interval
+        // (for example when every counter in the query failed to register). It is
+        // not a runtime failure: per-counter registration status is reported by
+        // read_single/read_array so unsupported capabilities remain distinguishable.
+        if status != 0 && status != PDH_NO_DATA {
             return Err(format!(
                 "PdhCollectQueryData failed with status 0x{status:08X}"
             ));
@@ -133,13 +137,24 @@ impl PdhQuery {
         Ok(first)
     }
 
+    fn registration_error(&self, path: &str) -> Result<(), PdhReadError> {
+        let binding = self
+            .counters
+            .get(path)
+            .ok_or(PdhReadError::MissingCounter)?;
+        if binding.add_status != 0 {
+            return Err(PdhReadError::CounterRegistration(binding.add_status));
+        }
+        Ok(())
+    }
+
     fn read_single(&self, path: &str) -> Result<f64, PdhReadError> {
         let binding = self
             .counters
             .get(path)
             .ok_or(PdhReadError::MissingCounter)?;
         if binding.add_status != 0 {
-            return Err(PdhReadError::CounterUnavailable(binding.add_status));
+            return Err(PdhReadError::CounterRegistration(binding.add_status));
         }
         let mut formatted = PDH_FMT_COUNTERVALUE::default();
         // SAFETY: PDH writes one formatted counter value to the initialized
@@ -148,7 +163,7 @@ impl PdhQuery {
             PdhGetFormattedCounterValue(binding.handle, PDH_FMT_DOUBLE, None, &mut formatted)
         };
         if status != 0 {
-            return Err(PdhReadError::CounterUnavailable(status));
+            return Err(read_status_error(status));
         }
         formatted_value(formatted)
     }
@@ -159,7 +174,7 @@ impl PdhQuery {
             .get(path)
             .ok_or(PdhReadError::MissingCounter)?;
         if binding.add_status != 0 {
-            return Err(PdhReadError::CounterUnavailable(binding.add_status));
+            return Err(PdhReadError::CounterRegistration(binding.add_status));
         }
         let format = PDH_FMT_DOUBLE;
         let mut buffer_size = 0_u32;
@@ -176,7 +191,7 @@ impl PdhQuery {
             )
         };
         if sizing_status != PDH_MORE_DATA && sizing_status != 0 {
-            return Err(PdhReadError::CounterUnavailable(sizing_status));
+            return Err(read_status_error(sizing_status));
         }
         if item_count == 0 || buffer_size == 0 {
             return Ok(Vec::new());
@@ -198,7 +213,7 @@ impl PdhQuery {
             )
         };
         if read_status != 0 {
-            return Err(PdhReadError::CounterUnavailable(read_status));
+            return Err(read_status_error(read_status));
         }
         let items = unsafe {
             slice::from_raw_parts(
@@ -231,7 +246,12 @@ impl Drop for PdhQuery {
 #[derive(Debug, Clone, Copy)]
 enum PdhReadError {
     MissingCounter,
-    CounterUnavailable(u32),
+    /// PdhAddEnglishCounterW rejected this counter path (usually a missing object).
+    CounterRegistration(u32),
+    /// A PDH read/format call failed after the counter was registered.
+    CounterRead(u32),
+    /// The formatted value carried a non-valid CStatus (for example no instance).
+    ValueStatus(u32),
     BadValue,
 }
 
@@ -241,17 +261,44 @@ impl std::fmt::Display for PdhReadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::MissingCounter => f.write_str("counter was not registered"),
-            Self::CounterUnavailable(status) => {
-                write!(f, "PDH counter is unavailable (0x{status:08X})")
+            Self::CounterRegistration(status) => {
+                write!(f, "PDH counter could not be registered (0x{status:08X})")
+            }
+            Self::CounterRead(status) => {
+                write!(f, "PDH counter read failed (0x{status:08X})")
+            }
+            Self::ValueStatus(status) => {
+                write!(f, "PDH counter returned status 0x{status:08X}")
             }
             Self::BadValue => f.write_str("PDH returned a non-finite or negative value"),
         }
     }
 }
 
+fn read_status_error(status: u32) -> PdhReadError {
+    if status == PDH_NO_DATA {
+        PdhReadError::ValueStatus(status)
+    } else {
+        PdhReadError::CounterRead(status)
+    }
+}
+
+/// Only registration failures mean the counter object/counter is unsupported.
+/// Runtime read failures remain Failed and transient value failures remain NoData,
+/// matching the capability semantics used by `append_pdh_single`.
+fn pdh_error_status(error: &PdhReadError) -> CollectionStatus {
+    match error {
+        PdhReadError::MissingCounter | PdhReadError::CounterRegistration(_) => {
+            CollectionStatus::Unsupported
+        }
+        PdhReadError::CounterRead(_) => CollectionStatus::Failed,
+        PdhReadError::ValueStatus(_) | PdhReadError::BadValue => CollectionStatus::NoData,
+    }
+}
+
 fn formatted_value(value: PDH_FMT_COUNTERVALUE) -> Result<f64, PdhReadError> {
     if value.CStatus != PDH_CSTATUS_VALID_DATA && value.CStatus != PDH_CSTATUS_NEW_DATA {
-        return Err(PdhReadError::CounterUnavailable(value.CStatus));
+        return Err(PdhReadError::ValueStatus(value.CStatus));
     }
     // SAFETY: PDH_FMT_DOUBLE was requested for this value, so the active union
     // member is `doubleValue`.
@@ -552,27 +599,16 @@ impl WindowsMetricSource {
                             first,
                         );
                     }
-                    if first {
-                        samples.push(unavailable(
-                            timestamp,
-                            MetricType::ContextSwitchesPerSecond,
-                            CollectionStatus::FirstSample,
-                            "PDH System Context Switches/sec",
-                            None,
-                            None,
-                            Some("PDH requires a second sample for rate counters".to_owned()),
-                        ));
-                    } else {
-                        append_pdh_single(
-                            &mut samples,
-                            query,
-                            CPU_COUNTERS[2],
-                            MetricType::ContextSwitchesPerSecond,
-                            "PDH System Context Switches/sec",
-                            timestamp,
-                            1.0,
-                        );
-                    }
+                    append_pdh_single(
+                        &mut samples,
+                        query,
+                        CPU_COUNTERS[2],
+                        MetricType::ContextSwitchesPerSecond,
+                        "PDH System Context Switches/sec",
+                        timestamp,
+                        first,
+                        1.0,
+                    );
                 }
                 Err(error) => {
                     for metric_type in [
@@ -1143,6 +1179,11 @@ impl WindowsMetricSource {
                     None,
                 ));
                 for (process_id, count) in process_counts {
+                    // PID 0 rows are kernel/unowned TIME_WAIT and listener sockets;
+                    // they are included in the all-process total but are not a process.
+                    if process_id == 0 {
+                        continue;
+                    }
                     let identity = process_identity(process_id).ok();
                     samples.push(available(
                         timestamp,
@@ -1328,7 +1369,7 @@ const DISK_MAPPING: [PdhArrayMapping; 12] = [
     },
 ];
 
-const DISK_METRIC_TYPES: [MetricType; 10] = [
+const DISK_METRIC_TYPES: [MetricType; 8] = [
     MetricType::DiskReadBytesPerSecond,
     MetricType::DiskWriteBytesPerSecond,
     MetricType::DiskReadOperationsPerSecond,
@@ -1337,8 +1378,6 @@ const DISK_METRIC_TYPES: [MetricType; 10] = [
     MetricType::DiskAverageWriteResponseMilliseconds,
     MetricType::DiskQueueLength,
     MetricType::DiskActivePercent,
-    MetricType::ProcessIoReadBytesPerSecond,
-    MetricType::ProcessIoWriteBytesPerSecond,
 ];
 
 const GPU_MAPPING: [PdhArrayMapping; 5] = [
@@ -1399,6 +1438,18 @@ fn append_pdh_array(
         scope_prefix,
         multiplier,
     } = mapping;
+    if let Err(error) = query.registration_error(path) {
+        samples.push(unavailable(
+            timestamp,
+            metric_type,
+            pdh_error_status(&error),
+            source,
+            Some(scope_prefix.to_owned()),
+            None,
+            Some(error.to_string()),
+        ));
+        return;
+    }
     if first {
         samples.push(unavailable(
             timestamp,
@@ -1447,7 +1498,7 @@ fn append_pdh_array(
                     Err(error) => samples.push(unavailable(
                         timestamp,
                         metric_type,
-                        CollectionStatus::NoData,
+                        pdh_error_status(&error),
                         source,
                         Some(scope),
                         process_instance_id,
@@ -1456,19 +1507,10 @@ fn append_pdh_array(
                 }
             }
         }
-        Err(PdhReadError::MissingCounter) => samples.push(unavailable(
-            timestamp,
-            metric_type,
-            CollectionStatus::Unsupported,
-            source,
-            Some(scope_prefix.to_owned()),
-            None,
-            Some("counter could not be registered by PDH".to_owned()),
-        )),
         Err(error) => samples.push(unavailable(
             timestamp,
             metric_type,
-            CollectionStatus::Unsupported,
+            pdh_error_status(&error),
             source,
             Some(scope_prefix.to_owned()),
             None,
@@ -1477,6 +1519,7 @@ fn append_pdh_array(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_pdh_single(
     samples: &mut Vec<MetricSample>,
     query: &PdhQuery,
@@ -1484,8 +1527,33 @@ fn append_pdh_single(
     metric_type: MetricType,
     source: &str,
     timestamp: SystemTime,
+    first: bool,
     multiplier: f64,
 ) {
+    if let Err(error) = query.registration_error(path) {
+        samples.push(unavailable(
+            timestamp,
+            metric_type,
+            pdh_error_status(&error),
+            source,
+            None,
+            None,
+            Some(error.to_string()),
+        ));
+        return;
+    }
+    if first {
+        samples.push(unavailable(
+            timestamp,
+            metric_type,
+            CollectionStatus::FirstSample,
+            source,
+            None,
+            None,
+            Some("PDH requires a second sample for rate counters".to_owned()),
+        ));
+        return;
+    }
     match query.read_single(path) {
         Ok(value) => samples.push(available(
             timestamp,
@@ -1495,19 +1563,10 @@ fn append_pdh_single(
             None,
             None,
         )),
-        Err(PdhReadError::MissingCounter) => samples.push(unavailable(
-            timestamp,
-            metric_type,
-            CollectionStatus::Unsupported,
-            source,
-            None,
-            None,
-            Some("counter could not be registered by PDH".to_owned()),
-        )),
         Err(error) => samples.push(unavailable(
             timestamp,
             metric_type,
-            CollectionStatus::NoData,
+            pdh_error_status(&error),
             source,
             None,
             None,
@@ -1965,10 +2024,14 @@ fn windows_error(error: windows::core::Error) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{ProcessCpuBaseline, cpu_baseline_for_identity, process_id_from_gpu_instance};
+    use super::{
+        DISK_METRIC_TYPES, PdhArrayMapping, PdhQuery, PdhReadError, ProcessCpuBaseline,
+        append_pdh_array, append_pdh_single, cpu_baseline_for_identity, pdh_error_status,
+        process_id_from_gpu_instance, read_status_error,
+    };
     use std::collections::HashMap;
-    use std::time::Instant;
-    use tracelens_metrics::ProcessInstanceId;
+    use std::time::{Instant, SystemTime};
+    use tracelens_metrics::{CollectionStatus, MetricType, ProcessInstanceId};
 
     #[test]
     fn process_cpu_baseline_is_not_reused_after_pid_reuse() {
@@ -2004,5 +2067,98 @@ mod tests {
         );
         assert_eq!(process_id_from_gpu_instance("engtype_3"), None);
         assert_eq!(process_id_from_gpu_instance("pid_x_luid_0x1"), None);
+    }
+
+    #[test]
+    fn pdh_errors_map_registration_to_unsupported_and_runtime_failures_to_failure_or_nodata() {
+        assert_eq!(
+            pdh_error_status(&PdhReadError::MissingCounter),
+            CollectionStatus::Unsupported
+        );
+        assert_eq!(
+            pdh_error_status(&PdhReadError::CounterRegistration(0xC000_0BB8)),
+            CollectionStatus::Unsupported
+        );
+        assert_eq!(
+            pdh_error_status(&PdhReadError::CounterRead(0xC000_0BBC)),
+            CollectionStatus::Failed
+        );
+        assert_eq!(
+            pdh_error_status(&PdhReadError::ValueStatus(0xC000_0BFA)),
+            CollectionStatus::NoData
+        );
+        assert_eq!(
+            pdh_error_status(&PdhReadError::BadValue),
+            CollectionStatus::NoData
+        );
+        assert_eq!(
+            pdh_error_status(&read_status_error(0x8000_07D5)),
+            CollectionStatus::NoData
+        );
+        assert_eq!(
+            pdh_error_status(&read_status_error(0xC000_0BBC)),
+            CollectionStatus::Failed
+        );
+    }
+
+    #[test]
+    fn query_with_missing_counter_collects_without_fatal_error_and_reports_unsupported_first() {
+        const MISSING_COUNTER: &str = r"\TraceLens Missing Object(*)\Missing Counter";
+        let mut query = PdhQuery::open(&[MISSING_COUNTER])
+            .expect("PdhOpenQueryW should succeed even when a counter object is missing");
+        let first = query
+            .collect()
+            .expect("PDH_NO_DATA must not turn collection into a hard failure");
+        assert!(first, "the first collect call should be a first sample");
+
+        let array_error = query
+            .read_array(MISSING_COUNTER)
+            .expect_err("missing counter must not return values");
+        assert!(matches!(array_error, PdhReadError::CounterRegistration(_)));
+        assert_eq!(
+            pdh_error_status(&array_error),
+            CollectionStatus::Unsupported
+        );
+
+        let mut samples = Vec::new();
+        append_pdh_array(
+            &mut samples,
+            &query,
+            PdhArrayMapping {
+                path: MISSING_COUNTER,
+                metric_type: MetricType::GpuEngineUtilizationPercent,
+                source: "test missing counter",
+                scope_prefix: "engine",
+                multiplier: 1.0,
+            },
+            SystemTime::UNIX_EPOCH,
+            true,
+        );
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].collection_status, CollectionStatus::Unsupported);
+
+        let mut single_samples = Vec::new();
+        append_pdh_single(
+            &mut single_samples,
+            &query,
+            MISSING_COUNTER,
+            MetricType::GpuEngineUtilizationPercent,
+            "test missing counter",
+            SystemTime::UNIX_EPOCH,
+            true,
+            1.0,
+        );
+        assert_eq!(single_samples.len(), 1);
+        assert_eq!(
+            single_samples[0].collection_status,
+            CollectionStatus::Unsupported
+        );
+    }
+
+    #[test]
+    fn disk_pdh_failure_fanout_excludes_process_io_metrics() {
+        assert!(!DISK_METRIC_TYPES.contains(&MetricType::ProcessIoReadBytesPerSecond));
+        assert!(!DISK_METRIC_TYPES.contains(&MetricType::ProcessIoWriteBytesPerSecond));
+        assert_eq!(DISK_METRIC_TYPES.len(), 8);
     }
 }

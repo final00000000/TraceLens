@@ -97,6 +97,8 @@ pub struct CpuProfilerStats {
     pub pending_key_collisions: u64,
     pub callback_disconnected_drops: u64,
     pub emitted_samples: u64,
+    /// Event callback invocations that panicked and were isolated locally.
+    pub callback_failures: u64,
     pub etw_loss: Option<EtwLossCounters>,
     pub etw_query_error: Option<String>,
 }
@@ -118,6 +120,30 @@ pub enum CpuProfilerError {
         cleanup_error: Option<String>,
     },
     Shutdown(String),
+    /// Shutdown reported a worker or ETW stop error, but the drained samples and
+    /// loss/counter metadata from the stopped session are still available.
+    ShutdownWithResult {
+        message: String,
+        result: Box<CpuProfilerStopResult>,
+    },
+}
+
+impl CpuProfilerError {
+    /// Final stats and drained samples preserved on a shutdown error, when available.
+    pub fn stop_result(&self) -> Option<&CpuProfilerStopResult> {
+        match self {
+            Self::ShutdownWithResult { result, .. } => Some(result),
+            _ => None,
+        }
+    }
+
+    /// Consume this error and return its preserved stop result, when available.
+    pub fn into_stop_result(self) -> Option<CpuProfilerStopResult> {
+        match self {
+            Self::ShutdownWithResult { result, .. } => Some(*result),
+            _ => None,
+        }
+    }
 }
 
 impl std::fmt::Display for CpuProfilerError {
@@ -131,13 +157,15 @@ impl std::fmt::Display for CpuProfilerError {
                 source,
                 cleanup_error,
             } => {
-                write!(f, "spawn CPU profile assembler: {source}")?;
+                write!(f, "spawn CPU profile worker: {source}")?;
                 if let Some(cleanup_error) = cleanup_error {
                     write!(f, "; ETW session cleanup also failed: {cleanup_error}")?;
                 }
                 Ok(())
             }
-            Self::Shutdown(message) => write!(f, "stop CPU profile ETW session: {message}"),
+            Self::Shutdown(message) | Self::ShutdownWithResult { message, .. } => {
+                write!(f, "stop CPU profile ETW session: {message}")
+            }
         }
     }
 }
@@ -147,7 +175,9 @@ impl std::error::Error for CpuProfilerError {
         match self {
             Self::Start(error) => Some(error),
             Self::WorkerSpawn { source, .. } => Some(source),
-            Self::InvalidConfiguration(_) | Self::Shutdown(_) => None,
+            Self::InvalidConfiguration(_) | Self::Shutdown(_) | Self::ShutdownWithResult { .. } => {
+                None
+            }
         }
     }
 }
@@ -165,6 +195,7 @@ struct SharedStats {
     pending_key_collisions: AtomicU64,
     callback_disconnected_drops: AtomicU64,
     emitted_samples: AtomicU64,
+    callback_panics: AtomicU64,
 }
 
 impl SharedStats {
@@ -181,6 +212,7 @@ impl SharedStats {
             pending_key_collisions: self.pending_key_collisions.load(Ordering::Relaxed),
             callback_disconnected_drops: self.callback_disconnected_drops.load(Ordering::Relaxed),
             emitted_samples: self.emitted_samples.load(Ordering::Relaxed),
+            callback_failures: self.callback_panics.load(Ordering::Relaxed),
             ..CpuProfilerStats::default()
         }
     }
@@ -235,47 +267,56 @@ impl EtwCpuProfiler {
         let pid_filter = config.process_id;
 
         let sample_sender = raw_sender.clone();
+        // `RawKernelTraceBuilder` only exposes `start_and_process`, so callbacks
+        // isolate their own panics (the raw builder has no panic-isolation option).
         let mut builder = KernelTrace::new_raw()
             .named(session_name.clone())
             .stop_if_exist(false)
             .enable_kernel(&kernel_providers::PROFILE_PROVIDER, move |event| {
-                if event.opcode() != SAMPLED_PROFILE_OPCODE {
-                    return;
-                }
-                callback_stats
-                    .sampled_profile_events
-                    .fetch_add(1, Ordering::Relaxed);
-                let Some((instruction_pointer, tid)) =
-                    decode_sampled_profile_payload(event.user_data(), event.pointer_size())
-                else {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if event.opcode() != SAMPLED_PROFILE_OPCODE {
+                        return;
+                    }
                     callback_stats
-                        .malformed_sample_events
+                        .sampled_profile_events
                         .fetch_add(1, Ordering::Relaxed);
-                    return;
-                };
-                let pid = (event.process_id() != u32::MAX).then_some(event.process_id());
-                if pid_filter.is_some_and(|wanted| pid != Some(wanted)) {
-                    return;
-                }
-                let raw = RawProfileRecord::Sample {
-                    timestamp: event.timestamp().ticks(),
-                    pid,
-                    tid,
-                    instruction_pointer,
-                };
-                if let Err(error) = sample_sender.try_send(raw) {
-                    match error {
-                        TrySendError::Full(_) => {
-                            callback_stats
-                                .callback_queue_drops
-                                .fetch_add(1, Ordering::Relaxed);
-                        }
-                        TrySendError::Disconnected(_) => {
-                            callback_stats
-                                .callback_disconnected_drops
-                                .fetch_add(1, Ordering::Relaxed);
+                    let Some((instruction_pointer, tid)) =
+                        decode_sampled_profile_payload(event.user_data(), event.pointer_size())
+                    else {
+                        callback_stats
+                            .malformed_sample_events
+                            .fetch_add(1, Ordering::Relaxed);
+                        return;
+                    };
+                    let pid = (event.process_id() != u32::MAX).then_some(event.process_id());
+                    if pid_filter.is_some_and(|wanted| pid != Some(wanted)) {
+                        return;
+                    }
+                    let raw = RawProfileRecord::Sample {
+                        timestamp: event.timestamp().ticks(),
+                        pid,
+                        tid,
+                        instruction_pointer,
+                    };
+                    if let Err(error) = sample_sender.try_send(raw) {
+                        match error {
+                            TrySendError::Full(_) => {
+                                callback_stats
+                                    .callback_queue_drops
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            TrySendError::Disconnected(_) => {
+                                callback_stats
+                                    .callback_disconnected_drops
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                     }
+                }));
+                if outcome.is_err() {
+                    callback_stats
+                        .callback_panics
+                        .fetch_add(1, Ordering::Relaxed);
                 }
             });
 
@@ -284,48 +325,53 @@ impl EtwCpuProfiler {
             let stack_sender = raw_sender.clone();
             builder = builder
                 .enable_guid(STACK_WALK_PROVIDER, move |event| {
-                    if event.opcode() != STACK_WALK_OPCODE {
-                        return;
-                    }
-                    stack_stats
-                        .stack_walk_events
-                        .fetch_add(1, Ordering::Relaxed);
-                    match parse_stack_walk_payload(
-                        event.user_data(),
-                        event.pointer_size(),
-                        max_depth,
-                    ) {
-                        Ok(stack) => {
-                            if pid_filter.is_some_and(|wanted| stack.pid != wanted) {
-                                return;
-                            }
-                            let raw = RawProfileRecord::Stack {
-                                timestamp: stack.timestamp_ticks,
-                                pid: stack.pid,
-                                tid: stack.tid,
-                                addresses: stack.addresses,
-                                status: stack.status,
-                            };
-                            if let Err(error) = stack_sender.try_send(raw) {
-                                match error {
-                                    TrySendError::Full(_) => {
-                                        stack_stats
-                                            .callback_queue_drops
-                                            .fetch_add(1, Ordering::Relaxed);
-                                    }
-                                    TrySendError::Disconnected(_) => {
-                                        stack_stats
-                                            .callback_disconnected_drops
-                                            .fetch_add(1, Ordering::Relaxed);
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if event.opcode() != STACK_WALK_OPCODE {
+                            return;
+                        }
+                        stack_stats
+                            .stack_walk_events
+                            .fetch_add(1, Ordering::Relaxed);
+                        match parse_stack_walk_payload(
+                            event.user_data(),
+                            event.pointer_size(),
+                            max_depth,
+                        ) {
+                            Ok(stack) => {
+                                if pid_filter.is_some_and(|wanted| stack.pid != wanted) {
+                                    return;
+                                }
+                                let raw = RawProfileRecord::Stack {
+                                    timestamp: stack.timestamp_ticks,
+                                    pid: stack.pid,
+                                    tid: stack.tid,
+                                    addresses: stack.addresses,
+                                    status: stack.status,
+                                };
+                                if let Err(error) = stack_sender.try_send(raw) {
+                                    match error {
+                                        TrySendError::Full(_) => {
+                                            stack_stats
+                                                .callback_queue_drops
+                                                .fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        TrySendError::Disconnected(_) => {
+                                            stack_stats
+                                                .callback_disconnected_drops
+                                                .fetch_add(1, Ordering::Relaxed);
+                                        }
                                     }
                                 }
                             }
+                            Err(_) => {
+                                stack_stats
+                                    .malformed_stack_events
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
                         }
-                        Err(_) => {
-                            stack_stats
-                                .malformed_stack_events
-                                .fetch_add(1, Ordering::Relaxed);
-                        }
+                    }));
+                    if outcome.is_err() {
+                        stack_stats.callback_panics.fetch_add(1, Ordering::Relaxed);
                     }
                 })
                 .stack_tracing(vec![KernelStackEvent::new(
@@ -334,6 +380,9 @@ impl EtwCpuProfiler {
                 )]);
         }
 
+        // The pinned ferrisetw raw kernel builder exposes only `start_and_process`
+        // (no `start`/`process_from_handle`), so ProcessTrace runs on an internal
+        // background thread. Callback panics are isolated above.
         let trace = builder
             .start_and_process()
             .map_err(CpuProfilerError::Start)?;
@@ -393,26 +442,36 @@ impl EtwCpuProfiler {
         if let Some(Err(error)) = trace_result {
             errors.push(error.to_string());
         }
-        if let Some(worker) = self.assembler.take()
-            && worker.join().is_err()
-        {
-            errors.push("sample assembler thread panicked".to_owned());
+        if let Some(worker) = self.assembler.take() {
+            match worker.join() {
+                Ok(()) => {}
+                Err(payload) => errors.push(format!(
+                    "sample assembler thread panicked: {}",
+                    panic_payload(payload)
+                )),
+            }
         }
         self.stopped = true;
+
         let mut result = self.stats.snapshot();
         result.etw_loss = loss;
         result.etw_query_error = loss_error;
+        // Always drain accepted output so a shutdown error does not discard samples.
+        let mut queued_samples = Vec::new();
+        while let Ok(sample) = self.output.try_recv() {
+            queued_samples.push(sample);
+        }
+        let stop_result = CpuProfilerStopResult {
+            stats: result,
+            queued_samples,
+        };
         if errors.is_empty() {
-            let mut queued_samples = Vec::new();
-            while let Ok(sample) = self.output.try_recv() {
-                queued_samples.push(sample);
-            }
-            Ok(CpuProfilerStopResult {
-                stats: result,
-                queued_samples,
-            })
+            Ok(stop_result)
         } else {
-            Err(CpuProfilerError::Shutdown(errors.join("; ")))
+            Err(CpuProfilerError::ShutdownWithResult {
+                message: errors.join("; "),
+                result: Box::new(stop_result),
+            })
         }
     }
 }
@@ -428,6 +487,16 @@ impl Drop for EtwCpuProfiler {
         if let Some(worker) = self.assembler.take() {
             let _ = worker.join();
         }
+    }
+}
+
+fn panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "non-string panic payload".to_owned()
     }
 }
 
@@ -790,6 +859,79 @@ mod tests {
     }
 
     #[test]
+    fn assemble_records_flushes_unmatched_samples_on_disconnect() {
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let (output_sender, output) = mpsc::sync_channel(4);
+        let stats = Arc::new(SharedStats::default());
+        let worker_stats = Arc::clone(&stats);
+        let worker = thread::spawn(move || {
+            assemble_records(receiver, output_sender, worker_stats, CpuProfileDepth::Deep)
+        });
+        sender
+            .send(RawProfileRecord::Sample {
+                timestamp: 99,
+                pid: Some(5),
+                tid: 6,
+                instruction_pointer: 0x4000,
+            })
+            .unwrap();
+        drop(sender);
+        worker.join().unwrap();
+
+        let sample = output.try_recv().unwrap();
+        assert_eq!(sample.instruction_pointer, 0x4000);
+        assert_eq!(sample.stack_status, StackStatus::Missing);
+        assert!(sample.frames.is_empty());
+        assert_eq!(stats.snapshot().unmatched_samples, 1);
+        assert_eq!(stats.snapshot().emitted_samples, 1);
+    }
+
+    #[test]
+    fn stop_error_preserves_queued_samples_and_assembler_error() {
+        let (sample_sender, output) = mpsc::sync_channel(4);
+        sample_sender
+            .send(make_sample(
+                1,
+                42,
+                Some(7),
+                8,
+                0x1234,
+                vec![0xabcd],
+                StackStatus::Complete,
+            ))
+            .unwrap();
+        drop(sample_sender);
+        let stats = Arc::new(SharedStats::default());
+        let assembler = thread::spawn(|| panic!("simulated assembler failure"));
+        let profiler = EtwCpuProfiler {
+            session_name: format!("TraceLens-unit-test-missing-{}", std::process::id()),
+            trace: None,
+            output,
+            stats,
+            assembler: Some(assembler),
+            depth: CpuProfileDepth::Light,
+            stopped: false,
+        };
+        let error = profiler
+            .stop_with_samples()
+            .expect_err("assembler panic must surface");
+        assert!(
+            error.to_string().contains("simulated assembler failure"),
+            "unexpected error: {error}"
+        );
+        let result = error
+            .stop_result()
+            .expect("shutdown error must preserve samples and stats");
+        assert_eq!(result.queued_samples.len(), 1);
+        assert_eq!(result.queued_samples[0].sample_id, "profile-1");
+        assert_eq!(result.queued_samples[0].frames[0].address, 0xabcd);
+        assert!(
+            result.stats.etw_query_error.is_some(),
+            "missing test session query error must be retained"
+        );
+    }
+
+    #[test]
     #[ignore = "requires enabled SeSystemProfilePrivilege, an available kernel logger, and supported Windows profiling source"]
     fn real_kernel_sampled_profile_and_stackwalk_are_received_and_stopped() {
         let profiler = EtwCpuProfiler::start(CpuProfilerConfig::deep()).unwrap();
@@ -800,13 +942,29 @@ mod tests {
         }
         std::hint::black_box(value);
         thread::sleep(Duration::from_millis(200));
-        let result = profiler.stop().unwrap();
+        let result = profiler.stop_with_samples().unwrap();
         assert!(
-            result.sampled_profile_events > 0,
+            result.stats.sampled_profile_events > 0,
             "no real sampled-profile events were received"
         );
         assert!(
-            result.etw_loss.is_some(),
+            result.stats.stack_walk_events > 0,
+            "no real StackWalk events were received"
+        );
+        assert!(
+            result.stats.emitted_samples > 0,
+            "no samples were emitted by the assembler"
+        );
+        assert!(
+            result
+                .queued_samples
+                .iter()
+                .any(|sample| sample.stack_status == StackStatus::Complete
+                    && !sample.frames.is_empty()),
+            "no emitted sample had a complete non-empty stack"
+        );
+        assert!(
+            result.stats.etw_loss.is_some(),
             "ETW session counters were unavailable"
         );
     }

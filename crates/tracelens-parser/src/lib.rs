@@ -151,7 +151,10 @@ impl std::error::Error for ProcessEventParseError {}
 /// Decode live process-start and process-stop events from supported kernel process providers.
 ///
 /// Other event IDs and providers are intentionally ignored. A returned error means the event
-/// matched a lifecycle event but its schema or required process ID could not be decoded.
+/// matched a lifecycle event but its schema, required process ID, or timestamp could not be
+/// decoded. Optional string fields such as the process image name are decoded using their schema
+/// type so ANSI `ProcessStop` names in non-UTF-8 code pages are preserved instead of dropping
+/// the lifecycle event.
 pub fn parse_process_event(
     record: &EventRecord,
     schema_locator: &SchemaLocator,
@@ -179,14 +182,18 @@ pub fn parse_process_event(
             "could not resolve process event type {event_type} schema: {error}"
         ))
     })?;
-    let schema_fields = schema
+    let schema_properties = schema
         .property_metadata()
         .map_err(|error| {
             ProcessEventParseError::new(format!(
                 "could not inspect process event type {event_type} fields: {error}"
             ))
         })?
-        .map(|property| property.name().to_owned())
+        .map(|property| (property.name().to_owned(), property.input_type()))
+        .collect::<Vec<_>>();
+    let schema_fields = schema_properties
+        .iter()
+        .map(|(name, _)| name.clone())
         .collect::<Vec<_>>();
     let parser = Parser::create(record, &schema);
     let process_id = parse_required_u32(&parser, &schema_fields, &["ProcessID", "ProcessId"])
@@ -205,20 +212,28 @@ pub fn parse_process_event(
             "process event type {event_type} parent process ID: {error}"
         ))
     })?;
-    let image_name =
-        parse_optional_string(&parser, &schema_fields, &["ImageName", "ImageFileName"]).map_err(
-            |error| {
-                ProcessEventParseError::new(format!(
-                    "process event type {event_type} image name: {error}"
-                ))
-            },
-        )?;
-    let command_line =
-        parse_optional_string(&parser, &schema_fields, &["CommandLine"]).map_err(|error| {
-            ProcessEventParseError::new(format!(
-                "process event type {event_type} command line: {error}"
-            ))
-        })?;
+    let image_name = parse_optional_process_string(
+        &parser,
+        &schema_fields,
+        &schema_properties,
+        &["ImageName", "ImageFileName"],
+    )
+    .map_err(|error| {
+        ProcessEventParseError::new(format!(
+            "process event type {event_type} image name: {error}"
+        ))
+    })?;
+    let command_line = parse_optional_process_string(
+        &parser,
+        &schema_fields,
+        &schema_properties,
+        &["CommandLine"],
+    )
+    .map_err(|error| {
+        ProcessEventParseError::new(format!(
+            "process event type {event_type} command line: {error}"
+        ))
+    })?;
 
     Ok(Some(TraceEvent {
         timestamp: filetime_to_system_time(record.raw_timestamp()).ok_or_else(|| {
@@ -288,6 +303,123 @@ fn parse_optional_string(
     Ok(None)
 }
 
+/// TDH `win:AnsiString` input type value (`TDH_INTYPE_ANSISTRING`).
+const TDH_INTYPE_ANSISTRING: u16 = 2;
+
+fn parse_optional_process_string(
+    parser: &Parser<'_, '_>,
+    schema_fields: &[String],
+    schema_properties: &[(String, u16)],
+    names: &[&str],
+) -> Result<Option<String>, String> {
+    for name in names {
+        if schema_fields.iter().any(|field| field == name) {
+            let input_type = schema_properties
+                .iter()
+                .find(|(field, _)| field == name)
+                .map(|(_, input_type)| *input_type);
+            return parse_process_string_field(parser, name, input_type).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+fn parse_process_string_field(
+    parser: &Parser<'_, '_>,
+    name: &str,
+    input_type: Option<u16>,
+) -> Result<String, String> {
+    if input_type == Some(TDH_INTYPE_ANSISTRING) {
+        let bytes = parser
+            .try_parse::<Vec<u8>>(name)
+            .map_err(|error| format!("field {name} could not be read as ANSI bytes: {error}"))?;
+        return Ok(decode_ansi_bytes(&bytes));
+    }
+    match parser.try_parse::<String>(name) {
+        Ok(value) => Ok(value),
+        Err(string_error) => match parser.try_parse::<Vec<u8>>(name) {
+            Ok(bytes) => Ok(decode_ansi_bytes(&bytes)),
+            Err(_) => Err(format!(
+                "field {name} could not be parsed as String: {string_error}"
+            )),
+        },
+    }
+}
+
+/// Decode an ETW ANSI byte string into Unicode. Trailing NUL terminators are
+/// removed. On Windows the active ANSI code page (`CP_ACP`) is used so localized
+/// system paths round-trip; other targets fall back to lossy UTF-8.
+fn decode_ansi_bytes(bytes: &[u8]) -> String {
+    let end = bytes
+        .iter()
+        .rposition(|byte| *byte != 0)
+        .map_or(0, |index| index + 1);
+    let bytes = &bytes[..end];
+    if bytes.is_empty() {
+        return String::new();
+    }
+    decode_ansi_bytes_nonempty(bytes)
+}
+
+#[cfg(windows)]
+fn decode_ansi_bytes_nonempty(bytes: &[u8]) -> String {
+    const CP_ACP: u32 = 0;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            flags: u32,
+            multi_byte_str: *const u8,
+            multi_byte_str_len: i32,
+            wide_char_str: *mut u16,
+            wide_char_len: i32,
+        ) -> i32;
+    }
+
+    let Ok(input_len) = i32::try_from(bytes.len()) else {
+        return String::from_utf8_lossy(bytes).into_owned();
+    };
+    // SAFETY: `bytes` is a valid non-empty slice and the first call only queries
+    // the required UTF-16 length. CP_ACP with flags 0 replaces invalid sequences.
+    let required = unsafe {
+        MultiByteToWideChar(
+            CP_ACP,
+            0,
+            bytes.as_ptr(),
+            input_len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if required <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut wide = vec![0_u16; required as usize];
+    // SAFETY: `wide` has the capacity returned by the preceding length query and
+    // both input and output slices remain valid for the duration of the call.
+    let written = unsafe {
+        MultiByteToWideChar(
+            CP_ACP,
+            0,
+            bytes.as_ptr(),
+            input_len,
+            wide.as_mut_ptr(),
+            required,
+        )
+    };
+    if written <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    wide.truncate(written as usize);
+    String::from_utf16_lossy(&wide)
+}
+
+#[cfg(not(windows))]
+fn decode_ansi_bytes_nonempty(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 fn parse_optional_u64(
     parser: &Parser<'_, '_>,
     schema_fields: &[String],
@@ -322,7 +454,7 @@ fn filetime_to_system_time(raw: i64) -> Option<SystemTime> {
 
 #[cfg(test)]
 mod tests {
-    use super::{file_operation_for_opcode, filetime_to_system_time};
+    use super::{decode_ansi_bytes, file_operation_for_opcode, filetime_to_system_time};
     use std::time::{Duration, UNIX_EPOCH};
     use tracelens_filesystem::FileOperation;
 
@@ -342,6 +474,33 @@ mod tests {
     fn rejects_filetime_before_unix_epoch_and_overflow() {
         assert!(filetime_to_system_time(0).is_none());
         assert!(filetime_to_system_time(i64::MAX).is_none());
+    }
+
+    #[test]
+    fn ansi_process_image_name_decodes_invalid_utf8_without_dropping_the_event() {
+        // GBK/CP936 bytes for "张三" are not valid UTF-8.
+        let mut bytes = b"C:\\Users\\".to_vec();
+        bytes.extend_from_slice(&[0xD5, 0xC5, 0xC8, 0xFD]);
+        bytes.extend_from_slice(b"\\app.exe\0");
+        assert!(std::str::from_utf8(&bytes[..bytes.len() - 1]).is_err());
+
+        let decoded = decode_ansi_bytes(&bytes);
+        assert!(decoded.starts_with("C:\\Users\\"), "{decoded:?}");
+        assert!(decoded.ends_with("\\app.exe"), "{decoded:?}");
+        assert!(!decoded.contains('\0'));
+    }
+
+    #[test]
+    fn ansi_decode_preserves_ascii_and_trims_nul_terminators() {
+        assert_eq!(decode_ansi_bytes(b"svchost.exe\0\0"), "svchost.exe");
+        assert_eq!(decode_ansi_bytes(&[0, 0]), "");
+        assert_eq!(decode_ansi_bytes(&[]), "");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn non_windows_ansi_decode_replaces_invalid_utf8() {
+        assert_eq!(decode_ansi_bytes(&[b'a', 0xFF, b'b', 0]), "a\u{FFFD}b");
     }
 
     #[test]

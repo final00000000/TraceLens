@@ -315,7 +315,7 @@ fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
 }
 
 fn win_error(error: windows::core::Error) -> io::Error {
-    io::Error::from_raw_os_error(error.code().0)
+    io::Error::from_raw_os_error(crate::win32_error_code(&error))
 }
 
 fn last_error(context: &'static str) -> io::Error {

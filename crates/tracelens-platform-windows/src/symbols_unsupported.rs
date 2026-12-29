@@ -52,16 +52,10 @@ impl SymbolResolver {
         ))
     }
 
-    pub fn resolve_address(&mut self, address: u64) -> io::Result<ResolvedAddress> {
-        Ok(ResolvedAddress {
-            address,
-            module_path: None,
-            module_base: None,
-            rva: None,
-            function_name: None,
-            source_file: None,
-            source_line: None,
-            status: SymbolResolutionStatus::ModuleUnmapped,
-        })
+    pub fn resolve_address(&mut self, _address: u64) -> io::Result<ResolvedAddress> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "PDB symbol resolution is available only on Windows",
+        ))
     }
 }
