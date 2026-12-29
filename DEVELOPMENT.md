@@ -16,19 +16,29 @@ cargo build --workspace
 cargo run -p tracelens-desktop
 ```
 
-The desktop application includes the P3–P12 storage-backed pages. It queries sessions, process/file/network evidence, diagnostics, and system metrics through service workers and exposes live collection controls. No runtime sample event stream is injected. Starting system providers requires a Windows token with suitable tracing rights. The Diagnostics page shows an advisory token preflight and asks for one-time consent before a finite live task. Rule editing creates new versions. Historical replay and edited-rule testing read an existing task interval without starting collectors. System Monitor hardware collection is Windows-specific. Temperature and power are shown as unsupported when no reliable source is available. The AI Assistant defaults to local evidence summaries and requires explicit per-request authorization before sending a payload to an external model. See [the AI Assistant guide](docs/AI_ASSISTANT.md) before testing provider connectivity.
+The desktop application is a 17-page eframe shell (P3–P19) with grouped navigation, a `Ctrl+K` page command palette, a bounded Recent row, and persisted UI preferences (theme mode, accent color, current page, recent pages) stored through eframe's storage backend. It queries sessions, process/file/network evidence, diagnostics, knowledge, plugin packages, profiler runs, and system metrics through service workers and exposes live collection controls. Destination pages initialize their queries on navigation and when a restored page becomes usable after storage startup. No runtime sample event stream is injected. Starting system providers requires a Windows token with suitable tracing rights. The Diagnostics page shows an advisory token preflight and asks for one-time consent before a finite live task. Rule editing creates new versions. Historical replay and edited-rule testing read an existing task interval without starting collectors. System Monitor hardware collection is Windows-specific. Temperature and power are shown as unsupported when no reliable source is available. The AI Assistant defaults to local evidence summaries and requires explicit per-request authorization before sending a payload to an external model. See [the AI Assistant guide](docs/AI_ASSISTANT.md) before testing provider connectivity.
 
-The Diagnostics and Extensions page persists rules, task state, reports, and
-versioned executions. Rule replay uses bounded host observations and a shared
-operation budget. Unsupported or missing sources remain explicit in coverage.
-The installed network source combines the current process, file, and network
-ETW collectors, so scenario-selective provider activation is not available.
-See [diagnostic rules](docs/architecture/diagnostic-rules.md) and
+The Diagnostics page persists rules, task state, reports, and versioned
+executions and hosts the P15 evidence-bounded root-cause view. Rule replay uses
+bounded host observations and a shared operation budget. Unsupported or missing
+sources remain explicit in coverage. The installed network source combines the
+current process, file, and network ETW collectors, so scenario-selective
+provider activation is not available. See
+[diagnostic rules](docs/architecture/diagnostic-rules.md) and
 [plugin API](docs/architecture/plugin-api.md) before modifying these APIs.
-WASM plugins run on their own bounded-command worker with no host imports. The
-runtime has fuel and guest resource limits but has no hard wall-clock deadline,
-process isolation, or cancellation during one invocation. Plugin packages and
-enabled state are not persisted between app launches.
+
+WASM plugins are managed from the Plugin Manager page on their own
+bounded-command worker with no host imports. Installation, enable/disable,
+uninstall, rollback, and explicit JSON rule/parser tests run on that worker.
+Packages are validated for manifest fields, minimum TraceLens version, SHA-256
+digest, Core ABI, and limits; the default desktop policy also requires an
+Ed25519 signature from the official trust anchor, and unsigned packages require
+an explicit development policy. Package files and lifecycle state
+(`state.json`) persist in a local versioned store, and disabled packages remain
+visible across restarts. The runtime has fuel and guest resource limits but no
+hard wall-clock deadline, process isolation, mid-invocation cancellation, or
+cross-process package-store lock. The repository index is passive metadata
+only, disabled by default, and cannot download or execute packages.
 
 ## Quality gates
 
@@ -56,6 +66,27 @@ The P2 integration test starts real ETW with native ETL capture, verifies proces
 cargo test --package tracelens-storage --test process_etl_storage_windows -- --ignored --nocapture
 ```
 
+The Kernel FileIo, network ETW, NTFS USN Journal, and P16 kernel profiler
+integration tests are also ignored by default and require matching privileges
+or volume access. Run them explicitly when the environment has the required
+rights:
+
+```text
+cargo test --package tracelens-collector --test file_activity_etw_windows -- --ignored --nocapture
+cargo test --package tracelens-collector --test network_etw_windows -- --ignored --nocapture
+cargo test --package tracelens-platform-windows --test usn_journal_windows -- --ignored --nocapture
+cargo test --package tracelens-etw --lib real_kernel_sampled_profile_and_stackwalk_are_received_and_stopped -- --ignored --nocapture
+```
+
+Local non-administrator runs of the Process ETW, FileIo, network ETW, USN,
+ETL, and profiler tests returned `ERROR_ACCESS_DENIED`; those results do not
+establish runtime acceptance. The P16 profiler test also requires
+`SeSystemProfilePrivilege` and a suitable Windows profile source. The advisory
+Windows CI job covers Process ETW, Kernel FileIo, Network ETW, NTFS USN, ETL
+replay, and the million-event workload; the P16 kernel profiler test is not in
+that advisory list and must be run explicitly. A skipped or access-denied test
+must not be reported as a pass.
+
 The Windows metrics integration test starts the real metric sampler and checks system CPU, physical memory, the current process working set, device counter status, and explicit temperature and power capability status. It runs as part of `cargo test --workspace` on Windows:
 
 ```text
@@ -74,7 +105,11 @@ cargo test --release --package tracelens-storage --test storage_million -- --ign
 
 The desktop event explorer requests 200 events per keyset page and retains at most 600 rows in its current browsing window. Loading older pages advances that window, while `Refresh latest` returns to the newest page. Session pages request 100 records using a timestamp and session-ID cursor, also retaining at most 600 rows. Both lists use egui row virtualization. Settings reports counters for the current storage-worker run, and test fixtures are only created in temporary databases by tests.
 
-When the window closes, the eframe loop returns before the main thread joins storage startup and requests worker shutdown. The UI update loop does not wait on ETW stop, SQLite drain, or checkpoint operations.
+The other storage-backed pages keep the same bounded pattern. File System requests 100-row pages with a 600-row display cap, debounces text/process filter edits by 300 ms, and refreshes every two seconds. Network Lab requests 200-row event and connection pages with 600-row display caps and refreshes visible network and metric data every two seconds. Advanced Analysis requests 100-row analysis pages and retains at most 600 rows per result list. Diagnostics task history queries at most 50 tasks. Knowledge Base history and case pages request 50 rows plus one look-ahead row to detect more results. Advanced Profiler sample detail is capped at 500 samples per query and the run selector at 100 runs. Periodic refresh requests only the newest page and merges it into the retained window; if that page does not overlap the retained rows (more writes arrived than a page between ticks), stale older rows are dropped and the cursor is rebuilt so a gap is not silently skipped. A display-cache cap preserves the selected observation where applicable and marks that more rows exist.
+
+Desktop unit tests render page bodies in both themes and exercise bounded view state, pagination merges, palette/preference helpers, and temporary-database storage flows. They do not replace interactive Windows window acceptance or privileged ETW/runtime tests.
+
+When the window closes, the eframe loop returns before the main thread joins storage startup, waits up to 15 seconds for background holders of the storage handle (such as a profiler worker completing final ETW stop and run finalization) to release it, and then requests worker shutdown. The UI update loop does not wait on ETW stop, SQLite drain, or checkpoint operations.
 
 ## Change workflow
 

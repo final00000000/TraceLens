@@ -148,9 +148,11 @@ version and missing-interval metadata, so all current pairs are withheld from
 numeric comparison. No startup readiness join exists between independent
 monitor runs and ETW sessions, and memory growth is reported without an
 abnormal-growth threshold. P8 itself does not persist sampled addresses or
-stacks. P16 adds a separate live kernel sampling path and pure analysis APIs,
-but those results are not yet connected to storage or the desktop, and stack
-frame order is not validated. The current disk source has interval-average
+stacks. P16 adds a separate live kernel sampling path, pure analysis APIs,
+SQLite migration 0007 storage, and the Advanced Profiler page; those results
+remain separate from Performance Lab, real privileged capture and stack frame
+order are not validated, and product call-tree/Flame Graph views are withheld.
+The current disk source has interval-average
 response values rather than per-request completion latencies, so request-level
 P50/P95/P99 and request-size distributions cannot be reported. See
 `docs/architecture/performance-analysis.md` and the P8 worklog entry for exact
@@ -258,10 +260,12 @@ no collectors. Source queries are bounded to 10,000 records per source.
 `tracelens-profiles` uses Wasmi 2.0.6 for an explicitly selected, no-import
 core-WASM package API. Rule and parser capabilities use typed JSON and bounded
 guest resources. Package registration, toggles, and explicit JSON test calls
-run on a bounded desktop worker. Plugins cannot access ETW, SQLite, or host
-operations, and captured telemetry is not automatically passed to them.
-Registry and enablement state remain in memory. There is no process isolation,
-wall-clock deadline, or mid-invocation interruption.
+run on a bounded desktop worker. P11's in-memory registry API keeps enablement
+in memory; P18 adds signed package installation and persisted lifecycle state
+in `state.json` (see P18). Plugins cannot access ETW, SQLite, or host
+operations, and captured telemetry is not automatically passed to them. There
+is still no process isolation, wall-clock deadline, mid-invocation
+interruption, or cross-process package-store lock.
 
 P11 is partially validated. Rule, storage, plugin, and desktop regression
 suites run on the local Windows host. Real combined ETW workflow acceptance
@@ -443,13 +447,17 @@ collector, batch writes, record storage failures as sample losses, and display
 run history and a bounded, virtualized sample-detail view with a PID filter.
 Call-tree and Flame Graph views remain unavailable until real StackWalk frame
 order and completeness are validated. Thread filtering and automatic
-sampled-module symbol association are not connected. Storage validation passed
-4 profiler-focused tests and 33 storage library tests. One existing
-timing-sensitive metric service test failed once during concurrent build
-activity, then passed in isolation. A real Windows integration test was
-explicitly run, but session startup returned Win32 error 5 (`ERROR_ACCESS_DENIED`) before sample
-delivery. This is not a successful sampling or StackWalk acceptance. The
-current host is Windows 11 Pro x64, version `10.0.26200` (build 26200), with a
+sampled-module symbol association are not connected. The desktop worker flushes
+samples in storage-capped chunks, persists retained queued samples and counters
+even when ETW stop reports an error, and records failed writes as sample drops;
+the main function waits for the profiler worker before storage shutdown.
+Profiler-focused storage tests and storage library tests were run during P16;
+later review-fix work added further coverage, and current quality-gate results
+are recorded in `docs/WORKLOG.md`. A real Windows integration test was
+explicitly run, but session startup returned Win32 error 5 (`ERROR_ACCESS_DENIED`)
+before sample delivery. This is not a successful sampling or StackWalk
+acceptance. The current host is Windows 11 Pro x64, version `10.0.26200`
+(build 26200), with a
 non-elevated user token that does not list `SeSystemProfilePrivilege` in
 `whoami /priv`. This is consistent with denied kernel profiling rights but
 does not establish whether elevation alone would be sufficient or whether
@@ -470,16 +478,24 @@ Implementation status: SQLite migration 0008 adds indexed diagnostic history,
 versioned P15 snapshots, stable process-instance filters, tags, independent
 case archival, and export metadata. Storage searches are parameterized,
 bounded, and keyset-paged. Deleting history metadata preserves the diagnostic
-task and original source records. Case records separate rule-derived
-candidates, AI inferences, and an optional cause explicitly confirmed by the
-user.
+task and original source records; when a case or export still links to the
+history entry, deletion archives the entry instead of removing it so the link
+and full P15 snapshot remain. Case records separate rule-derived candidates,
+AI inferences, and an optional cause explicitly confirmed by the user.
+Candidate-count truncation and evidence-citation truncation are tracked by
+separate flags. The storage API can append AI-inference candidates while
+preserving rule candidates, evidence flags, and confirmed causes; the current
+desktop case form saves rule-derived candidates and explicit confirmation
+rather than automatically persisting model output as case candidates.
 
-The Knowledge Base page supports history and case search, time/scenario/
-severity/process/tag filters, notes and tags, archive/delete, case capture,
-historical comparison and report export. Searches, storage replies, comparison,
-and rendering/writes run on background threads. P12 AI queries reuse the
-existing read-only evidence boundary, use exact history/case IDs, omit
-user-entered notes by default, and retain the external-provider consent gate.
+The Knowledge Base page provides History, Cases, Compare, and Reports tabs.
+History search uses time/scenario/severity/process/tag filters; case search
+uses keyword/tag/time/archive filters. Notes and tags, archive/delete, case
+capture, historical comparison, and report export are supported. Searches,
+storage replies, comparison, and rendering/writes run on background threads.
+P12 AI queries reuse the existing read-only evidence boundary, use exact
+history/case IDs, omit user-entered notes by default, and retain the
+external-provider consent gate.
 
 The report crate supports eight templates and JSON, Markdown, HTML, and PDF.
 The preview exposes redacted/retained categories and uses the exact sanitized
@@ -495,8 +511,12 @@ set of comparable metric series. PDF visual rendering was inspected with the
 available Windows font. Some CJK glyphs produced replacement characters in
 text extraction, so searchable/copyable PDF fidelity needs further validation.
 
-P17 validation must be read from the current worklog. The P17 section contains
-no P19 scope.
+P17 validation is recorded in the worklog, with review-fix results in the final
+worklog entry; the P17 section contains no P19 scope. Storage and desktop tests cover keyed
+pagination, linked-history archive preservation, case provenance and separate
+truncation flags, export metadata after successful writes, and report
+rendering. Numeric cross-recording comparison, searchable/copyable CJK PDF
+fidelity, and full UI localization remain unverified or unsupported.
 
 ## P18 — Plugin ecosystem and automated extensions
 
@@ -506,11 +526,15 @@ enable, disable, uninstall, upgrade and rollback operations, and expose a
 passive repository index through a dedicated Plugin Manager page.
 
 `tracelens-profiles` now validates flat package manifests, SHA-256 module
-digests, optional Ed25519 signatures, ABI/export/import shape, and bounded
-resource declarations. `PluginPackageManager` stores versioned packages and
-atomic lifecycle state. The desktop worker loads only persisted enabled
-packages and keeps all package and WASM work off the UI thread. The repository
-index is disabled by default and cannot download or execute third-party code.
+digests, Ed25519 signatures, ABI/export/import shape, and bounded resource
+declarations; the desktop default policy requires a signature from the official
+trust anchor, while unsigned packages need an explicit development policy.
+`PluginPackageManager` stores versioned packages and atomic lifecycle state.
+At host start the desktop worker re-validates persisted packages, registers
+disabled packages disabled so they remain visible and manageable, and executes
+only explicitly enabled packages; all package and WASM work stays off the UI
+thread. The repository index is disabled by default and cannot download or
+execute third-party code.
 
 The SDK documentation includes a Rust `wasm32-unknown-unknown` template and
 three signed official ABI smoke packages for system stutter, disk anomaly and
@@ -518,10 +542,20 @@ network anomaly. These examples return empty findings and do not fabricate
 diagnostic evidence. Real findings require an authorized host snapshot
 adapter.
 
-P18 does not add native dynamic-library loading, arbitrary host permissions,
-automatic updates, network fetching, or P19 functionality. Fuel remains an
-instruction budget and does not provide process isolation or a hard wall-clock
-kill switch.
+P18 validation is recorded in the worklog, with review-fix results in the final
+worklog entry. Package, signature,
+path-safety, startup reload, lifecycle, and desktop worker tests cover the
+package manager and Plugin Manager integration; the official smoke packages
+exercise signed install, explicit enable, rule execution with explicit JSON,
+and persisted reload while returning empty findings. P18 does not add native
+dynamic-library loading, arbitrary host permissions, automatic updates, or
+network fetching. Fuel remains an instruction budget and does not provide
+process isolation, a hard wall-clock kill switch, or mid-invocation
+cancellation. There is no cross-process package-store lock. Disabled packages
+remain registered disabled and consume registry capacity at host start, and
+package-declared memory limits are rounded down to whole Wasm pages. Repository
+metadata cannot establish cryptographic trust and claimed signature status is
+displayed as unverified.
 
 ## P19 — Product experience and interaction refactor
 
@@ -531,6 +565,15 @@ assistant, knowledge, and plugin capabilities. It adds a persisted UI preference
 record for theme mode, accent color, current page, and recent pages. A bounded
 Recent row and `Ctrl+K` command palette provide fast page navigation without
 blocking the UI or loading historical data.
+
+P19 validation is recorded in the worklog, with review-fix results in the final
+worklog entry. Desktop tests cover
+preference normalization and bounded recent pages, `Ctrl+K` opening/closing and
+focus handling, destination initialization after storage startup, page-scoped
+scrolling, and gap-aware refresh merges; they do not replace interactive
+Windows window acceptance. UI text localization is in progress and is not
+claimed complete; the desktop installs an available local Windows CJK fallback
+font.
 
 P19 does not introduce new telemetry, static demo data, or a replacement for the
 existing asynchronous query and virtualization paths. Native multi-window

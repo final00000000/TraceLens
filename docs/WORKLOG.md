@@ -1,5 +1,159 @@
 # Worklog
 
+## 2026-12-29 — P0–P19 cross-swarm review, fixes and Chinese desktop UI
+
+### Baseline and review
+
+- Waited for the P19 session (`orca_session_id:8cd72304-...`) to complete its
+  Git baseline and push; remote `master` was at `4233968` (SHA-256 repository),
+  local workspace commit `1128b8e`. The baseline was frozen into
+  `tracelens-p19-baseline-snapshot` for independent review.
+- Codex review worker (read-only, gpt-6.2-sol high, serial fallback because
+  FastCtx was unavailable and parallel subagents hit provider limits) reported
+  22 findings (10 High, 12 Medium).
+- Claude nine-reviewer swarm reported 81 findings (5 critical, 34 high,
+  38 medium, 4 low), including carryover verification of the prior P0–P16
+  report: 19 of 20 unique prior high findings were still present; external
+  consent clearing on history selection was already fixed.
+- Cross-check confirmed overlapping P17 export metadata, P18 manifest/path
+  traversal, storage ingress/stop paths, P11 rule output caps, parser/ETL/PDH,
+  AI proxy/IPv6, CJK font and Knowledge async-state defects, plus unique
+  findings from each swarm. Cross-check report:
+  `p0-p19-cross-check.md` (in the review scratch directory).
+- Fixes were implemented by a file-disjoint ten-agent fix swarm, followed by a
+  four-agent follow-up for verifier regressions (rules, correlation/network,
+  assistant scope, refresh/cancellation/anomaly banner). Independent fix
+  verification (five Claude verifiers plus a Codex worker) reviewed the fixed
+  snapshot; remaining findings were patched or documented below.
+
+### Changes by theme
+
+- **P18 plugins**: strict `plugin_id` component validation and path
+  containment (rejects dot aliases, traversal, reserved Windows names,
+  `state.json` collisions); package install/load accepts full signed package
+  manifests and reload verifies stored SHA-256/signature/ABI; default policy
+  trusts only the official signing key and requires signatures (explicit
+  development policy for unsigned tests); disabled installs remain visible and
+  one corrupt package no longer blocks startup; staging/atomic state writes and
+  rollback/reinstall cleanup; package memory limits are Wasm-page floored;
+  upgrade preserves enabled state; repository index uses strict HTTPS
+  validation and marks claimed signatures unverified; Plugin Manager exposes
+  explicit Rule/Parse execution JSON input, while the legacy P11 Diagnostics
+  plugin worker/UI was removed to avoid duplicate hosts.
+- **P17 knowledge and reports**: export metadata uses canonical lowercase
+  format/template keys; history/case pagination uses PAGE_SIZE+1 and stale
+  generation/cursor checks; case drafts and confirmed causes reset on history
+  change; model-assisted knowledge reports are shown and recorded; poll keeps
+  follow-up receivers; deep links/filters and process-filter errors are fixed;
+  report preview generation moved off the UI loop; AI-inference case
+  provenance storage APIs, separate candidate/evidence truncation flags, and
+  linked-history archive preservation were added; export writes are atomic and
+  create-new; redaction covers legal path punctuation without swallowing
+  trailing prose; HTML/Markdown escaping and PDF input caps were hardened;
+  assistant question limits count characters and allow safe multiline input;
+  assistant rule evidence respects selected session/run scope.
+- **Storage and analysis**: `submit_blocking` no longer holds the ingress lock
+  across a blocking send; StopLive/stop_live_capture and trailing-batch failure
+  paths always stop collectors and finalize terminal state; metric retention
+  drains bounded multi-batch passes; network/control drains are bounded;
+  USN sync advances from the read-time NextUsn; network time-window queries
+  use overlap semantics; anomaly analysis uses persisted generations with
+  explicit scan/truncation metadata; ETL replay reports loss stats; metric
+  queue accounting is sample-based; CountInWindow/AllWithinWindow/EventMatches/
+  MetricCompare/MetricTrend produce deterministic bounded output instead of
+  OutputLimit task failures; process-start burst episodes merge overlapping
+  windows without duplicate start events; network throughput anomalies
+  coalesce episodes with incremental sliding-window sums.
+- **ETW/platform/profiler**: ProcessStop ANSI image names decode with the
+  Windows code page and never drop lifecycle events; ETL loss-counter queries
+  allocate logger and log-file name buffers; PDH_NO_DATA is non-fatal and
+  status mapping is corrected; non-Windows symbol exports are cfg-gated;
+  profiler callbacks isolate panics, stop errors preserve drained samples/loss
+  metadata via `ShutdownWithResult`, and analysis fixes recursive inclusive
+  counts and trailing-word truncation status.
+- **Desktop UI and P15/P16**: command palette `Ctrl+K` no longer corrupts
+  focused text inputs; palette is modal with current-frame matching/focus
+  rules; restored pages run initialization; scroll offsets reset per page and
+  light-theme painter colors follow visuals; per-core CPU `group,index`
+  parsing keeps distinct cores; preset timer ownership/Stop-during-Start and
+  File System session filtering are fixed; periodic refresh detects gaps and
+  pagination advances correctly; Performance Lab cancellation is sticky and
+  evidence navigation resets page state; main waits for detached workers before
+  storage shutdown; P15 derives P7 lifecycle rows with cancellation and honest
+  coverage/loss; P16 flushes samples in bounded insert chunks, loads
+  auto-selected run samples, prevents stale replies, displays failed/storage
+  drop details, and preserves stop results.
+- **Chinese desktop UI**: five localization agents translated all desktop
+  user-facing text (navigation groups and 17 page labels, command palette,
+  dashboards, diagnostics, knowledge, plugins, profiler, AI assistant,
+  settings, status/errors/empty states; roughly 1,300 strings) to Simplified
+  Chinese with a shared glossary while preserving technical acronyms,
+  machine keys, SQL/JSON and paths. Added `apps/desktop/src/ui_font.rs` to
+  install a local CJK fallback font (Microsoft YaHei first, with other
+  Windows CJK candidates) at Lowest priority for Proportional and Monospace,
+  wired in `main.rs` before app construction; window title is now Chinese.
+  A verification pass fixed four residual mixed strings and confirmed CJK
+  glyph resolution with tests. UI design and information-architecture docs
+  were rewritten in Chinese; `desktop-ui.md` documents the localized UI.
+- **Docs**: README, DEVELOPMENT, ROADMAP, and architecture docs (desktop UI,
+  plugins, data model, storage, performance analysis, knowledge base,
+  overview) were aligned with the fixed P16–P19 implementation. Historical
+  privileged/Windows 10 limitations remain explicitly disclosed.
+
+### Validation
+
+- `cargo fmt --all --check` — passed.
+- `cargo test --workspace` — passed, 470 passed, 0 failed, 7 ignored.
+  Ignored privileged/load tests remain unexecuted and are not counted as
+  passes: real Process/FileIo/Network ETW, NTFS USN, ETL replay,
+  sampled-profile/StackWalk, and one-million-event storage workload.
+- `cargo clippy --workspace --all-targets -- -D warnings` — passed.
+- `cargo build --workspace --release` — passed (7m43s optimized build).
+- New regression coverage includes plugin ID traversal/uninstall safety,
+  package install/enable/reload/tamper, page-rounded package memory limits,
+  export metadata/pagination/case draft/poll receivers/stale generations,
+  redaction punctuation and atomic publication, ingress deadlock/backpressure,
+  stop/finalization paths, retention budgets, USN advancing cursor, network
+  overlap/anomaly/truncation, bounded rule outputs, burst merging, throughput
+  coalescing, ANSI decoding, ETL buffer layout, PDH statuses, CJK font
+  installation/glyph resolution, command palette keyboard handling, refresh
+  gap detection, P15 lifecycle derivation/cancellation, and P16 profiler
+  chunked flush/error/state tests.
+- Independent fix verification reported the large majority of critical/high
+  items fixed; follow-up fixes addressed the reported regressions (rules
+  output caps, plugin upgrade enabled state, Wasm page rounding, state-file
+  ID collision, redaction trailing prose, atomic desktop export, event scope
+  filtering, refresh gaps, P15 cancellation). Known residuals are listed
+  below.
+
+### Known residuals
+
+- Real privileged ETW/USN/kernel profiling and Windows 10 acceptance remain
+  blocked/unverified on this non-elevated Windows 11 host.
+- P18 state locking is process-local; two separate processes can still race on
+  `state.json`. Plugin Manager now exposes rule/parser execution, but
+  cross-process coordination, automatic downloads, and process isolation
+  remain unimplemented by design.
+- The AI-inference persistence APIs exist in storage and the model-assisted
+  report path is user-visible, but full desktop case-provenance wiring for
+  every model candidate remains partial. Some comparison/case views do not
+  yet surface all additive coverage fields.
+- `EtwCpuProfiler` still uses ferrisetw's untracked `start_and_process` worker
+  because the pinned raw builder exposes no joinable processing handle;
+  ProcessTrace errors are only logged upstream. StackWalk header-PID/payload-PID
+  matching remains plausible-but-unvalidated until privileged sampling works.
+- Per-module DbgHelp search-path behavior was disputed by verifiers
+  (SYMOPT_NO_IMAGE_SEARCH semantics) and remains unverified against real PDBs;
+  symbol mapping is not automatically connected. Folded-stack delimiters and
+  ASCII-only search remain documented limitations.
+- Fixed-height virtualized rows may under-estimate wrapped Chinese text; live
+  analysis of an active recording can report snapshot/zeroed loss; ETL replay
+  has no external cancellation; some prior medium/low findings remain
+  unfixed or intentionally deferred (see review artifacts).
+- Git remote is SHA-256 while the main working copy is SHA-1; commits after
+  the baseline are made from the compatible SHA-256 clone and pushed to
+  `origin/master`.
+
 ## 2026-12-29 — P16 advanced system tracing and call-stack analysis
 
 ### Implemented scope and boundaries
