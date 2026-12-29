@@ -13,6 +13,9 @@ const MAX_DRAFT_TEXT_CHARS: usize = 4_000;
 const MAX_CLAIMS: usize = 20;
 const MAX_CLAIM_REFERENCES: usize = 20;
 const MAX_SUGGESTIONS: usize = 10;
+const MAX_CONFIRMED_FACTS: usize = 50;
+const MAX_KEY_METRICS: usize = 100;
+const MAX_RELATED_EVENTS: usize = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -231,9 +234,12 @@ pub fn assemble_report(
             });
         }
     }
-    confirmed_facts.truncate(50);
-    key_metrics.truncate(100);
-    related_events.truncate(100);
+    let confirmed_total = confirmed_facts.len();
+    let metric_total = key_metrics.len();
+    let related_event_total = related_events.len();
+    confirmed_facts.truncate(MAX_CONFIRMED_FACTS);
+    key_metrics.truncate(MAX_KEY_METRICS);
+    related_events.truncate(MAX_RELATED_EVENTS);
 
     let mut possible_causes = Vec::new();
     let mut unverified_hypotheses = Vec::new();
@@ -244,12 +250,23 @@ pub fn assemble_report(
         }
     }
     let evidence_strength = evidence_strength(context);
+    let failed_sources = failed_source_labels(context);
     let mut limitations = Vec::new();
+    if !failed_sources.is_empty() {
+        limitations.push(format!(
+            "One or more source queries failed and could not be completed ({}). Results may be incomplete.",
+            failed_sources.join(", ")
+        ));
+    }
     if context.records.is_empty() {
-        limitations.push(
+        limitations.push(if failed_sources.is_empty() {
             "No persisted observations matched this query window. No cause can be assessed."
-                .to_owned(),
-        );
+                .to_owned()
+        } else {
+            "No stored observations were available because one or more source queries failed. \
+             No cause can be assessed."
+                .to_owned()
+        });
     }
     if context
         .coverage
@@ -281,6 +298,27 @@ pub fn assemble_report(
             "Some observations do not have a confirmed process-instance association.".to_owned(),
         );
     }
+    if confirmed_total > confirmed_facts.len() {
+        limitations.push(format!(
+            "Showing {} of {} confirmed observations; the report omits the remainder.",
+            confirmed_facts.len(),
+            confirmed_total
+        ));
+    }
+    if metric_total > key_metrics.len() {
+        limitations.push(format!(
+            "Showing {} of {} key metrics; the report omits the remainder.",
+            key_metrics.len(),
+            metric_total
+        ));
+    }
+    if related_event_total > related_events.len() {
+        limitations.push(format!(
+            "Showing {} of {} related events; the report omits the remainder.",
+            related_events.len(),
+            related_event_total
+        ));
+    }
     limitations.push(
         "Temporal overlap is evidence of timing only and does not establish causation.".to_owned(),
     );
@@ -293,9 +331,16 @@ pub fn assemble_report(
         through_unix_ms: plan.through_unix_ms,
         generated_at_unix_ms,
         summary: if context.records.is_empty() {
-            "No matching stored evidence was found for this time range.".to_owned()
+            no_records_summary(&failed_sources).to_owned()
         } else {
-            draft.summary
+            let mut summary = draft.summary;
+            if !failed_sources.is_empty() {
+                summary.push_str(&format!(
+                    " One or more source queries failed ({}); results are incomplete.",
+                    failed_sources.join(", ")
+                ));
+            }
+            summary
         },
         summary_evidence: if context.records.is_empty() {
             Vec::new()
@@ -321,8 +366,9 @@ pub fn local_evidence_report(
     context: &EvidenceContext,
     generated_at_unix_ms: i64,
 ) -> Result<AssistantReport, ReportError> {
+    let failed_sources = failed_source_labels(context);
     let summary = if context.records.is_empty() {
-        "No matching stored evidence was found for this time range.".to_owned()
+        no_records_summary(&failed_sources).to_owned()
     } else {
         format!(
             "TraceLens found {} stored observation(s) across {} source(s) in the selected window. This local summary describes observations and does not infer causation.",
@@ -337,7 +383,14 @@ pub fn local_evidence_report(
     let further_data = if plan.goal == QueryGoal::StartupActivity {
         vec!["Collect an application-specific ready signal or startup marker to measure readiness duration.".to_owned()]
     } else if context.records.is_empty() {
-        vec!["Select a session or monitor run with data in this time range, or start a new recording.".to_owned()]
+        if failed_sources.is_empty() {
+            vec!["Select a session or monitor run with data in this time range, or start a new recording.".to_owned()]
+        } else {
+            vec![
+                "Retry the query or inspect the failed source coverage before drawing conclusions."
+                    .to_owned(),
+            ]
+        }
     } else {
         Vec::new()
     };
@@ -360,16 +413,51 @@ pub fn local_evidence_report(
     )
 }
 
-fn evidence_strength(context: &EvidenceContext) -> EvidenceStrength {
-    if context.records.is_empty() {
-        return EvidenceStrength::None;
+fn source_label(source: SourceKind) -> &'static str {
+    match source {
+        SourceKind::ProcessEvents => "process events",
+        SourceKind::Metrics => "metrics",
+        SourceKind::FileActivity => "file activity",
+        SourceKind::NetworkActivity => "network activity",
+        SourceKind::ProcessRelations => "process relations",
+        SourceKind::DiagnosticRules => "diagnostic rules",
+        SourceKind::HistoricalKnowledge => "historical knowledge",
     }
-    let partial = context.coverage.iter().any(|coverage| {
+}
+
+fn failed_source_labels(context: &EvidenceContext) -> Vec<&'static str> {
+    context
+        .coverage
+        .iter()
+        .filter(|coverage| coverage.state == SourceCoverageState::Failed)
+        .map(|coverage| source_label(coverage.source))
+        .collect()
+}
+
+fn no_records_summary(failed_sources: &[&'static str]) -> &'static str {
+    if failed_sources.is_empty() {
+        "No matching stored evidence was found for this time range."
+    } else {
+        "Stored evidence could not be queried because one or more source queries failed; \
+         no conclusion can be drawn for this time range."
+    }
+}
+
+fn evidence_strength(context: &EvidenceContext) -> EvidenceStrength {
+    let degraded = context.coverage.iter().any(|coverage| {
         matches!(
             coverage.state,
             SourceCoverageState::Partial | SourceCoverageState::Failed
         ) || coverage.limit_reached
     });
+    if context.records.is_empty() {
+        return if degraded {
+            EvidenceStrength::Limited
+        } else {
+            EvidenceStrength::None
+        };
+    }
+    let partial = degraded;
     let populated_sources = context
         .coverage
         .iter()
@@ -391,8 +479,8 @@ mod tests {
         local_evidence_report, validate_model_draft,
     };
     use crate::evidence::{
-        EvidenceContext, EvidenceRecord, EvidenceReference, SensitiveDetails, SourceCoverage,
-        SourceCoverageState,
+        EvidenceContext, EvidenceRecord, EvidenceReference, MetricObservation, SensitiveDetails,
+        SourceCoverage, SourceCoverageState,
     };
     use crate::query::{QueryGoal, QueryScope, SourceKind, plan_query};
 
@@ -592,6 +680,156 @@ mod tests {
                 .limitations
                 .iter()
                 .any(|limit| limit.contains("readiness"))
+        );
+    }
+
+    #[test]
+    fn failed_source_coverage_is_reported_instead_of_no_matching_evidence() {
+        let (plan, mut context) = fixture();
+        context.records.clear();
+        context.coverage[0].state = SourceCoverageState::Failed;
+        context.coverage[0].observed_records = 0;
+        let report = local_evidence_report(&plan, &context, 20_000).unwrap();
+        assert_eq!(report.evidence_strength, super::EvidenceStrength::Limited);
+        assert!(report.summary.contains("failed"), "{}", report.summary);
+        assert!(!report.summary.contains("No matching"));
+        assert!(
+            report
+                .limitations
+                .iter()
+                .any(|limit| limit.contains("failed") && limit.contains("process events"))
+        );
+        assert!(
+            report
+                .limitations
+                .iter()
+                .any(|limit| limit.contains("could not be completed"))
+        );
+        assert!(
+            report
+                .further_data
+                .iter()
+                .any(|item| item.contains("Retry"))
+        );
+
+        let draft = ModelDraft {
+            summary: "A model claim without evidence.".to_owned(),
+            summary_evidence: Vec::new(),
+            possible_causes: Vec::new(),
+            further_data: Vec::new(),
+            suggestions: Vec::new(),
+        };
+        let report = assemble_report(&plan, &context, draft, 20_000).unwrap();
+        assert!(report.summary.contains("failed"), "{}", report.summary);
+        assert!(!report.summary.contains("No matching"));
+        assert!(
+            report
+                .limitations
+                .iter()
+                .any(|limit| limit.contains("process events"))
+        );
+    }
+
+    #[test]
+    fn partial_source_failure_is_listed_alongside_available_evidence() {
+        let (plan, mut context) = fixture();
+        context.coverage.push(SourceCoverage {
+            source: SourceKind::Metrics,
+            observed_records: 0,
+            state: SourceCoverageState::Failed,
+            limit_reached: false,
+        });
+        let report = local_evidence_report(&plan, &context, 20_000).unwrap();
+        assert_eq!(report.evidence_strength, super::EvidenceStrength::Limited);
+        assert!(report.summary.contains("failed"), "{}", report.summary);
+        assert!(report.summary.contains("metrics"), "{}", report.summary);
+        assert!(
+            report
+                .limitations
+                .iter()
+                .any(|limit| limit.contains("failed") && limit.contains("metrics"))
+        );
+    }
+
+    #[test]
+    fn report_discloses_bounded_confirmed_fact_metric_and_event_counts() {
+        let (plan, _) = fixture();
+        let mut records = Vec::new();
+        for index in 1..=199 {
+            records.push(EvidenceRecord {
+                reference: EvidenceReference::ProcessEvent {
+                    session_id: 7,
+                    event_id: index,
+                },
+                source: SourceKind::ProcessEvents,
+                timestamp_unix_ms: Some(5_000),
+                summary: "Process started".to_owned(),
+                process_instance_id: None,
+                metric: None,
+                sensitive: SensitiveDetails::default(),
+            });
+        }
+        for index in 1..=101 {
+            records.push(EvidenceRecord {
+                reference: EvidenceReference::MetricSample {
+                    monitor_run_id: 9,
+                    metric_id: index,
+                },
+                source: SourceKind::Metrics,
+                timestamp_unix_ms: Some(5_000),
+                summary: "CPU sample".to_owned(),
+                process_instance_id: None,
+                metric: Some(MetricObservation {
+                    metric_type: "cpu_utilization_percent".to_owned(),
+                    value: Some(50.0),
+                    unit: "%".to_owned(),
+                    source: "test".to_owned(),
+                    collection_status: "available".to_owned(),
+                    process_instance_id: None,
+                }),
+                sensitive: SensitiveDetails::default(),
+            });
+        }
+        let context = EvidenceContext {
+            records,
+            coverage: vec![
+                SourceCoverage {
+                    source: SourceKind::ProcessEvents,
+                    observed_records: 199,
+                    state: SourceCoverageState::Available,
+                    limit_reached: false,
+                },
+                SourceCoverage {
+                    source: SourceKind::Metrics,
+                    observed_records: 101,
+                    state: SourceCoverageState::Available,
+                    limit_reached: false,
+                },
+            ],
+        };
+        let report = local_evidence_report(&plan, &context, 20_000).unwrap();
+        assert_eq!(report.confirmed_facts.len(), 50);
+        assert_eq!(report.key_metrics.len(), 100);
+        assert_eq!(report.related_events.len(), 100);
+        assert!(
+            report
+                .limitations
+                .iter()
+                .any(|limit| limit.contains("Showing 50 of 300 confirmed observations")),
+            "{:?}",
+            report.limitations
+        );
+        assert!(
+            report
+                .limitations
+                .iter()
+                .any(|limit| limit.contains("Showing 100 of 101 key metrics"))
+        );
+        assert!(
+            report
+                .limitations
+                .iter()
+                .any(|limit| limit.contains("Showing 100 of 199 related events"))
         );
     }
 }

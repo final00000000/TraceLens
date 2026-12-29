@@ -23,8 +23,8 @@ use tracelens_storage::{
     DiagnosticHistoryQuery, DiagnosticTaskCursor, EventOrder, EventQuery, FileActivityQuery,
     FileProcessAssociation, KnowledgeCandidateOrigin, KnowledgeCaseQuery, MetricOrder, MetricQuery,
     NetworkEventQuery, RelationQuery, StorageError, StorageService, StoredDiagnosticHistory,
-    StoredEvent, StoredFileActivity, StoredKnowledgeCase, StoredMetricSample, StoredNetworkEvent,
-    StoredSession,
+    StoredDiagnosticTask, StoredEvent, StoredFileActivity, StoredKnowledgeCase, StoredMetricSample,
+    StoredNetworkEvent, StoredSession,
 };
 
 use crate::app::SharedStorage;
@@ -47,12 +47,9 @@ enum UiProvider {
 
 impl UiProvider {
     const ALL: [(Self, &'static str); 3] = [
-        (
-            Self::LocalEvidenceSummary,
-            "Built-in local evidence summary",
-        ),
-        (Self::LocalModel, "Local OpenAI-compatible model"),
-        (Self::ExternalCompatible, "External OpenAI-compatible API"),
+        (Self::LocalEvidenceSummary, "内置本地证据摘要"),
+        (Self::LocalModel, "本地 OpenAI 兼容模型"),
+        (Self::ExternalCompatible, "外部 OpenAI 兼容 API"),
     ];
 }
 
@@ -68,18 +65,18 @@ impl AssistantWindow {
     const ALL: [(Self, &'static str, Duration); 4] = [
         (
             Self::FifteenMinutes,
-            "15 minutes",
+            "15 分钟",
             Duration::from_secs(15 * 60),
         ),
-        (Self::OneHour, "1 hour", Duration::from_secs(60 * 60)),
+        (Self::OneHour, "1 小时", Duration::from_secs(60 * 60)),
         (
             Self::TwentyFourHours,
-            "24 hours",
+            "24 小时",
             Duration::from_secs(24 * 60 * 60),
         ),
         (
             Self::SevenDays,
-            "7 days",
+            "7 天",
             Duration::from_secs(7 * 24 * 60 * 60),
         ),
     ];
@@ -187,6 +184,7 @@ pub(crate) struct AssistantCenter {
     model_worker: Option<Worker<ModelResult>>,
     export_worker: Option<Worker<PathBuf>>,
     prepared: Option<PreparedQuery>,
+    model_request_prepared: Option<PreparedQuery>,
     knowledge_answer: Option<KnowledgeAnswer>,
     report: Option<AssistantReport>,
     history: Vec<HistoryEntry>,
@@ -201,14 +199,11 @@ impl AssistantCenter {
                 Ok(key) => (key.is_some(), None),
                 Err(error) if error.kind() == std::io::ErrorKind::Unsupported => (
                     false,
-                    Some("Secure API key storage is available on Windows only.".to_owned()),
+                    Some("安全 API 密钥存储仅在 Windows 上可用。".to_owned()),
                 ),
                 Err(_) => (
                     false,
-                    Some(
-                        "Could not read the saved API key from Windows Credential Manager."
-                            .to_owned(),
-                    ),
+                    Some("无法从 Windows 凭据管理器读取已保存的 API 密钥。".to_owned()),
                 ),
             };
         Self {
@@ -235,27 +230,28 @@ impl AssistantCenter {
             model_worker: None,
             export_worker: None,
             prepared: None,
+            model_request_prepared: None,
             knowledge_answer: None,
             report: None,
             history: Vec::new(),
-            status: "Ready. Querying only reads stored TraceLens data.".to_owned(),
+            status: "就绪。查询仅读取已存储的 TraceLens 数据。".to_owned(),
             error: None,
         }
     }
 
     pub(crate) fn render(&mut self, ui: &mut egui::Ui) -> Option<AssistantNavigation> {
         self.poll_workers();
-        ui.heading("AI Assistant");
-        ui.label("Ask about already collected TraceLens data. The built-in summary stays local and does not use a model.");
-        ui.checkbox(&mut self.enabled, "Enable AI Assistant");
+        ui.heading("AI 助手");
+        ui.label("询问已采集的 TraceLens 数据。内置摘要保持本地运行，不使用模型。");
+        ui.checkbox(&mut self.enabled, "启用 AI 助手");
         if !self.enabled {
             self.cancel_workers();
-            ui.label("AI Assistant is disabled. ETW collection, monitoring, storage, and rule diagnostics remain available.");
+            ui.label("AI 助手已禁用。ETW 采集、监控、存储和规则诊断仍然可用。");
             return None;
         }
 
         ui.add_space(8.0);
-        ui.label("Question");
+        ui.label("问题");
         let question_changed = ui
             .add(
                 egui::TextEdit::multiline(&mut self.question)
@@ -267,9 +263,9 @@ impl AssistantCenter {
         if question_changed {
             self.external_consent = false;
         }
-        ui.small("Try “查询历史诊断”, “查询全部历史案例：CPU”, “重复问题”, “对比历史诊断”, or “根据知识库建议进一步采集的数据”. Historical records stay on this device.");
+        ui.small("试试“查询历史诊断”、“查询全部历史案例：CPU”、“重复问题”、“对比历史诊断”或“根据知识库建议进一步采集的数据”。历史记录保留在本设备上。");
         ui.horizontal(|ui| {
-            ui.label("Time range");
+            ui.label("时间范围");
             let previous_window = self.window;
             egui::ComboBox::from_id_salt("assistant_time_range")
                 .selected_text(
@@ -277,7 +273,7 @@ impl AssistantCenter {
                         .iter()
                         .find(|(window, _, _)| *window == self.window)
                         .map(|(_, label, _)| *label)
-                        .unwrap_or("24 hours"),
+                        .unwrap_or("24 小时"),
                 )
                 .show_ui(ui, |ui| {
                     for (window, label, _) in AssistantWindow::ALL {
@@ -287,34 +283,34 @@ impl AssistantCenter {
             if self.window != previous_window {
                 self.external_consent = false;
             }
-            ui.label("Session ID");
+            ui.label("会话 ID");
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut self.session_scope)
                         .desired_width(75.0)
-                        .hint_text("all"),
+                        .hint_text("全部"),
                 )
                 .changed()
             {
                 self.external_consent = false;
             }
-            ui.label("Monitor run ID");
+            ui.label("监控运行 ID");
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut self.run_scope)
                         .desired_width(75.0)
-                        .hint_text("all"),
+                        .hint_text("全部"),
                 )
                 .changed()
             {
                 self.external_consent = false;
             }
-            ui.label("PID filter");
+            ui.label("PID 筛选");
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut self.process_filter)
                         .desired_width(75.0)
-                        .hint_text("all"),
+                        .hint_text("全部"),
                 )
                 .changed()
             {
@@ -322,28 +318,40 @@ impl AssistantCenter {
             }
         });
         ui.horizontal(|ui| {
-            ui.label("Provider");
+            ui.label("提供商");
             egui::ComboBox::from_id_salt("assistant_provider")
-                .selected_text(UiProvider::ALL.iter().find(|(provider, _)| *provider == self.provider).map(|(_, label)| *label).unwrap_or("Provider"))
+                .selected_text(
+                    UiProvider::ALL
+                        .iter()
+                        .find(|(provider, _)| *provider == self.provider)
+                        .map(|(_, label)| *label)
+                        .unwrap_or("提供商"),
+                )
                 .show_ui(ui, |ui| {
                     for (provider, label) in UiProvider::ALL {
-                        if ui.selectable_value(&mut self.provider, provider, label).changed() {
+                        if ui
+                            .selectable_value(&mut self.provider, provider, label)
+                            .changed()
+                        {
                             self.external_consent = false;
                             self.external_test_consent = false;
                         }
                     }
                 });
             let busy = self.query_worker.is_some() || self.model_worker.is_some();
-            if ui.add_enabled(!busy, egui::Button::new("Read stored evidence")).clicked() {
+            if ui
+                .add_enabled(!busy, egui::Button::new("读取已存储证据"))
+                .clicked()
+            {
                 self.start_query();
             }
-            if busy && ui.button("Cancel").clicked() {
+            if busy && ui.button("取消").clicked() {
                 self.cancel_workers();
-                self.status = "Cancellation requested. The active bounded query or model request is stopping.".to_owned();
+                self.status = "已请求取消。当前进行的有界查询或模型请求正在停止。".to_owned();
             }
         });
 
-        ui.collapsing("Provider configuration and privacy", |ui| {
+        ui.collapsing("提供商配置与隐私", |ui| {
             self.render_provider_config(ui)
         });
         if let Some(status) = &self.credential_status {
@@ -356,23 +364,20 @@ impl AssistantCenter {
 
         if !self.history.is_empty() && self.query_worker.is_none() && self.model_worker.is_none() {
             let mut selected_history = None;
-            ui.collapsing(
-                format!("Conversation history · {}", self.history.len()),
-                |ui| {
-                    for (index, entry) in self.history.iter().enumerate().rev().take(20) {
-                        if ui
-                            .small_button(format!(
-                                "{} · {}",
-                                format_timestamp(entry.report.generated_at_unix_ms),
-                                entry.report.question
-                            ))
-                            .clicked()
-                        {
-                            selected_history = Some(index);
-                        }
+            ui.collapsing(format!("对话历史 · {}", self.history.len()), |ui| {
+                for (index, entry) in self.history.iter().enumerate().rev().take(20) {
+                    if ui
+                        .small_button(format!(
+                            "{} · {}",
+                            format_timestamp(entry.report.generated_at_unix_ms),
+                            entry.report.question
+                        ))
+                        .clicked()
+                    {
+                        selected_history = Some(index);
                     }
-                },
-            );
+                }
+            });
             if let Some(index) = selected_history
                 && let Some(entry) = self.history.get(index).cloned()
             {
@@ -412,15 +417,15 @@ impl AssistantCenter {
     ) -> Option<AssistantNavigation> {
         let navigation = render_knowledge_answer(ui, answer);
         if self.provider == UiProvider::LocalEvidenceSummary {
-            ui.small("Select a local model in Provider configuration to request a model-generated historical summary.");
+            ui.small("请在提供商配置中选择本地模型，以请求模型生成的历史摘要。");
             return navigation;
         }
         ui.separator();
-        ui.heading("Model-assisted historical analysis");
+        ui.heading("模型辅助历史分析");
         if ui
             .checkbox(
                 &mut self.include_sensitive_details,
-                "Include saved titles, notes, case descriptions, proposed causes, and solutions",
+                "包含已保存的标题、备注、案例描述、提出的原因和解决方案",
             )
             .changed()
         {
@@ -431,26 +436,23 @@ impl AssistantCenter {
             self.question.trim(),
             self.include_sensitive_details,
         ) else {
-            ui.small("No saved records are available to send for model analysis.");
+            ui.small("没有可发送用于模型分析的已保存记录。");
             return navigation;
         };
         ui.small(format!(
-            "Bounded input · {} saved record(s) · {} to {} · saved data only, without raw ETW payloads.",
+            "有界输入 · {} 条已保存记录 · {} 至 {} · 仅已保存数据，不含原始 ETW 负载。",
             prepared.context.records.len(),
             format_timestamp(prepared.plan.from_unix_ms),
             format_timestamp(prepared.plan.through_unix_ms)
         ));
         ui.small(if self.include_sensitive_details {
-            "Sensitive text is enabled. Case descriptions, saved notes, solutions, and confirmed-cause text may include personal or system details."
+            "敏感文本已启用。案例描述、已保存备注、解决方案和确认根因文本可能包含个人或系统细节。"
         } else {
-            "Sensitive text is disabled. Only saved record identifiers, scenario, severity, timestamps, confidence, and confirmation-presence metadata are sent."
+            "敏感文本已禁用。仅发送已保存记录的标识符、场景、严重程度、时间戳、置信度及是否存在确认元数据。"
         });
         match self.provider {
             UiProvider::LocalModel => {
-                if ui
-                    .button("Analyze saved knowledge with local model")
-                    .clicked()
-                {
+                if ui.button("使用本地模型分析已保存知识").clicked() {
                     self.start_model_request(&prepared, false);
                 }
             }
@@ -458,7 +460,7 @@ impl AssistantCenter {
                 ui.colored_label(
                     egui::Color32::YELLOW,
                     format!(
-                        "External recipient · {}. This sends the question and summaries from {} saved record(s), with their dates and evidence IDs. No raw ETW payloads are sent.",
+                        "外部接收方 · {}。这会发送问题以及 {} 条已保存记录的摘要，包括其日期和证据 ID。不会发送原始 ETW 负载。",
                         self.endpoint.trim(),
                         prepared.context.records.len()
                     ),
@@ -466,7 +468,7 @@ impl AssistantCenter {
                 if ui
                     .checkbox(
                         &mut self.external_consent,
-                        "I explicitly authorize sending these saved records to the external provider",
+                        "我明确授权将这些已保存记录发送至外部提供商",
                     )
                     .changed()
                 {
@@ -475,7 +477,7 @@ impl AssistantCenter {
                 if ui
                     .add_enabled(
                         self.external_consent,
-                        egui::Button::new("Send approved saved knowledge"),
+                        egui::Button::new("发送已批准的已保存知识"),
                     )
                     .clicked()
                 {
@@ -502,7 +504,7 @@ impl AssistantCenter {
                 .collect::<Vec<_>>()
                 .join(", ");
             let mut summary = format!(
-                "Saved diagnostic history record #{}. Scenario {}. Type {:?}. Severity {:?}. Diagnostic interval {} to {}. Archived {}. Matched rule versions {}. Source gaps {}.",
+                "已保存诊断历史记录 #{}。场景 {}。类型 {:?}。严重级别 {:?}。诊断区间 {} 至 {}。已归档 {}。匹配规则版本 {}。源缺口 {}。",
                 entry.history_id,
                 entry.scenario_id,
                 entry.case_type,
@@ -511,7 +513,7 @@ impl AssistantCenter {
                 format_knowledge_time(entry.end),
                 entry.archived,
                 if matched_rules.is_empty() {
-                    "unavailable".to_owned()
+                    "不可用".to_owned()
                 } else {
                     matched_rules
                 },
@@ -519,7 +521,7 @@ impl AssistantCenter {
             );
             if include_sensitive_details {
                 summary.push_str(&format!(
-                    " Saved title {}. User notes {}.",
+                    " 已保存标题 {}。用户备注 {}。",
                     entry.title, entry.notes
                 ));
             }
@@ -533,7 +535,7 @@ impl AssistantCenter {
         }
         for case in &answer.cases {
             let mut summary = format!(
-                "Saved diagnosis case #{}. Created {}. Evidence confidence {:?}. Stored evidence references {}. Evidence list truncated {}. User-confirmed cause recorded {}.",
+                "已保存诊断案例 #{}。创建时间 {}。证据置信度 {:?}。已存储证据引用 {} 条。证据列表已截断 {}。是否记录用户确认根因 {}。",
                 case.case_id,
                 format_knowledge_time(case.created_at),
                 case.confidence,
@@ -543,24 +545,24 @@ impl AssistantCenter {
             );
             if include_sensitive_details {
                 summary.push_str(&format!(
-                " Title {}. Problem description {}. Environment {}. Symptoms {}. Diagnostic process {}. Solution {}.",
-                case.title,
-                case.problem_description,
-                case.environment,
-                case.symptoms,
-                case.diagnostic_process,
-                case.solution
-            ));
+                    " 标题 {}。问题描述 {}。环境 {}。症状 {}。诊断过程 {}。解决方案 {}。",
+                    case.title,
+                    case.problem_description,
+                    case.environment,
+                    case.symptoms,
+                    case.diagnostic_process,
+                    case.solution
+                ));
                 if let Some(confirmation) = &case.confirmation {
                     summary.push_str(&format!(
-                        " User-confirmed cause {} (confirmed {}).",
+                        " 用户确认根因 {}（确认时间 {}）。",
                         confirmation.description,
                         format_knowledge_time(confirmation.confirmed_at)
                     ));
                 }
                 for candidate in case.observed_candidates.iter().take(8) {
                     summary.push_str(&format!(
-                        " Observed candidate {:?}: {}.",
+                        " 观察到的候选 {:?}：{}。",
                         candidate.origin, candidate.description
                     ));
                 }
@@ -648,12 +650,12 @@ impl AssistantCenter {
 
     fn render_provider_config(&mut self, ui: &mut egui::Ui) {
         if self.provider == UiProvider::LocalEvidenceSummary {
-            ui.label("The built-in provider summarizes verified observations without a model or network request.");
-            ui.label("No system telemetry is sent outside TraceLens.");
+            ui.label("内置提供商无需模型或网络请求即可汇总已验证的观察结果。");
+            ui.label("不会向 TraceLens 之外发送任何系统遥测数据。");
             return;
         }
         ui.horizontal(|ui| {
-            ui.label("OpenAI-compatible endpoint");
+            ui.label("OpenAI 兼容端点");
             if ui
                 .add(egui::TextEdit::singleline(&mut self.endpoint).desired_width(390.0))
                 .changed()
@@ -663,7 +665,7 @@ impl AssistantCenter {
             }
         });
         ui.horizontal(|ui| {
-            ui.label("Model");
+            ui.label("模型");
             if ui
                 .add(egui::TextEdit::singleline(&mut self.model).desired_width(180.0))
                 .changed()
@@ -671,7 +673,7 @@ impl AssistantCenter {
                 self.external_consent = false;
                 self.external_test_consent = false;
             }
-            ui.label("Timeout seconds");
+            ui.label("超时秒数");
             if ui
                 .add(egui::DragValue::new(&mut self.timeout_seconds).range(2..=120))
                 .changed()
@@ -679,7 +681,7 @@ impl AssistantCenter {
                 self.external_consent = false;
                 self.external_test_consent = false;
             }
-            ui.label("Temperature");
+            ui.label("温度");
             if ui
                 .add(
                     egui::DragValue::new(&mut self.temperature)
@@ -693,7 +695,7 @@ impl AssistantCenter {
             }
         });
         ui.horizontal(|ui| {
-            ui.label("Output tokens");
+            ui.label("输出 Token 数");
             if ui
                 .add(egui::DragValue::new(&mut self.max_output_tokens).range(64..=4_096))
                 .changed()
@@ -704,26 +706,29 @@ impl AssistantCenter {
             let test_enabled =
                 self.provider != UiProvider::ExternalCompatible || self.external_test_consent;
             if ui
-                .add_enabled(test_enabled, egui::Button::new("Test model connection"))
+                .add_enabled(test_enabled, egui::Button::new("测试模型连接"))
                 .clicked()
             {
                 self.start_connection_test();
             }
         });
         if self.provider == UiProvider::LocalModel {
-            ui.small("Local model endpoints must use an IPv4 or IPv6 loopback address. This provider does not require external-data consent.");
+            ui.small("本地模型端点必须使用 IPv4 或 IPv6 回环地址。此提供商无需外部数据同意。");
         } else {
-            ui.colored_label(egui::Color32::YELLOW, format!("Configured external recipient · {}. Connection tests send only a generic test prompt and no TraceLens data.", self.endpoint.trim()));
-            ui.checkbox(&mut self.external_test_consent, "I authorize a generic connection test to this external endpoint. No TraceLens telemetry is included.");
+            ui.colored_label(egui::Color32::YELLOW, format!("已配置外部接收方 · {}。连接测试仅发送通用测试提示，不包含任何 TraceLens 数据。", self.endpoint.trim()));
+            ui.checkbox(
+                &mut self.external_test_consent,
+                "我授权向此外部端点发送通用连接测试。不包含任何 TraceLens 遥测数据。",
+            );
             ui.horizontal(|ui| {
-                ui.label("API key");
+                ui.label("API 密钥");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.api_key_input)
                         .password(true)
                         .desired_width(230.0)
-                        .hint_text("stored in Credential Manager"),
+                        .hint_text("保存在凭据管理器中"),
                 );
-                if ui.button("Save securely").clicked() {
+                if ui.button("安全保存").clicked() {
                     match tracelens_platform_windows::store_ai_api_key(
                         API_KEY_PROVIDER_ID,
                         &self.api_key_input,
@@ -732,50 +737,49 @@ impl AssistantCenter {
                             self.api_key_input.clear();
                             self.api_key_available = true;
                             self.credential_status =
-                                Some("API key saved to Windows Credential Manager.".to_owned());
+                                Some("API 密钥已保存到 Windows 凭据管理器。".to_owned());
                         }
                         Err(error) => {
-                            self.credential_status =
-                                Some(format!("Could not save API key: {error}"))
+                            self.credential_status = Some(format!("无法保存 API 密钥：{error}"))
                         }
                     }
                 }
-                if self.api_key_available && ui.button("Delete saved key").clicked() {
+                if self.api_key_available && ui.button("删除已保存密钥").clicked() {
                     match tracelens_platform_windows::delete_ai_api_key(API_KEY_PROVIDER_ID) {
                         Ok(()) => {
                             self.api_key_available = false;
-                            self.credential_status = Some("Saved API key deleted.".to_owned());
+                            self.credential_status = Some("已删除保存的 API 密钥。".to_owned());
                         }
                         Err(error) => {
                             self.credential_status =
-                                Some(format!("Could not delete saved API key: {error}"))
+                                Some(format!("无法删除已保存的 API 密钥：{error}"))
                         }
                     }
                 }
             });
-            ui.small("The key is not saved in SQLite, ordinary settings, reports, or request logs. It is held in process memory only while a request is prepared.");
+            ui.small("密钥不会保存在 SQLite、普通设置、报告或请求日志中。仅在准备请求期间驻留在进程内存中。");
         }
     }
 
     fn render_prepared_query(&mut self, ui: &mut egui::Ui, prepared: &PreparedQuery) {
         ui.separator();
-        ui.heading("Read-only query preview");
+        ui.heading("只读查询预览");
         ui.label(format!(
-            "Target: {:?} · time window: {} to {} · evidence: {}",
+            "目标：{:?} · 时间窗口：{} 至 {} · 证据：{}",
             prepared.plan.goal,
             format_timestamp(prepared.plan.from_unix_ms),
             format_timestamp(prepared.plan.through_unix_ms),
             prepared.context.records.len()
         ));
         ui.small(format!(
-            "Filters · session {:?} · monitor run {:?} · PID {:?} · return fields {:?}",
+            "筛选 · 会话 {:?} · 监控运行 {:?} · PID {:?} · 返回字段 {:?}",
             prepared.plan.session_id,
             prepared.plan.monitor_run_id,
             prepared.plan.filters.process_id,
             prepared.plan.return_fields,
         ));
         ui.label(format!(
-            "Sources: {} · max {} records per source, {} total",
+            "数据源：{} · 每源最多 {} 条记录，共 {} 条",
             prepared
                 .plan
                 .sources
@@ -788,18 +792,18 @@ impl AssistantCenter {
         ));
         for coverage in &prepared.context.coverage {
             ui.small(format!(
-                "{:?} · {} observations · {:?}{}",
+                "{:?} · {} 条观察 · {:?}{}",
                 coverage.source,
                 coverage.observed_records,
                 coverage.state,
                 if coverage.limit_reached {
-                    " · limit reached"
+                    " · 已达上限"
                 } else {
                     ""
                 }
             ));
         }
-        egui::CollapsingHeader::new("Evidence preview")
+        egui::CollapsingHeader::new("证据预览")
             .default_open(false)
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
@@ -808,24 +812,23 @@ impl AssistantCenter {
                         for record in prepared.context.records.iter().take(30) {
                             ui.label(format!(
                                 "{} · {} · {:?}",
-                                record.timestamp_unix_ms.map_or_else(
-                                    || "time unavailable".to_owned(),
-                                    format_timestamp
-                                ),
+                                record
+                                    .timestamp_unix_ms
+                                    .map_or_else(|| "时间不可用".to_owned(), format_timestamp),
                                 record.summary,
                                 record.reference
                             ));
                         }
                         if prepared.context.records.len() > 30 {
                             ui.small(format!(
-                                "Preview shows 30 of {} bounded observations.",
+                                "预览显示 {} 条有界观察中的 30 条。",
                                 prepared.context.records.len()
                             ));
                         }
                     });
             });
         if self.provider == UiProvider::LocalEvidenceSummary {
-            if ui.button("Create local evidence report").clicked() {
+            if ui.button("生成本地证据报告").clicked() {
                 match local_evidence_report(&prepared.plan, &prepared.context, current_unix_ms()) {
                     Ok(report) => {
                         self.report = Some(report);
@@ -834,34 +837,44 @@ impl AssistantCenter {
                         {
                             self.record_report(report, prepared);
                         }
-                        self.status =
-                            "Local evidence report created. No model or network was used."
-                                .to_owned();
+                        self.status = "已生成本地证据报告。未使用模型或网络。".to_owned();
                         self.error = None;
                     }
                     Err(error) => self.error = Some(error.to_string()),
                 }
             }
         } else if self.provider == UiProvider::ExternalCompatible {
-            ui.colored_label(egui::Color32::YELLOW, format!("Recipient · {}. Scope · session {:?}, monitor run {:?}, PID {:?}. This request includes your question, the selected {} to {} UTC window, up to {} records ({} returned), evidence identifiers, timestamps, summaries, metric values, and source coverage. Raw ETW payloads are never sent.", self.endpoint.trim(), prepared.plan.session_id, prepared.plan.monitor_run_id, prepared.plan.filters.process_id, format_timestamp(prepared.plan.from_unix_ms), format_timestamp(prepared.plan.through_unix_ms), prepared.plan.total_record_limit, prepared.context.records.len()));
-            if ui.checkbox(&mut self.include_sensitive_details, "Also send process names, command lines, file paths, and network addresses when present").changed() {
+            ui.colored_label(egui::Color32::YELLOW, format!("接收方 · {}。范围 · 会话 {:?}，监控运行 {:?}，PID {:?}。此请求包含你的问题、所选 {} 至 {} UTC 时间窗口、最多 {} 条记录（实际返回 {} 条）、证据标识符、时间戳、摘要、指标值和源覆盖。绝不会发送原始 ETW 负载。", self.endpoint.trim(), prepared.plan.session_id, prepared.plan.monitor_run_id, prepared.plan.filters.process_id, format_timestamp(prepared.plan.from_unix_ms), format_timestamp(prepared.plan.through_unix_ms), prepared.plan.total_record_limit, prepared.context.records.len()));
+            if ui
+                .checkbox(
+                    &mut self.include_sensitive_details,
+                    "同时发送进程名称、命令行、文件路径和网络地址（如存在）",
+                )
+                .changed()
+            {
                 self.external_consent = false;
             }
-            ui.checkbox(&mut self.external_consent, "I explicitly authorize sending this query and selected evidence to the configured external provider");
+            ui.checkbox(
+                &mut self.external_consent,
+                "我明确授权将此查询和所选证据发送至已配置的外部提供商",
+            );
             if ui
                 .add_enabled(
                     self.external_consent,
-                    egui::Button::new("Send approved evidence to external provider"),
+                    egui::Button::new("发送已批准的证据至外部提供商"),
                 )
                 .clicked()
             {
                 self.start_model_request(prepared, true);
             }
-        } else if ui.button("Analyze with local model").clicked() {
+        } else if ui.button("使用本地模型分析").clicked() {
             self.start_model_request(prepared, false);
         }
         if self.provider == UiProvider::LocalModel {
-            ui.checkbox(&mut self.include_sensitive_details, "Include process names, command lines, file paths, and network addresses in the local request");
+            ui.checkbox(
+                &mut self.include_sensitive_details,
+                "在本地请求中包含进程名称、命令行、文件路径和网络地址",
+            );
         }
     }
 
@@ -872,35 +885,35 @@ impl AssistantCenter {
     ) -> Option<AssistantNavigation> {
         let mut pending_navigation = None;
         ui.separator();
-        ui.heading("Diagnostic result");
+        ui.heading("诊断结果");
         ui.label(&report.summary);
         if !report.summary_evidence.is_empty() {
             ui.horizontal_wrapped(|ui| {
-                ui.small("Summary evidence");
+                ui.small("摘要证据");
                 for reference in &report.summary_evidence {
-                    if ui.small_button(format!("Open {reference:?}")).clicked() {
+                    if ui.small_button(format!("打开 {reference:?}")).clicked() {
                         pending_navigation = Some(self.navigation_for(reference));
                     }
                 }
             });
         }
         ui.label(format!(
-            "Evidence strength: {:?} · {} confirmed observation(s) · {} process instance(s)",
+            "证据强度：{:?} · {} 条已确认观察 · {} 个进程实例",
             report.evidence_strength,
             report.confirmed_facts.len(),
             report.involved_processes.len()
         ));
         if !report.confirmed_facts.is_empty() {
-            ui.collapsing("Confirmed observations and evidence", |ui| {
+            ui.collapsing("已确认观察与证据", |ui| {
                 for fact in &report.confirmed_facts {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(format!(
                             "{} — {}",
                             fact.timestamp_unix_ms
-                                .map_or_else(|| "time unavailable".to_owned(), format_timestamp),
+                                .map_or_else(|| "时间不可用".to_owned(), format_timestamp),
                             fact.description
                         ));
-                        if ui.small_button("Open source").clicked() {
+                        if ui.small_button("打开来源").clicked() {
                             pending_navigation = Some(self.navigation_for(&fact.evidence));
                         }
                     });
@@ -908,31 +921,31 @@ impl AssistantCenter {
             });
         }
         if !report.involved_processes.is_empty() {
-            ui.collapsing("Involved process instances", |ui| {
+            ui.collapsing("涉及进程实例", |ui| {
                 for process in &report.involved_processes {
                     ui.label(format!(
-                        "session {} · process start event {}",
+                        "会话 {} · 进程启动事件 {}",
                         process.session_id, process.start_event_id
                     ));
                 }
             });
         }
         if !report.key_metrics.is_empty() {
-            ui.collapsing("Key metrics", |ui| {
+            ui.collapsing("关键指标", |ui| {
                 for metric in &report.key_metrics {
                     ui.horizontal(|ui| {
                         ui.label(format!(
                             "{} · {} {} · {} · {:?}",
                             metric.metric.metric_type,
-                            metric.metric.value.map_or_else(
-                                || "unavailable".to_owned(),
-                                |value| format!("{value:.2}")
-                            ),
+                            metric
+                                .metric
+                                .value
+                                .map_or_else(|| "不可用".to_owned(), |value| format!("{value:.2}")),
                             metric.metric.unit,
                             metric.metric.collection_status,
                             metric.evidence
                         ));
-                        if ui.small_button("Open metric").clicked() {
+                        if ui.small_button("打开指标").clicked() {
                             pending_navigation = Some(self.navigation_for(&metric.evidence));
                         }
                     });
@@ -940,11 +953,11 @@ impl AssistantCenter {
             });
         }
         if !report.possible_causes.is_empty() {
-            ui.collapsing("Evidence-based inferences", |ui| {
+            ui.collapsing("基于证据的推断", |ui| {
                 for claim in &report.possible_causes {
                     ui.label(&claim.text);
                     for reference in &claim.evidence {
-                        if ui.small_button(format!("Open {reference:?}")).clicked() {
+                        if ui.small_button(format!("打开 {reference:?}")).clicked() {
                             pending_navigation = Some(self.navigation_for(reference));
                         }
                     }
@@ -952,54 +965,66 @@ impl AssistantCenter {
             });
         }
         if !report.unverified_hypotheses.is_empty() {
-            ui.collapsing("Unverified hypotheses", |ui| {
+            ui.collapsing("未经验证的假设", |ui| {
                 for claim in &report.unverified_hypotheses {
                     ui.label(&claim.text);
                     if !claim.evidence.is_empty() {
-                        ui.small("These hypotheses still require verification.");
+                        ui.small("这些假设仍需验证。");
                     }
                 }
             });
         }
         if !report.further_data.is_empty() {
-            ui.collapsing("Further data to collect", |ui| {
+            ui.collapsing("需进一步采集的数据", |ui| {
                 for recommendation in &report.further_data {
                     ui.label(format!("• {recommendation}"));
                 }
             });
         }
         if !report.suggestions.is_empty() {
-            ui.collapsing("Suggested next steps", |ui| {
-                ui.small("Suggestions are informational and do not execute system operations.");
+            ui.collapsing("建议的后续步骤", |ui| {
+                ui.small("建议仅供参考，不会执行系统操作。");
                 for suggestion in &report.suggestions {
                     ui.label(format!("• {suggestion}"));
                 }
             });
         }
         if !report.limitations.is_empty() {
-            ui.collapsing("Uncertainty and data limitations", |ui| {
+            ui.collapsing("不确定性与数据限制", |ui| {
                 for limitation in &report.limitations {
                     ui.label(format!("• {limitation}"));
                 }
             });
         }
         ui.horizontal(|ui| {
-            if ui.button("Copy report").clicked() {
+            if ui.button("复制报告").clicked() {
                 ui.ctx().copy_text(report_to_markdown(report));
             }
-            if ui.add_enabled(self.export_worker.is_none(), egui::Button::new("Export local JSON report")).clicked() {
+            if ui
+                .add_enabled(
+                    self.export_worker.is_none(),
+                    egui::Button::new("导出本地 JSON 报告"),
+                )
+                .clicked()
+            {
                 self.start_export(report.clone());
             }
             if self.prepared.is_some() && self.provider != UiProvider::LocalEvidenceSummary {
-                let label = if self.provider == UiProvider::ExternalCompatible { "Re-analyze with external model" } else { "Re-analyze with local model" };
+                let label = if self.provider == UiProvider::ExternalCompatible {
+                    "使用外部模型重新分析"
+                } else {
+                    "使用本地模型重新分析"
+                };
                 if ui.button(label).clicked() {
                     self.external_consent = false;
                     if self.provider == UiProvider::ExternalCompatible {
-                        self.status = "Review the evidence preview and confirm external sending before re-analysis.".to_owned();
-                    } else if let Some(prepared) = self.prepared.as_ref().map(|prepared| PreparedQuery {
-                        plan: prepared.plan.clone(),
-                        context: prepared.context.clone(),
-                    }) {
+                        self.status = "重新分析前请查看证据预览并确认外部发送。".to_owned();
+                    } else if let Some(prepared) =
+                        self.prepared.as_ref().map(|prepared| PreparedQuery {
+                            plan: prepared.plan.clone(),
+                            context: prepared.context.clone(),
+                        })
+                    {
                         self.start_model_request(&prepared, false);
                     }
                 }
@@ -1007,7 +1032,7 @@ impl AssistantCenter {
         });
         if let Some(worker) = &self.export_worker {
             let _ = worker;
-            ui.label("Writing local report export…");
+            ui.label("正在写入本地报告导出…");
         }
         pending_navigation
     }
@@ -1021,11 +1046,11 @@ impl AssistantCenter {
             if value.is_empty() {
                 Ok(None)
             } else {
-                let id = value.parse::<i64>().map_err(|_| {
-                    "Session and monitor run filters must be positive numeric IDs.".to_owned()
-                })?;
+                let id = value
+                    .parse::<i64>()
+                    .map_err(|_| "会话和监控运行筛选必须为正整数 ID。".to_owned())?;
                 if id <= 0 {
-                    Err("Session and monitor run filters must be positive numeric IDs.".to_owned())
+                    Err("会话和监控运行筛选必须为正整数 ID。".to_owned())
                 } else {
                     Ok(Some(id))
                 }
@@ -1051,7 +1076,7 @@ impl AssistantCenter {
             match self.process_filter.trim().parse::<u32>() {
                 Ok(process_id) if process_id > 0 => Some(process_id),
                 _ => {
-                    self.error = Some("PID filter must be a positive unsigned integer.".to_owned());
+                    self.error = Some("PID 筛选必须为正的无符号整数。".to_owned());
                     return;
                 }
             }
@@ -1060,7 +1085,7 @@ impl AssistantCenter {
             .iter()
             .find(|(window, _, _)| *window == self.window)
         else {
-            self.error = Some("Selected time range is invalid.".to_owned());
+            self.error = Some("所选时间范围无效。".to_owned());
             return;
         };
         let through = current_unix_ms();
@@ -1072,7 +1097,7 @@ impl AssistantCenter {
             }
             if process_id.is_some() || session_id.is_some() || monitor_run_id.is_some() {
                 self.error = Some(
-                    "Session, monitor run, and PID filters apply to live evidence. Clear them for a saved knowledge query. Knowledge Base supports filtering saved history by a stable process instance."
+                    "会话、监控运行和 PID 筛选适用于实时证据。进行已保存知识查询时请清除这些筛选。知识库支持按稳定的进程实例筛选已保存历史。"
                         .to_owned(),
                 );
                 return;
@@ -1134,19 +1159,18 @@ impl AssistantCenter {
                     handle: Some(handle),
                 });
                 self.prepared = None;
+                self.model_request_prepared = None;
                 self.knowledge_answer = None;
                 self.report = None;
                 self.external_consent = false;
                 self.error = None;
                 self.status = if is_knowledge_query {
-                    "Searching saved knowledge locally on a background worker…".to_owned()
+                    "正在后台工作线程中本地搜索已保存知识…".to_owned()
                 } else {
-                    "Reading bounded evidence from SQLite on a background worker…".to_owned()
+                    "正在后台工作线程中从 SQLite 读取有界证据…".to_owned()
                 };
             }
-            Err(error) => {
-                self.error = Some(format!("Could not start evidence query worker: {error}"))
-            }
+            Err(error) => self.error = Some(format!("无法启动证据查询工作线程：{error}")),
         }
     }
 
@@ -1155,7 +1179,7 @@ impl AssistantCenter {
             return;
         }
         if self.provider == UiProvider::ExternalCompatible && !external_authorized {
-            self.status = "External request is waiting for explicit consent.".to_owned();
+            self.status = "外部请求正在等待显式同意。".to_owned();
             return;
         }
         let kind = match self.provider {
@@ -1175,13 +1199,13 @@ impl AssistantCenter {
             match tracelens_platform_windows::load_ai_api_key(API_KEY_PROVIDER_ID) {
                 Ok(Some(key)) => Some(key),
                 Ok(None) => {
-                    self.error = Some("Save an API key in Windows Credential Manager before using the external provider.".to_owned());
+                    self.error = Some(
+                        "使用外部提供商前，请先在 Windows 凭据管理器中保存 API 密钥。".to_owned(),
+                    );
                     return;
                 }
                 Err(error) => {
-                    self.error = Some(format!(
-                        "Could not read API key from Windows Credential Manager: {error}"
-                    ));
+                    self.error = Some(format!("无法从 Windows 凭据管理器读取 API 密钥：{error}"));
                     return;
                 }
             }
@@ -1225,20 +1249,26 @@ impl AssistantCenter {
         let handle = thread::Builder::new()
             .name("tracelens-ai-model-request".to_owned())
             .spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
                 let result = match runtime {
                     Ok(runtime) => runtime.block_on(async {
                         if plan.question.is_empty() {
-                            return Err("Question is empty.".to_owned());
+                            return Err("问题为空。".to_owned());
                         }
-                        let response = provider.complete(&request, &worker_cancel).await.map_err(|error| error.to_string())?;
-                        let draft: ModelDraft = serde_json::from_str(&response)
-                            .map_err(|_| "Model output was rejected because it was not strict TraceLens report JSON.".to_owned())?;
+                        let response = provider
+                            .complete(&request, &worker_cancel)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        let draft: ModelDraft = serde_json::from_str(&response).map_err(|_| {
+                            "模型输出被拒绝，因为它不是严格的 TraceLens 报告 JSON。".to_owned()
+                        })?;
                         let report = assemble_report(&plan, &context, draft, current_unix_ms())
                             .map_err(|error| error.to_string())?;
                         Ok(ModelResult::Report(Box::new(report)))
                     }),
-                    Err(_) => Err("Could not initialize the model request runtime.".to_owned()),
+                    Err(_) => Err("无法初始化模型请求运行时。".to_owned()),
                 };
                 let _ = sender.send(result);
             });
@@ -1249,17 +1279,16 @@ impl AssistantCenter {
                     receiver,
                     handle: Some(handle),
                 });
+                self.model_request_prepared = Some(prepared.clone());
                 self.external_consent = false;
                 self.error = None;
                 self.status = if kind == ProviderKind::ExternalOpenAiCompatible {
-                    "Sending the approved, bounded payload to the external provider…".to_owned()
+                    "正在向外部提供商发送已批准的有界负载…".to_owned()
                 } else {
-                    "Analyzing the bounded evidence with the local model…".to_owned()
+                    "正在使用本地模型分析有界证据…".to_owned()
                 };
             }
-            Err(error) => {
-                self.error = Some(format!("Could not start model request worker: {error}"))
-            }
+            Err(error) => self.error = Some(format!("无法启动模型请求工作线程：{error}")),
         }
     }
 
@@ -1271,26 +1300,25 @@ impl AssistantCenter {
             UiProvider::LocalModel => ProviderKind::LocalModel,
             UiProvider::ExternalCompatible => ProviderKind::ExternalOpenAiCompatible,
             UiProvider::LocalEvidenceSummary => {
-                self.status =
-                    "The built-in local summary has no model endpoint to test.".to_owned();
+                self.status = "内置本地摘要没有可测试的模型端点。".to_owned();
                 return;
             }
         };
         if kind == ProviderKind::ExternalOpenAiCompatible && !self.external_test_consent {
-            self.status = "External connection test is waiting for explicit consent.".to_owned();
+            self.status = "外部连接测试正在等待显式同意。".to_owned();
             return;
         }
         let api_key = if kind == ProviderKind::ExternalOpenAiCompatible {
             match tracelens_platform_windows::load_ai_api_key(API_KEY_PROVIDER_ID) {
                 Ok(Some(key)) => Some(key),
                 Ok(None) => {
-                    self.error = Some("Save an API key in Windows Credential Manager before testing the external provider.".to_owned());
+                    self.error = Some(
+                        "测试外部提供商前，请先在 Windows 凭据管理器中保存 API 密钥。".to_owned(),
+                    );
                     return;
                 }
                 Err(error) => {
-                    self.error = Some(format!(
-                        "Could not read API key from Windows Credential Manager: {error}"
-                    ));
+                    self.error = Some(format!("无法从 Windows 凭据管理器读取 API 密钥：{error}"));
                     return;
                 }
             }
@@ -1321,7 +1349,7 @@ impl AssistantCenter {
                 let result = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                    .map_err(|_| "Could not initialize the model connection test.".to_owned())
+                    .map_err(|_| "无法初始化模型连接测试。".to_owned())
                     .and_then(|runtime| {
                         runtime
                             .block_on(provider.test_connection(&worker_cancel))
@@ -1337,16 +1365,14 @@ impl AssistantCenter {
                     receiver,
                     handle: Some(handle),
                 });
+                self.model_request_prepared = None;
                 if kind == ProviderKind::ExternalOpenAiCompatible {
                     self.external_test_consent = false;
                 }
                 self.error = None;
-                self.status =
-                    "Testing provider connection without sending TraceLens telemetry…".to_owned();
+                self.status = "正在测试提供商连接，不发送 TraceLens 遥测数据…".to_owned();
             }
-            Err(error) => {
-                self.error = Some(format!("Could not start provider test worker: {error}"))
-            }
+            Err(error) => self.error = Some(format!("无法启动提供商测试工作线程：{error}")),
         }
     }
 
@@ -1361,7 +1387,7 @@ impl AssistantCenter {
             .name("tracelens-ai-report-export".to_owned())
             .spawn(move || {
                 if worker_cancel.is_cancelled() {
-                    let _ = sender.send(Err("Report export was cancelled.".to_owned()));
+                    let _ = sender.send(Err("报告导出已取消。".to_owned()));
                     return;
                 }
                 let result = export_report(&report).map_err(|error| error.to_string());
@@ -1375,9 +1401,7 @@ impl AssistantCenter {
                     handle: Some(handle),
                 })
             }
-            Err(error) => {
-                self.error = Some(format!("Could not start report export worker: {error}"))
-            }
+            Err(error) => self.error = Some(format!("无法启动报告导出工作线程：{error}")),
         }
     }
 
@@ -1387,7 +1411,7 @@ impl AssistantCenter {
                 Ok(Ok(QueryResult::Live(prepared))) => {
                     join_worker(self.query_worker.take());
                     self.status = format!(
-                        "Evidence query complete. {} record(s) loaded.",
+                        "证据查询完成。已加载 {} 条记录。",
                         prepared.context.records.len()
                     );
                     self.prepared = Some(*prepared);
@@ -1395,19 +1419,18 @@ impl AssistantCenter {
                 }
                 Ok(Ok(QueryResult::Knowledge(answer))) => {
                     join_worker(self.query_worker.take());
-                    self.status =
-                        "Saved knowledge query complete. No model or network was used.".to_owned();
+                    self.status = "已保存知识查询完成。未使用模型或网络。".to_owned();
                     self.knowledge_answer = Some(answer);
                     self.error = None;
                 }
                 Ok(Err(error)) => {
                     join_worker(self.query_worker.take());
                     self.error = Some(error);
-                    self.status = "Evidence query failed.".to_owned();
+                    self.status = "证据查询失败。".to_owned();
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.query_worker = None;
-                    self.error = Some("Evidence query worker stopped without a result.".to_owned());
+                    self.error = Some("证据查询工作线程已停止但未返回结果。".to_owned());
                 }
                 Err(TryRecvError::Empty) => {}
             }
@@ -1416,29 +1439,23 @@ impl AssistantCenter {
             match worker.receiver.try_recv() {
                 Ok(Ok(ModelResult::Report(report))) => {
                     join_worker(self.model_worker.take());
-                    self.status =
-                        "Model response validated and linked to stored evidence.".to_owned();
-                    self.report = Some(*report);
-                    if let (Some(report), Some(prepared)) =
-                        (self.report.clone(), self.prepared.as_ref().cloned())
-                    {
-                        self.record_report(report, prepared);
-                    }
-                    self.error = None;
+                    self.accept_model_report(*report);
                 }
                 Ok(Ok(ModelResult::ConnectionTest)) => {
                     join_worker(self.model_worker.take());
-                    self.status = "Provider connection test succeeded.".to_owned();
+                    self.status = "提供商连接测试成功。".to_owned();
                     self.error = None;
                 }
                 Ok(Err(error)) => {
                     join_worker(self.model_worker.take());
+                    self.model_request_prepared = None;
                     self.error = Some(error);
-                    self.status = "Provider request failed. Collection and non-AI diagnostics remain available.".to_owned();
+                    self.status = "提供商请求失败。采集和非 AI 诊断仍然可用。".to_owned();
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.model_worker = None;
-                    self.error = Some("Model worker stopped without a result.".to_owned());
+                    self.model_request_prepared = None;
+                    self.error = Some("模型工作线程已停止但未返回结果。".to_owned());
                 }
                 Err(TryRecvError::Empty) => {}
             }
@@ -1447,7 +1464,7 @@ impl AssistantCenter {
             match worker.receiver.try_recv() {
                 Ok(Ok(path)) => {
                     join_worker(self.export_worker.take());
-                    self.status = format!("Report exported locally to {}", path.display());
+                    self.status = format!("报告已导出到本地 {}", path.display());
                 }
                 Ok(Err(error)) => {
                     self.export_worker = None;
@@ -1455,7 +1472,7 @@ impl AssistantCenter {
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.export_worker = None;
-                    self.error = Some("Report export worker stopped without a result.".to_owned());
+                    self.error = Some("报告导出工作线程已停止但未返回结果。".to_owned());
                 }
                 Err(TryRecvError::Empty) => {}
             }
@@ -1472,6 +1489,23 @@ impl AssistantCenter {
         if let Some(worker) = &self.export_worker {
             worker.cancel();
         }
+    }
+
+    fn accept_model_report(&mut self, report: AssistantReport) {
+        self.status = "模型响应已验证并关联到已存储证据。".to_owned();
+        let prepared = self
+            .model_request_prepared
+            .take()
+            .or_else(|| self.prepared.clone());
+        self.report = Some(report.clone());
+        if let Some(prepared) = prepared {
+            if prepared.plan.goal == tracelens_assistant::QueryGoal::HistoricalKnowledge {
+                self.knowledge_answer = None;
+                self.prepared = Some(prepared.clone());
+            }
+            self.record_report(report, prepared);
+        }
+        self.error = None;
     }
 
     fn record_report(&mut self, report: AssistantReport, prepared: PreparedQuery) {
@@ -1604,7 +1638,7 @@ fn collect_knowledge(
         answer.cases.truncate(limit);
     }
     if cancellation.is_cancelled() {
-        return Err("Saved knowledge query was cancelled.".to_owned());
+        return Err("已保存知识查询已取消。".to_owned());
     }
     Ok(answer)
 }
@@ -1621,31 +1655,27 @@ fn render_knowledge_answer(
     answer: &KnowledgeAnswer,
 ) -> Option<AssistantNavigation> {
     ui.separator();
-    ui.heading("Saved knowledge");
-    ui.small("Local read-only result. Evidence links point to saved TraceLens records.");
+    ui.heading("已保存知识");
+    ui.small("本地只读结果。证据链接指向已保存的 TraceLens 记录。");
     if answer.history.is_empty() && answer.cases.is_empty() {
-        ui.label("No saved records match this query. Select a wider time range or save a diagnostic in Knowledge Base.");
+        ui.label("没有已保存记录匹配此查询。请选择更宽的时间范围，或在知识库中保存诊断。");
         return None;
     }
     if answer.limited {
-        ui.label(
-            "The result is limited to the newest matching records. Counts describe this subset.",
-        );
+        ui.label("结果仅包含最新的匹配记录。计数描述的是该子集。");
     }
     let mut navigation = None;
     match answer.intent {
         KnowledgeIntent::RepeatedProblems => {
-            ui.heading("Repeated rule findings");
-            ui.small("Each row counts saved tasks with the same matched rule ID and version. This does not establish a shared cause.");
+            ui.heading("重复的规则发现");
+            ui.small("每一行统计具有相同已匹配规则 ID 和版本的已保存任务。这并不确立共同根因。");
             let repeated = repeated_findings(&answer.history);
             if repeated.is_empty() {
-                ui.label(
-                    "No matching rule version appeared in two available reports in this result.",
-                );
+                ui.label("此结果中没有哪个匹配的规则版本出现在两份可用报告中。");
             }
             for ((rule_id, version), entries) in repeated {
                 ui.label(format!(
-                    "{rule_id} v{version} · {} saved tasks",
+                    "{rule_id} v{version} · {} 个已保存任务",
                     entries.len()
                 ));
                 for entry in entries {
@@ -1654,10 +1684,10 @@ fn render_knowledge_answer(
             }
         }
         KnowledgeIntent::Compare => {
-            ui.heading("Saved diagnostic comparison");
-            ui.small("Showing up to four newest matches. Rule counts are descriptive and do not establish a change in anomaly frequency.");
+            ui.heading("已保存诊断对比");
+            ui.small("最多显示四条最新匹配。规则计数仅供参考，不能证明异常频率发生变化。");
             if answer.history.len() < 2 {
-                ui.label("At least two saved diagnostics are needed.");
+                ui.label("至少需要两份已保存诊断。");
             }
             for item in &answer.history {
                 ui.label(format!(
@@ -1665,43 +1695,43 @@ fn render_knowledge_answer(
                     item.entry.scenario_id,
                     item.entry.severity,
                     if item.report_available {
-                        format!("{} matched rule version(s)", item.matched_rules.len())
+                        format!("{} 个匹配的规则版本", item.matched_rules.len())
                     } else {
-                        "rule report unavailable".to_owned()
+                        "规则报告不可用".to_owned()
                     }
                 ));
             }
             if answer.history.len() >= 2 {
-                ui.label("Comparison is currently not comparable. Saved records do not yet provide verified matching capture configurations, system environments, sampling intervals, and data-completeness metadata, so numeric changes are withheld.");
-                ui.small("Open Knowledge Base to inspect the records and any available source-coverage details.");
+                ui.label("当前不可进行对比。已保存记录尚未提供经过验证且相互匹配的采集配置、系统环境、采样间隔和数据完整性元数据，因此不提供数值变化。");
+                ui.small("打开知识库以查看记录及可用的源覆盖详情。");
             }
         }
         KnowledgeIntent::Advice => {
-            ui.heading("What to collect next");
+            ui.heading("下一步应采集什么");
             let mut has_gaps = false;
             for item in &answer.history {
                 for coverage in &item.source_gaps {
                     has_gaps = true;
                     ui.label(format!(
-                        "{:?} · {:?} · {} observed · {} losses · query limit {}",
+                        "{:?} · {:?} · 已观察 {} · 丢失 {} · 查询上限 {}",
                         coverage.source,
                         coverage.state,
                         coverage.observed_records,
                         coverage.losses_reported,
                         if coverage.query_limit_reached {
-                            "reached"
+                            "已达上限"
                         } else {
-                            "not reached"
+                            "未达上限"
                         },
                     ));
-                    ui.small("Review access, collection settings, and source availability for this data source before reproducing the problem.");
+                    ui.small("复现问题前，请检查该数据源的访问权限、采集设置和可用性。");
                     render_history_link(ui, &mut navigation, &item.entry);
                 }
             }
             if !has_gaps {
-                ui.label("These saved reports did not identify a specific source gap. If the problem recurs, record the reproduction window with the same diagnostic scenario before comparing.");
+                ui.label("这些已保存报告未发现特定的源缺口。如果问题再次出现，请在对比前使用相同的诊断场景记录复现窗口。");
             }
-            ui.small("A prior solution is context for follow-up. Verify it against evidence from the current system before applying it.");
+            ui.small("以往的解决方案可作为后续参考。应用前请根据当前系统的证据进行验证。");
         }
         KnowledgeIntent::History | KnowledgeIntent::Cases => {}
     }
@@ -1709,13 +1739,13 @@ fn render_knowledge_answer(
         ui.group(|ui| {
             render_history_link(ui, &mut navigation, &item.entry);
             ui.small(format!(
-                "Diagnostic task #{} · {} to {} · {:?}{}",
+                "诊断任务 #{} · {} 至 {} · {:?}{}",
                 item.entry.task_id,
                 format_knowledge_time(item.entry.start),
                 format_knowledge_time(item.entry.end),
                 item.entry.severity,
                 if item.entry.archived {
-                    " · archived"
+                    " · 已归档"
                 } else {
                     ""
                 },
@@ -1729,7 +1759,7 @@ fn render_knowledge_answer(
         ui.group(|ui| {
             if ui
                 .link(format!(
-                    "Case #{} · {} · {}",
+                    "案例 #{} · {} · {}",
                     case.case_id,
                     format_knowledge_time(case.created_at),
                     case.title
@@ -1744,33 +1774,33 @@ fn render_knowledge_answer(
             ui.label(&case.problem_description);
             if let Some(confirmation) = &case.confirmation {
                 ui.label(format!(
-                    "User-confirmed cause · {} · {}",
+                    "用户确认的根因 · {} · {}",
                     format_knowledge_time(confirmation.confirmed_at),
                     confirmation.description
                 ));
             } else {
-                ui.small("No user-confirmed cause recorded.");
+                ui.small("未记录用户确认的根因。");
             }
             for candidate in case.observed_candidates.iter().take(8) {
                 let origin = match candidate.origin {
-                    KnowledgeCandidateOrigin::RuleFinding => "Rule finding",
-                    KnowledgeCandidateOrigin::AiInference => "AI inference",
+                    KnowledgeCandidateOrigin::RuleFinding => "规则发现",
+                    KnowledgeCandidateOrigin::AiInference => "AI 推断",
                 };
                 ui.small(format!("{origin} · {}", candidate.description));
             }
             ui.small(format!(
-                "Saved-case evidence confidence · {:?}{}",
+                "已保存案例的证据置信度 · {:?}{}",
                 case.confidence,
                 if case.evidence_truncated {
-                    " · evidence list truncated"
+                    " · 证据列表已截断"
                 } else {
                     ""
                 }
             ));
             if !case.solution.is_empty() {
-                ui.label(format!("Saved solution · {}", case.solution));
+                ui.label(format!("已保存解决方案 · {}", case.solution));
             }
-            ui.collapsing(format!("Saved evidence · {}", case.evidence.len()), |ui| {
+            ui.collapsing(format!("已保存证据 · {}", case.evidence.len()), |ui| {
                 for source in case.evidence.iter().take(20) {
                     if let Some(reference) = knowledge_evidence_reference(source) {
                         if ui.link(format!("{source:?}")).clicked() {
@@ -1784,7 +1814,7 @@ fn render_knowledge_answer(
                     }
                 }
                 if case.evidence.len() > 20 {
-                    ui.small("Open the case to inspect its other saved references.");
+                    ui.small("打开案例以查看其其他已保存引用。");
                 }
             });
         });
@@ -1799,7 +1829,7 @@ fn render_history_link(
 ) {
     if ui
         .link(format!(
-            "History #{} · {} · {}",
+            "历史 #{} · {} · {}",
             entry.history_id,
             format_knowledge_time(entry.created_at),
             entry.title,
@@ -1814,7 +1844,7 @@ fn render_history_link(
 }
 
 fn format_knowledge_time(value: SystemTime) -> String {
-    system_time_to_unix_ms(value).map_or_else(|| "time unavailable".to_owned(), format_timestamp)
+    system_time_to_unix_ms(value).map_or_else(|| "时间不可用".to_owned(), format_timestamp)
 }
 
 type MatchedRule = (String, u32);
@@ -1889,16 +1919,54 @@ fn knowledge_evidence_reference(value: &DiagnosticEvidenceReference) -> Option<E
     reference.validate().ok().map(|()| reference)
 }
 
+fn diagnostic_task_in_scope(
+    task: &StoredDiagnosticTask,
+    session_id: Option<i64>,
+    monitor_run_id: Option<i64>,
+) -> bool {
+    session_id.is_none_or(|selected| task.session_id == Some(selected))
+        && monitor_run_id.is_none_or(|selected| task.monitor_run_id == Some(selected))
+}
+
+/// A saved rule report belongs to the task's selected session and monitor run.
+/// Match evidence that names a different session must not be counted or cited
+/// for a session-scoped query.
+fn rule_match_in_scope(
+    matched: &tracelens_analysis::rules::RuleMatch,
+    session_id: Option<i64>,
+) -> bool {
+    let Some(session_id) = session_id else {
+        return true;
+    };
+    matched
+        .evidence_references
+        .iter()
+        .all(|reference| match reference {
+            tracelens_analysis::EvidenceReference::StoredEvent {
+                session_id: actual, ..
+            }
+            | tracelens_analysis::EvidenceReference::StoredNetworkEvent {
+                session_id: actual,
+                ..
+            } => *actual == session_id,
+            tracelens_analysis::EvidenceReference::StoredFileActivity {
+                session_id: actual,
+                ..
+            } => (*actual).is_none_or(|actual| actual == session_id),
+            tracelens_analysis::EvidenceReference::MetricSample { .. } => true,
+        })
+}
+
 fn collect_evidence(
     storage: &SharedStorage,
     plan: &QueryPlan,
     cancellation: &CancellationToken,
 ) -> Result<EvidenceContext, String> {
     plan.validate().map_err(|error| error.to_string())?;
-    let from = unix_ms_to_system_time(plan.from_unix_ms)
-        .ok_or_else(|| "Query start time is invalid.".to_owned())?;
+    let from =
+        unix_ms_to_system_time(plan.from_unix_ms).ok_or_else(|| "查询开始时间无效。".to_owned())?;
     let through = unix_ms_to_system_time(plan.through_unix_ms)
-        .ok_or_else(|| "Query end time is invalid.".to_owned())?;
+        .ok_or_else(|| "查询结束时间无效。".to_owned())?;
     let needs_sessions = plan.sources.iter().any(|source| {
         matches!(
             source,
@@ -1910,13 +1978,13 @@ fn collect_evidence(
             let session = storage_request(storage, cancellation, |service| {
                 service.get_session(session_id)
             })
-            .map_err(|error| format!("Selected session query failed: {error}"))?;
+            .map_err(|error| format!("所选会话查询失败：{error}"))?;
             (vec![session], false)
         } else {
             let sessions = storage_request(storage, cancellation, |service| {
                 service.list_sessions(SESSION_SCAN_LIMIT)
             })
-            .map_err(|error| format!("Session history query failed: {error}"))?;
+            .map_err(|error| format!("会话历史查询失败：{error}"))?;
             let scan_partial = sessions.len() == SESSION_SCAN_LIMIT;
             let mut matching = sessions
                 .into_iter()
@@ -1934,7 +2002,7 @@ fn collect_evidence(
 
     for source in &plan.sources {
         if cancellation.is_cancelled() {
-            return Err("Evidence query was cancelled.".to_owned());
+            return Err("证据查询已取消。".to_owned());
         }
         let mut records = Vec::new();
         let mut state = if session_scan_partial
@@ -1964,9 +2032,7 @@ fn collect_evidence(
         }
         match source {
             SourceKind::HistoricalKnowledge => {
-                return Err(
-                    "Historical knowledge must use the dedicated local knowledge query.".to_owned(),
-                );
+                return Err("历史知识必须使用专用的本地知识查询。".to_owned());
             }
             SourceKind::ProcessEvents => {
                 if sessions.is_empty() && !session_scan_partial {
@@ -1994,7 +2060,7 @@ fn collect_evidence(
                             records.extend(events.into_iter().filter_map(process_event_record));
                         }
                         Err(_) if cancellation.is_cancelled() => {
-                            return Err("Evidence query was cancelled.".to_owned());
+                            return Err("证据查询已取消。".to_owned());
                         }
                         Err(_) => state = SourceCoverageState::Failed,
                     }
@@ -2036,7 +2102,7 @@ fn collect_evidence(
                                         relation.start_timestamp,
                                     ),
                                     summary: format!(
-                                        "{:?} relation · {:?} confidence",
+                                        "{:?} 关系 · {:?} 置信度",
                                         relation.relation_type, relation.confidence_level
                                     ),
                                     process_instance_id: None,
@@ -2046,7 +2112,7 @@ fn collect_evidence(
                             }
                         }
                         Err(_) if cancellation.is_cancelled() => {
-                            return Err("Evidence query was cancelled.".to_owned());
+                            return Err("证据查询已取消。".to_owned());
                         }
                         Err(_) => state = SourceCoverageState::Failed,
                     }
@@ -2127,7 +2193,7 @@ fn collect_evidence(
                             records.extend(samples.into_iter().map(metric_record));
                         }
                         Err(_) if cancellation.is_cancelled() => {
-                            return Err("Evidence query was cancelled.".to_owned());
+                            return Err("证据查询已取消。".to_owned());
                         }
                         Err(_) => state = SourceCoverageState::Failed,
                     }
@@ -2154,7 +2220,7 @@ fn collect_evidence(
                         records.extend(events.into_iter().map(file_activity_record));
                     }
                     Err(_) if cancellation.is_cancelled() => {
-                        return Err("Evidence query was cancelled.".to_owned());
+                        return Err("证据查询已取消。".to_owned());
                     }
                     Err(_) => state = SourceCoverageState::Failed,
                 }
@@ -2181,7 +2247,7 @@ fn collect_evidence(
                         records.extend(events.into_iter().map(network_event_record));
                     }
                     Err(_) if cancellation.is_cancelled() => {
-                        return Err("Evidence query was cancelled.".to_owned());
+                        return Err("证据查询已取消。".to_owned());
                     }
                     Err(_) => state = SourceCoverageState::Failed,
                 }
@@ -2198,6 +2264,13 @@ fn collect_evidence(
                             state = SourceCoverageState::Partial;
                         }
                         for task in tasks {
+                            if !diagnostic_task_in_scope(
+                                &task,
+                                plan.session_id,
+                                plan.monitor_run_id,
+                            ) {
+                                continue;
+                            }
                             if records.len() >= plan.records_per_source {
                                 limit_reached = true;
                                 break;
@@ -2211,10 +2284,22 @@ fn collect_evidence(
                                         limit_reached = true;
                                         break;
                                     }
-                                    let timestamp = execution
+                                    let scoped_match_times = execution
                                         .matches
-                                        .first()
+                                        .iter()
+                                        .filter(|matched| {
+                                            rule_match_in_scope(matched, plan.session_id)
+                                        })
                                         .map(|matched| matched.time_range.start)
+                                        .collect::<Vec<_>>();
+                                    if !execution.matches.is_empty()
+                                        && scoped_match_times.is_empty()
+                                    {
+                                        continue;
+                                    }
+                                    let timestamp = scoped_match_times
+                                        .first()
+                                        .copied()
                                         .unwrap_or(report.interval.start);
                                     records.push(EvidenceRecord {
                                         reference: EvidenceReference::Rule {
@@ -2225,11 +2310,11 @@ fn collect_evidence(
                                         source: SourceKind::DiagnosticRules,
                                         timestamp_unix_ms: system_time_to_unix_ms(timestamp),
                                         summary: format!(
-                                            "Rule {} v{} · {:?} · {} match(es)",
+                                            "规则 {} v{} · {:?} · {} 次匹配",
                                             execution.rule_id,
                                             execution.rule_version,
                                             execution.state,
-                                            execution.matches.len()
+                                            scoped_match_times.len()
                                         ),
                                         process_instance_id: None,
                                         metric: None,
@@ -2240,7 +2325,7 @@ fn collect_evidence(
                         }
                     }
                     Err(_) if cancellation.is_cancelled() => {
-                        return Err("Evidence query was cancelled.".to_owned());
+                        return Err("证据查询已取消。".to_owned());
                     }
                     Err(_) => state = SourceCoverageState::Failed,
                 }
@@ -2294,27 +2379,27 @@ fn storage_request<T: Send + 'static>(
     request: impl FnOnce(&StorageService) -> Result<Receiver<Result<T, StorageError>>, StorageError>,
 ) -> Result<T, String> {
     if cancellation.is_cancelled() {
-        return Err("Evidence query was cancelled.".to_owned());
+        return Err("证据查询已取消。".to_owned());
     }
     let receiver = {
         let guard = storage
             .lock()
-            .map_err(|_| "Storage service lock is unavailable.".to_owned())?;
+            .map_err(|_| "存储服务锁不可用。".to_owned())?;
         let service = guard
             .as_ref()
-            .ok_or_else(|| "Storage service is not ready.".to_owned())?;
-        request(service).map_err(|error| format!("Storage query could not be queued: {error}"))?
+            .ok_or_else(|| "存储服务尚未就绪。".to_owned())?;
+        request(service).map_err(|error| format!("无法将存储查询排队：{error}"))?
     };
     loop {
         if cancellation.is_cancelled() {
-            return Err("Evidence query was cancelled.".to_owned());
+            return Err("证据查询已取消。".to_owned());
         }
         match receiver.recv_timeout(STORAGE_WAIT_POLL) {
             Ok(Ok(result)) => return Ok(result),
-            Ok(Err(error)) => return Err(format!("Stored evidence query failed: {error}")),
+            Ok(Err(error)) => return Err(format!("已存储证据查询失败：{error}")),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
-                return Err("Storage worker stopped before replying.".to_owned());
+                return Err("存储工作线程在回复前已停止。".to_owned());
             }
         }
     }
@@ -2334,8 +2419,8 @@ fn session_overlaps(
 fn process_event_record(stored: StoredEvent) -> Option<EvidenceRecord> {
     let tracelens_model::TraceEventKind::Process(event) = &stored.event.kind;
     let action = match event.action {
-        tracelens_model::ProcessAction::Started => "process start observed",
-        tracelens_model::ProcessAction::Exited => "process exit observed",
+        tracelens_model::ProcessAction::Started => "观察到进程启动",
+        tracelens_model::ProcessAction::Exited => "观察到进程退出",
     };
     let process_instance_id = (event.action == tracelens_model::ProcessAction::Started).then_some(
         ProcessInstanceReference {
@@ -2379,7 +2464,7 @@ fn metric_record(stored: StoredMetricSample) -> EvidenceRecord {
         .as_ref()
         .map(|identity| {
             format!(
-                " · PID {} · process creation time {} (100 ns)",
+                " · PID {} · 进程创建时间 {}（100 ns）",
                 identity.process_id, identity.creation_time_100ns
             )
         })
@@ -2392,11 +2477,11 @@ fn metric_record(stored: StoredMetricSample) -> EvidenceRecord {
         source: SourceKind::Metrics,
         timestamp_unix_ms: system_time_to_unix_ms(stored.sample.timestamp),
         summary: format!(
-            "{} metric sample · {} {} · {}{}",
+            "{} 指标样本 · {} {} · {}{}",
             metric.metric_type,
             metric
                 .value
-                .map_or_else(|| "unavailable".to_owned(), |value| format!("{value:.2}")),
+                .map_or_else(|| "不可用".to_owned(), |value| format!("{value:.2}")),
             metric.unit,
             metric.collection_status,
             process_key
@@ -2423,7 +2508,7 @@ fn file_activity_record(stored: StoredFileActivity) -> EvidenceRecord {
         source: SourceKind::FileActivity,
         timestamp_unix_ms: stored.event.timestamp.and_then(system_time_to_unix_ms),
         summary: format!(
-            "File-system operation {:?} · source {:?}",
+            "文件系统操作 {:?} · 来源 {:?}",
             stored.event.operation, stored.event.source
         ),
         process_instance_id,
@@ -2461,16 +2546,16 @@ fn network_event_record(stored: StoredNetworkEvent) -> EvidenceRecord {
         source: SourceKind::NetworkActivity,
         timestamp_unix_ms: system_time_to_unix_ms(stored.event.timestamp),
         summary: format!(
-            "TCP/IP provider event {:?} · bytes {} · attribution {}",
+            "TCP/IP 提供程序事件 {:?} · 字节 {} · 归因 {}",
             stored.event.kind,
             stored
                 .event
                 .bytes
-                .map_or_else(|| "not reported".to_owned(), |bytes| bytes.to_string()),
+                .map_or_else(|| "未报告".to_owned(), |bytes| bytes.to_string()),
             if process_instance_id.is_some() {
-                "resolved"
+                "已解析"
             } else {
-                "unknown or ambiguous"
+                "未知或不明确"
             }
         ),
         process_instance_id,
@@ -2512,33 +2597,27 @@ fn export_report(report: &AssistantReport) -> std::io::Result<PathBuf> {
 
 fn report_to_markdown(report: &AssistantReport) -> String {
     let mut text = format!(
-        "# TraceLens AI-assisted diagnostic\n\n{}\n\nEvidence strength: {:?}\n\n",
+        "# TraceLens AI 辅助诊断\n\n{}\n\n证据强度：{:?}\n\n",
         report.summary, report.evidence_strength
     );
-    text.push_str("## Confirmed observations\n");
+    text.push_str("## 已确认观察\n");
     for fact in &report.confirmed_facts {
         text.push_str(&format!("- {} [{:?}]\n", fact.description, fact.evidence));
     }
-    text.push_str(&format!(
-        "\nSummary evidence · {:?}\n",
-        report.summary_evidence
-    ));
-    text.push_str("\n## Evidence-based inferences\n");
+    text.push_str(&format!("\n摘要证据 · {:?}\n", report.summary_evidence));
+    text.push_str("\n## 基于证据的推断\n");
     for claim in &report.possible_causes {
-        text.push_str(&format!(
-            "- {} Evidence: {:?}\n",
-            claim.text, claim.evidence
-        ));
+        text.push_str(&format!("- {} 证据：{:?}\n", claim.text, claim.evidence));
     }
-    text.push_str("\n## Unverified hypotheses\n");
+    text.push_str("\n## 未经验证的假设\n");
     for claim in &report.unverified_hypotheses {
         text.push_str(&format!("- {}\n", claim.text));
     }
-    text.push_str("\n## Further data\n");
+    text.push_str("\n## 进一步数据\n");
     for item in &report.further_data {
         text.push_str(&format!("- {item}\n"));
     }
-    text.push_str("\n## Limitations\n");
+    text.push_str("\n## 限制\n");
     for item in &report.limitations {
         text.push_str(&format!("- {item}\n"));
     }
@@ -2561,7 +2640,7 @@ fn unix_ms_to_system_time(value: i64) -> Option<SystemTime> {
 
 fn format_timestamp(value: i64) -> String {
     if value < 0 {
-        return "invalid timestamp".to_owned();
+        return "无效时间戳".to_owned();
     }
     let seconds = value / 1_000;
     let millis = value % 1_000;
@@ -2587,17 +2666,31 @@ fn format_timestamp(value: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        AssistantCenter, AssistantWindow, KnowledgeAnswer, KnowledgeHistoryMatch, PreparedQuery,
-        UiProvider, coverage_is_complete, format_timestamp, knowledge_evidence_reference,
-        repeated_findings,
+        AssistantCenter, AssistantWindow, EvidenceReference, KnowledgeAnswer,
+        KnowledgeHistoryMatch, PreparedQuery, SESSION_SCAN_LIMIT, UiProvider, collect_evidence,
+        coverage_is_complete, format_timestamp, knowledge_evidence_reference, repeated_findings,
+        system_time_to_unix_ms,
     };
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::time::{Duration, UNIX_EPOCH};
-    use tracelens_analysis::Severity;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use tracelens_analysis::EvidenceReference as AnalysisEvidenceReference;
     use tracelens_analysis::root_cause::{DiagnosticCaseType, DiagnosticEvidenceReference};
-    use tracelens_analysis::rules::{DiagnosticSourceCoverage, DiagnosticSourceState};
-    use tracelens_assistant::{EvidenceContext, KnowledgeIntent, QueryScope, plan_query};
-    use tracelens_storage::StoredDiagnosticHistory;
+    use tracelens_analysis::rules::{
+        DIAGNOSTIC_RUN_REPORT_SCHEMA_VERSION, DiagnosticRunReport, DiagnosticSourceCoverage,
+        DiagnosticSourceState, RuleExecution, RuleExecutionState, RuleMatch,
+    };
+    use tracelens_analysis::{Severity, TimeRange};
+    use tracelens_assistant::{
+        CancellationToken, EvidenceContext, KnowledgeIntent, QueryPlan, QueryScope, SourceCoverage,
+        SourceCoverageState, SourceKind, plan_query,
+    };
+    use tracelens_storage::{
+        DiagnosticTaskState, DiagnosticTaskUpdate, EventStore, StorageService,
+        StorageServiceOptions, StoredDiagnosticHistory,
+    };
 
     fn history_entry(id: i64) -> StoredDiagnosticHistory {
         let timestamp = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
@@ -2617,6 +2710,654 @@ mod tests {
             severity: Severity::High,
             algorithm_version: "test".to_owned(),
         }
+    }
+
+    static NEXT_ASSISTANT_TEST_DIRECTORY: AtomicU64 = AtomicU64::new(1);
+
+    struct AssistantTestDirectory(PathBuf);
+
+    impl AssistantTestDirectory {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "tracelens-assistant-evidence-test-{}-{}",
+                std::process::id(),
+                NEXT_ASSISTANT_TEST_DIRECTORY.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).expect("create dedicated assistant test directory");
+            Self(path)
+        }
+    }
+
+    impl Drop for AssistantTestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct AssistantTestStorage {
+        directory: AssistantTestDirectory,
+        database: PathBuf,
+        shared: Arc<Mutex<Option<StorageService>>>,
+    }
+
+    impl AssistantTestStorage {
+        fn new(database_name: &str) -> Self {
+            let directory = AssistantTestDirectory::new();
+            let database = directory.0.join(database_name);
+            Self {
+                directory,
+                database,
+                shared: Arc::new(Mutex::new(None)),
+            }
+        }
+
+        fn start_service(&self) {
+            let service = StorageService::start(StorageServiceOptions::new(
+                &self.database,
+                self.directory.0.join("etl"),
+            ))
+            .expect("start assistant test storage");
+            *self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(service);
+        }
+
+        fn shared(&self) -> &Arc<Mutex<Option<StorageService>>> {
+            &self.shared
+        }
+    }
+
+    impl Drop for AssistantTestStorage {
+        fn drop(&mut self) {
+            let service = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(service) = service {
+                let _ = service.shutdown();
+            }
+        }
+    }
+
+    fn rule_execution(rule_id: &str, matches: Vec<RuleMatch>) -> RuleExecution {
+        RuleExecution {
+            rule_id: rule_id.to_owned(),
+            rule_version: 1,
+            priority: 10,
+            severity: Severity::Warning,
+            state: if matches.is_empty() {
+                RuleExecutionState::EvaluatedNoMatch
+            } else {
+                RuleExecutionState::Matched
+            },
+            matches,
+            explanation: "assistant scope fixture".to_owned(),
+        }
+    }
+
+    fn rule_match(
+        time_range: &TimeRange,
+        evidence_references: Vec<AnalysisEvidenceReference>,
+    ) -> RuleMatch {
+        RuleMatch {
+            time_range: time_range.clone(),
+            evidence_count: evidence_references.len() as u64,
+            evidence_references,
+            explanation: "assistant scope fixture match".to_owned(),
+        }
+    }
+
+    fn seed_diagnostic_task(
+        store: &mut EventStore,
+        scenario_id: &str,
+        session_id: Option<i64>,
+        monitor_run_id: Option<i64>,
+        interval: &TimeRange,
+        executions: Vec<RuleExecution>,
+    ) -> i64 {
+        let task = store
+            .create_diagnostic_task(scenario_id, Duration::from_secs(600))
+            .expect("create diagnostic task fixture");
+        store
+            .update_diagnostic_task(&DiagnosticTaskUpdate {
+                task_id: task.task_id,
+                state: DiagnosticTaskState::CheckingSources,
+                session_id: None,
+                monitor_run_id: None,
+                error_message: None,
+                report: None,
+            })
+            .expect("check diagnostic task fixture sources");
+        store
+            .update_diagnostic_task(&DiagnosticTaskUpdate {
+                task_id: task.task_id,
+                state: DiagnosticTaskState::Analyzing,
+                session_id,
+                monitor_run_id,
+                error_message: None,
+                report: None,
+            })
+            .expect("start diagnostic task fixture analysis");
+        let report = DiagnosticRunReport {
+            schema_version: DIAGNOSTIC_RUN_REPORT_SCHEMA_VERSION,
+            task_id: task.task_id,
+            scenario_id: scenario_id.to_owned(),
+            interval: interval.clone(),
+            source_coverage: Vec::new(),
+            executions,
+            notes: Vec::new(),
+        };
+        store
+            .update_diagnostic_task(&DiagnosticTaskUpdate {
+                task_id: task.task_id,
+                state: DiagnosticTaskState::Completed,
+                session_id,
+                monitor_run_id,
+                error_message: None,
+                report: Some(report),
+            })
+            .expect("complete diagnostic task fixture");
+        task.task_id
+    }
+
+    fn diagnostic_rules_plan(
+        from_unix_ms: i64,
+        through_unix_ms: i64,
+        session_id: Option<i64>,
+        monitor_run_id: Option<i64>,
+    ) -> QueryPlan {
+        let mut plan = plan_query(
+            "recent anomaly",
+            QueryScope {
+                from_unix_ms,
+                through_unix_ms,
+                session_id,
+                monitor_run_id,
+            },
+        )
+        .unwrap();
+        plan.sources = vec![SourceKind::DiagnosticRules];
+        plan.validate().unwrap();
+        plan
+    }
+
+    fn collect_rule_evidence(
+        storage: &Arc<Mutex<Option<StorageService>>>,
+        plan: &QueryPlan,
+    ) -> EvidenceContext {
+        collect_evidence(storage, plan, &CancellationToken::default())
+            .expect("assistant rule evidence query")
+    }
+
+    fn rule_references(context: &EvidenceContext) -> Vec<(i64, String)> {
+        context
+            .records
+            .iter()
+            .filter_map(|record| match &record.reference {
+                EvidenceReference::Rule {
+                    task_id, rule_id, ..
+                } => Some((*task_id, rule_id.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn diagnostic_rules_coverage(context: &EvidenceContext) -> &SourceCoverage {
+        context
+            .coverage
+            .iter()
+            .find(|item| item.source == SourceKind::DiagnosticRules)
+            .expect("diagnostic rules coverage entry")
+    }
+
+    struct DiagnosticScopeFixture {
+        session_a: i64,
+        session_b: i64,
+        run_a: i64,
+        task_a: i64,
+        task_b: i64,
+        task_a_run_b: i64,
+        task_b_run_a: i64,
+        task_unlinked: i64,
+        task_cross_session: i64,
+        task_mixed: i64,
+        task_old: i64,
+    }
+
+    fn seed_scope_fixture(
+        store: &mut EventStore,
+        now: SystemTime,
+        report_interval: &TimeRange,
+        match_interval: &TimeRange,
+        foreign_match_interval: &TimeRange,
+        old_interval: &TimeRange,
+    ) -> DiagnosticScopeFixture {
+        let session_a = store
+            .create_session("assistant scope session A", now, None)
+            .unwrap();
+        let session_b = store
+            .create_session("assistant scope session B", now, None)
+            .unwrap();
+        let run_a = store
+            .create_monitor_run("assistant scope run A", now)
+            .unwrap();
+        let run_b = store
+            .create_monitor_run("assistant scope run B", now)
+            .unwrap();
+        let event = |session_id: i64, event_id: i64| AnalysisEvidenceReference::StoredEvent {
+            session_id,
+            event_id,
+        };
+        let task_a = seed_diagnostic_task(
+            store,
+            "scope-a",
+            Some(session_a),
+            Some(run_a),
+            report_interval,
+            vec![rule_execution(
+                "rule.a",
+                vec![rule_match(match_interval, vec![event(session_a, 1)])],
+            )],
+        );
+        let task_b = seed_diagnostic_task(
+            store,
+            "scope-b",
+            Some(session_b),
+            Some(run_b),
+            report_interval,
+            vec![rule_execution(
+                "rule.b",
+                vec![rule_match(match_interval, vec![event(session_b, 2)])],
+            )],
+        );
+        let task_a_run_b = seed_diagnostic_task(
+            store,
+            "scope-a-wrong-run",
+            Some(session_a),
+            Some(run_b),
+            report_interval,
+            vec![rule_execution(
+                "rule.a.wrong-run",
+                vec![rule_match(match_interval, vec![event(session_a, 3)])],
+            )],
+        );
+        let task_b_run_a = seed_diagnostic_task(
+            store,
+            "scope-b-wrong-session",
+            Some(session_b),
+            Some(run_a),
+            report_interval,
+            vec![rule_execution(
+                "rule.b.wrong-session",
+                vec![rule_match(match_interval, vec![event(session_b, 4)])],
+            )],
+        );
+        let task_unlinked = seed_diagnostic_task(
+            store,
+            "scope-unlinked",
+            None,
+            None,
+            report_interval,
+            vec![rule_execution(
+                "rule.unlinked",
+                vec![rule_match(match_interval, vec![event(session_a, 5)])],
+            )],
+        );
+        let task_cross_session = seed_diagnostic_task(
+            store,
+            "scope-a-foreign-match",
+            Some(session_a),
+            Some(run_a),
+            report_interval,
+            vec![rule_execution(
+                "rule.a.foreign-match",
+                vec![rule_match(
+                    foreign_match_interval,
+                    vec![event(session_b, 6)],
+                )],
+            )],
+        );
+        let task_mixed = seed_diagnostic_task(
+            store,
+            "scope-a-mixed-match",
+            Some(session_a),
+            Some(run_a),
+            report_interval,
+            vec![rule_execution(
+                "rule.a.mixed",
+                vec![
+                    rule_match(match_interval, vec![event(session_a, 7)]),
+                    rule_match(foreign_match_interval, vec![event(session_b, 8)]),
+                ],
+            )],
+        );
+        let task_old = seed_diagnostic_task(
+            store,
+            "scope-a-old",
+            Some(session_a),
+            Some(run_a),
+            old_interval,
+            vec![rule_execution(
+                "rule.a.old",
+                vec![rule_match(old_interval, vec![event(session_a, 9)])],
+            )],
+        );
+        DiagnosticScopeFixture {
+            session_a,
+            session_b,
+            run_a,
+            task_a,
+            task_b,
+            task_a_run_b,
+            task_b_run_a,
+            task_unlinked,
+            task_cross_session,
+            task_mixed,
+            task_old,
+        }
+    }
+
+    #[test]
+    fn diagnostic_rule_evidence_respects_selected_session_and_monitor_run_scope() {
+        let fixture = AssistantTestStorage::new("assistant-rule-scope.sqlite3");
+        let now = SystemTime::now();
+        let now_ms = system_time_to_unix_ms(now).unwrap();
+        let report_interval = TimeRange {
+            start: now.checked_sub(Duration::from_secs(30)).unwrap(),
+            end: now.checked_add(Duration::from_secs(30)).unwrap(),
+        };
+        let match_interval = TimeRange {
+            start: now.checked_sub(Duration::from_secs(10)).unwrap(),
+            end: now.checked_sub(Duration::from_secs(5)).unwrap(),
+        };
+        let foreign_match_interval = TimeRange {
+            start: now.checked_sub(Duration::from_secs(20)).unwrap(),
+            end: now.checked_sub(Duration::from_secs(15)).unwrap(),
+        };
+        let old_interval = TimeRange {
+            start: now.checked_sub(Duration::from_secs(7_200)).unwrap(),
+            end: now.checked_sub(Duration::from_secs(3_600)).unwrap(),
+        };
+        let scope = {
+            let mut store = EventStore::open(&fixture.database).unwrap();
+            seed_scope_fixture(
+                &mut store,
+                now,
+                &report_interval,
+                &match_interval,
+                &foreign_match_interval,
+                &old_interval,
+            )
+        };
+        fixture.start_service();
+
+        let session_and_run = collect_rule_evidence(
+            fixture.shared(),
+            &diagnostic_rules_plan(
+                now_ms - 60_000,
+                now_ms + 60_000,
+                Some(scope.session_a),
+                Some(scope.run_a),
+            ),
+        );
+        let rules = rule_references(&session_and_run);
+        assert_eq!(rules.len(), 2);
+        assert!(rules.contains(&(scope.task_a, "rule.a".to_owned())));
+        assert!(rules.contains(&(scope.task_mixed, "rule.a.mixed".to_owned())));
+        assert!(!rules.iter().any(|(task_id, _)| {
+            *task_id == scope.task_b
+                || *task_id == scope.task_a_run_b
+                || *task_id == scope.task_b_run_a
+                || *task_id == scope.task_unlinked
+                || *task_id == scope.task_cross_session
+                || *task_id == scope.task_old
+        }));
+        let mixed_record = session_and_run
+            .records
+            .iter()
+            .find(|record| {
+                matches!(
+                    &record.reference,
+                    EvidenceReference::Rule { task_id, .. } if *task_id == scope.task_mixed
+                )
+            })
+            .expect("in-scope mixed execution");
+        assert!(mixed_record.summary.contains("1 次匹配"));
+        assert_eq!(
+            mixed_record.timestamp_unix_ms,
+            system_time_to_unix_ms(match_interval.start)
+        );
+        let coverage = diagnostic_rules_coverage(&session_and_run);
+        assert_eq!(coverage.observed_records, 2);
+        assert_eq!(coverage.state, SourceCoverageState::Available);
+        assert!(!coverage.limit_reached);
+
+        let session_only = collect_rule_evidence(
+            fixture.shared(),
+            &diagnostic_rules_plan(
+                now_ms - 60_000,
+                now_ms + 60_000,
+                Some(scope.session_a),
+                None,
+            ),
+        );
+        let rules = rule_references(&session_only);
+        assert_eq!(rules.len(), 3);
+        assert!(rules.contains(&(scope.task_a, "rule.a".to_owned())));
+        assert!(rules.contains(&(scope.task_a_run_b, "rule.a.wrong-run".to_owned())));
+        assert!(rules.contains(&(scope.task_mixed, "rule.a.mixed".to_owned())));
+
+        let run_only = collect_rule_evidence(
+            fixture.shared(),
+            &diagnostic_rules_plan(now_ms - 60_000, now_ms + 60_000, None, Some(scope.run_a)),
+        );
+        let rules = rule_references(&run_only);
+        assert_eq!(rules.len(), 4);
+        assert!(rules.contains(&(scope.task_a, "rule.a".to_owned())));
+        assert!(rules.contains(&(scope.task_b_run_a, "rule.b.wrong-session".to_owned())));
+        assert!(rules.contains(&(scope.task_cross_session, "rule.a.foreign-match".to_owned())));
+        assert!(rules.contains(&(scope.task_mixed, "rule.a.mixed".to_owned())));
+        let mixed_record = run_only
+            .records
+            .iter()
+            .find(|record| {
+                matches!(
+                    &record.reference,
+                    EvidenceReference::Rule { task_id, .. } if *task_id == scope.task_mixed
+                )
+            })
+            .expect("run-scoped mixed execution");
+        assert!(mixed_record.summary.contains("2 次匹配"));
+
+        let session_b_only = collect_rule_evidence(
+            fixture.shared(),
+            &diagnostic_rules_plan(
+                now_ms - 60_000,
+                now_ms + 60_000,
+                Some(scope.session_b),
+                None,
+            ),
+        );
+        let rules = rule_references(&session_b_only);
+        assert_eq!(rules.len(), 2);
+        assert!(rules.contains(&(scope.task_b, "rule.b".to_owned())));
+        assert!(rules.contains(&(scope.task_b_run_a, "rule.b.wrong-session".to_owned())));
+
+        let session_b_and_run_a = collect_rule_evidence(
+            fixture.shared(),
+            &diagnostic_rules_plan(
+                now_ms - 60_000,
+                now_ms + 60_000,
+                Some(scope.session_b),
+                Some(scope.run_a),
+            ),
+        );
+        let rules = rule_references(&session_b_and_run_a);
+        assert_eq!(rules.len(), 1);
+        assert_eq!(
+            rules[0],
+            (scope.task_b_run_a, "rule.b.wrong-session".to_owned())
+        );
+    }
+
+    #[test]
+    fn diagnostic_rule_evidence_marks_truncated_task_scan_partial() {
+        let fixture = AssistantTestStorage::new("assistant-rule-scan.sqlite3");
+        let now = SystemTime::now();
+        let now_ms = system_time_to_unix_ms(now).unwrap();
+        let report_interval = TimeRange {
+            start: now.checked_sub(Duration::from_secs(30)).unwrap(),
+            end: now.checked_add(Duration::from_secs(30)).unwrap(),
+        };
+        let match_interval = TimeRange {
+            start: now.checked_sub(Duration::from_secs(10)).unwrap(),
+            end: now.checked_sub(Duration::from_secs(5)).unwrap(),
+        };
+        let (selected_session, selected_run) = {
+            let mut store = EventStore::open(&fixture.database).unwrap();
+            let selected_session = store
+                .create_session("assistant scan selected session", now, None)
+                .unwrap();
+            let selected_run = store
+                .create_monitor_run("assistant scan selected run", now)
+                .unwrap();
+            let other_session = store
+                .create_session("assistant scan other session", now, None)
+                .unwrap();
+            let other_run = store
+                .create_monitor_run("assistant scan other run", now)
+                .unwrap();
+            seed_diagnostic_task(
+                &mut store,
+                "scan-selected",
+                Some(selected_session),
+                Some(selected_run),
+                &report_interval,
+                vec![rule_execution(
+                    "rule.selected",
+                    vec![rule_match(
+                        &match_interval,
+                        vec![AnalysisEvidenceReference::StoredEvent {
+                            session_id: selected_session,
+                            event_id: 1,
+                        }],
+                    )],
+                )],
+            );
+            for index in 0..SESSION_SCAN_LIMIT {
+                seed_diagnostic_task(
+                    &mut store,
+                    &format!("scan-other-{index}"),
+                    Some(other_session),
+                    Some(other_run),
+                    &report_interval,
+                    vec![rule_execution(
+                        "rule.other",
+                        vec![rule_match(
+                            &match_interval,
+                            vec![AnalysisEvidenceReference::StoredEvent {
+                                session_id: other_session,
+                                event_id: 100 + index as i64,
+                            }],
+                        )],
+                    )],
+                );
+            }
+            (selected_session, selected_run)
+        };
+        fixture.start_service();
+        let context = collect_rule_evidence(
+            fixture.shared(),
+            &diagnostic_rules_plan(
+                now_ms - 60_000,
+                now_ms + 60_000,
+                Some(selected_session),
+                Some(selected_run),
+            ),
+        );
+        assert!(
+            context.records.is_empty(),
+            "a scope-matched task outside the bounded newest task page must not be replaced by out-of-scope tasks"
+        );
+        let coverage = diagnostic_rules_coverage(&context);
+        assert_eq!(coverage.observed_records, 0);
+        assert_eq!(coverage.state, SourceCoverageState::Partial);
+        assert!(!coverage.limit_reached);
+    }
+
+    #[test]
+    fn diagnostic_rule_evidence_reports_source_record_limit() {
+        let fixture = AssistantTestStorage::new("assistant-rule-limit.sqlite3");
+        let now = SystemTime::now();
+        let now_ms = system_time_to_unix_ms(now).unwrap();
+        let report_interval = TimeRange {
+            start: now.checked_sub(Duration::from_secs(30)).unwrap(),
+            end: now.checked_add(Duration::from_secs(30)).unwrap(),
+        };
+        let match_interval = TimeRange {
+            start: now.checked_sub(Duration::from_secs(10)).unwrap(),
+            end: now.checked_sub(Duration::from_secs(5)).unwrap(),
+        };
+        let (session, run, task) = {
+            let mut store = EventStore::open(&fixture.database).unwrap();
+            let session = store
+                .create_session("assistant limit session", now, None)
+                .unwrap();
+            let run = store
+                .create_monitor_run("assistant limit run", now)
+                .unwrap();
+            let task = seed_diagnostic_task(
+                &mut store,
+                "limit-scenario",
+                Some(session),
+                Some(run),
+                &report_interval,
+                vec![
+                    rule_execution(
+                        "rule.first",
+                        vec![rule_match(
+                            &match_interval,
+                            vec![AnalysisEvidenceReference::StoredEvent {
+                                session_id: session,
+                                event_id: 1,
+                            }],
+                        )],
+                    ),
+                    rule_execution(
+                        "rule.second",
+                        vec![rule_match(
+                            &match_interval,
+                            vec![AnalysisEvidenceReference::StoredEvent {
+                                session_id: session,
+                                event_id: 2,
+                            }],
+                        )],
+                    ),
+                ],
+            );
+            (session, run, task)
+        };
+        fixture.start_service();
+        let mut plan =
+            diagnostic_rules_plan(now_ms - 60_000, now_ms + 60_000, Some(session), Some(run));
+        plan.records_per_source = 1;
+        plan.validate().unwrap();
+        let context = collect_rule_evidence(fixture.shared(), &plan);
+        assert_eq!(context.records.len(), 1);
+        assert_eq!(
+            context.records[0].reference,
+            EvidenceReference::Rule {
+                task_id: task,
+                rule_id: "rule.first".to_owned(),
+                version: 1,
+            }
+        );
+        let coverage = diagnostic_rules_coverage(&context);
+        assert_eq!(coverage.observed_records, 1);
+        assert_eq!(coverage.state, SourceCoverageState::Available);
+        assert!(coverage.limit_reached);
     }
 
     #[test]
@@ -2643,7 +3384,7 @@ mod tests {
         center.provider = UiProvider::ExternalCompatible;
         center.start_connection_test();
         assert!(center.model_worker.is_none());
-        assert!(center.status.contains("consent"));
+        assert!(center.status.contains("显式同意"));
 
         let prepared = PreparedQuery {
             plan: plan_query(
@@ -2663,7 +3404,7 @@ mod tests {
         };
         center.start_model_request(&prepared, false);
         assert!(center.model_worker.is_none());
-        assert!(center.status.contains("consent"));
+        assert!(center.status.contains("显式同意"));
     }
 
     #[test]
@@ -2753,6 +3494,52 @@ mod tests {
             tracelens_assistant::classify_knowledge_question("查询全部历史案例：磁盘").unwrap();
         assert_eq!(parsed.intent, KnowledgeIntent::Cases);
         assert_eq!(parsed.keyword, Some("磁盘"));
+    }
+
+    #[test]
+    fn knowledge_model_report_becomes_visible_and_is_recorded_in_history() {
+        let mut entry = history_entry(13);
+        entry.title = "saved CPU diagnosis".to_owned();
+        let answer = KnowledgeAnswer {
+            intent: KnowledgeIntent::History,
+            history: vec![KnowledgeHistoryMatch {
+                entry,
+                report_available: true,
+                matched_rules: Default::default(),
+                source_gaps: Vec::new(),
+            }],
+            cases: Vec::new(),
+            limited: false,
+        };
+        let prepared =
+            AssistantCenter::knowledge_model_prepared(&answer, "查询历史诊断", false).unwrap();
+        let report = tracelens_assistant::local_evidence_report(
+            &prepared.plan,
+            &prepared.context,
+            1_700_000_010_000,
+        )
+        .unwrap();
+        let mut center = AssistantCenter::new(Arc::new(Mutex::new(None)));
+        center.provider = UiProvider::LocalModel;
+        center.knowledge_answer = Some(answer);
+        center.model_request_prepared = Some(prepared.clone());
+        center.accept_model_report(report);
+        assert!(center.knowledge_answer.is_none());
+        assert!(center.report.is_some());
+        assert_eq!(center.history.len(), 1);
+        assert_eq!(
+            center.history[0].prepared.plan.goal,
+            tracelens_assistant::QueryGoal::HistoricalKnowledge
+        );
+        let active = center
+            .prepared
+            .clone()
+            .expect("knowledge prepared query kept");
+        assert_eq!(active.context.records.len(), 1);
+        assert_eq!(
+            active.context.records[0].reference,
+            tracelens_assistant::EvidenceReference::DiagnosticHistory { history_id: 13 }
+        );
     }
 
     #[test]

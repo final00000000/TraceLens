@@ -3,7 +3,15 @@
 mod pdf;
 mod redaction;
 
-use std::{fmt::Write as _, fs::OpenOptions, io::Write as _, path::Path, time::SystemTime};
+use std::{
+    ffi::{OsStr, OsString},
+    fmt::Write as _,
+    fs::{self, OpenOptions},
+    io::{ErrorKind, Write as _},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::SystemTime,
+};
 
 use serde::Serialize;
 
@@ -73,6 +81,16 @@ pub enum ReportFormat {
 
 impl ReportFormat {
     pub const ALL: [Self; 4] = [Self::Json, Self::Markdown, Self::Html, Self::Pdf];
+
+    /// Stable lowercase identifier used by storage and export metadata.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::Markdown => "markdown",
+            Self::Html => "html",
+            Self::Pdf => "pdf",
+        }
+    }
 
     pub const fn label(self) -> &'static str {
         match self {
@@ -223,21 +241,16 @@ impl ReportPreview {
         }
     }
 
+    /// Write a new report file without overwriting an existing path.
+    ///
+    /// The report bytes are fully written and synced to a unique sibling file
+    /// before being published atomically with create-new semantics. On write,
+    /// sync, or publication failure the temporary file is removed so retries
+    /// are not blocked by a partial destination file.
     pub fn write(&self, path: impl AsRef<Path>, format: ReportFormat) -> Result<(), ReportError> {
         let path = path.as_ref();
         let bytes = self.render(format)?;
-        let io = |source| ReportError::Io {
-            path: path.to_path_buf(),
-            source,
-        };
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map_err(io)?;
-        file.write_all(&bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(io)
+        write_new_file(path, &bytes)
     }
 
     fn sections(&self) -> Vec<(String, Vec<String>)> {
@@ -342,6 +355,111 @@ impl ReportPreview {
     }
 }
 
+static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), ReportError> {
+    let io = |source| ReportError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let file_name = path.file_name().ok_or_else(|| {
+        io(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "report path must name a file",
+        ))
+    })?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    let (mut file, temp_path) = create_temp_file(parent, file_name).map_err(io)?;
+    let mut guard = RemoveOnDrop::new(temp_path.clone());
+    if let Err(source) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        return Err(io(source));
+    }
+    drop(file);
+    match fs::hard_link(&temp_path, path) {
+        Ok(()) => {
+            if fs::remove_file(&temp_path).is_ok() {
+                guard.disarm();
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => Err(io(error)),
+        Err(_) => {
+            drop(guard);
+            write_new_file_direct(path, bytes)
+        }
+    }
+}
+
+fn create_temp_file(
+    parent: Option<&Path>,
+    file_name: &OsStr,
+) -> std::io::Result<(fs::File, PathBuf)> {
+    for _ in 0..16 {
+        let sequence = TEMP_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let mut name = OsString::from(".");
+        name.push(file_name);
+        name.push(format!(".tracelens-{}-{sequence}.tmp", std::process::id()));
+        let candidate =
+            parent.map_or_else(|| PathBuf::from(name.clone()), |parent| parent.join(&name));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((file, candidate)),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        ErrorKind::AlreadyExists,
+        "could not allocate a temporary report file",
+    ))
+}
+
+fn write_new_file_direct(path: &Path, bytes: &[u8]) -> Result<(), ReportError> {
+    let io = |source| ReportError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(io)?;
+    let mut guard = RemoveOnDrop::new(path.to_path_buf());
+    let result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    result.map_err(io)?;
+    guard.disarm();
+    Ok(())
+}
+
+struct RemoveOnDrop {
+    path: Option<PathBuf>,
+}
+
+impl RemoveOnDrop {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 fn or_missing(rows: Vec<String>) -> Vec<String> {
     if rows.is_empty() {
         vec!["No recorded data supplied.".to_owned()]
@@ -418,7 +536,10 @@ fn time_text(time: SystemTime) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, UNIX_EPOCH};
+    use std::{
+        sync::atomic::{AtomicU64, Ordering},
+        time::{Duration, UNIX_EPOCH},
+    };
 
     use super::{
         RedactionOptions, ReportConfidence, ReportDocument, ReportEvidence, ReportFinding,
@@ -572,20 +693,334 @@ mod tests {
         assert!(preview.markdown().contains("1970-01-01T00:00:01.234Z"));
     }
 
+    fn temp_file(tag: &str, extension: &str) -> std::path::PathBuf {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "tracelens-report-preview-{tag}-{}-{sequence}.{extension}",
+            std::process::id()
+        ))
+    }
+
+    fn temp_file_leftover(path: &std::path::Path) -> bool {
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        let file_name = path
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        let prefix = format!(".{file_name}.tracelens-");
+        let Ok(entries) = std::fs::read_dir(parent) else {
+            return false;
+        };
+        entries
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+    }
+
+    fn redaction_document(text: &str) -> ReportDocument {
+        let mut document =
+            ReportDocument::new(ReportTemplate::Custom, UNIX_EPOCH, UNIX_EPOCH, UNIX_EPOCH)
+                .unwrap();
+        document.title = "Redaction test".to_owned();
+        document.environment.push(text.to_owned());
+        document
+    }
+
     #[test]
     fn writing_a_preview_creates_a_new_file_without_overwriting_existing_data() {
         let preview = ReportPreview::new(&document(), &RedactionOptions::default());
-        let path = std::env::temp_dir().join(format!(
-            "tracelens-report-preview-{}-{}.json",
-            std::process::id(),
-            UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos()
-        ));
+        let path = temp_file("create-new", "json");
         preview.write(&path, ReportFormat::Json).unwrap();
         let first = std::fs::read(&path).unwrap();
         assert!(first.starts_with(b"{"));
+        assert!(!temp_file_leftover(&path));
         assert!(preview.write(&path, ReportFormat::Json).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), first);
+        assert!(!temp_file_leftover(&path));
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn successful_write_cleans_up_and_handles_unicode_file_names() {
+        let preview = ReportPreview::new(&document(), &RedactionOptions::default());
+        let path = temp_file("write-cleanup-中文", "md");
+        preview.write(&path, ReportFormat::Markdown).unwrap();
+        assert!(path.is_file());
+        assert!(!temp_file_leftover(&path));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn failed_report_publication_cleans_up_temporary_files() {
+        let preview = ReportPreview::new(&document(), &RedactionOptions::default());
+        let directory = temp_file("existing-dir", "d");
+        std::fs::create_dir(&directory).unwrap();
+        let error = preview.write(&directory, ReportFormat::Json).unwrap_err();
+        assert!(matches!(error, super::ReportError::Io { .. }));
+        assert!(directory.is_dir());
+        assert!(!temp_file_leftover(&directory));
+        std::fs::remove_dir(&directory).unwrap();
+
+        let missing_parent = temp_file("missing-parent", "dir");
+        let missing = missing_parent.join("report.json");
+        assert!(preview.write(&missing, ReportFormat::Json).is_err());
+        assert!(!missing.exists());
+        assert!(!temp_file_leftover(&missing));
+    }
+
+    #[test]
+    fn direct_fallback_write_keeps_create_new_semantics() {
+        let path = temp_file("direct", "json");
+        super::write_new_file_direct(&path, b"{}").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+        assert!(super::write_new_file_direct(&path, b"{\"second\":true}").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn redaction_hides_full_windows_paths_with_legal_punctuation_and_spaces() {
+        let cases: [(&str, &[&str]); 15] = [
+            (
+                r"Path: C:\Users\O'Brien\TraceLens\data.db",
+                &["O'Brien", "Brien", "TraceLens", "data.db"],
+            ),
+            (
+                r"Path: C:\data\Bob's Files\secret.txt",
+                &["Bob's", "Files", "secret.txt"],
+            ),
+            (
+                r"Path: C:\data\a,2024\secret.txt",
+                &["a,2024", "secret.txt"],
+            ),
+            (
+                r"Path: C:\data\a;2024\secret.txt",
+                &["a;2024", "secret.txt"],
+            ),
+            (
+                r"Path: C:\data\a, 2024\secret.txt",
+                &["a, 2024", "secret.txt"],
+            ),
+            (r"Path: C:\data\a; b\secret.txt", &["a; b", "secret.txt"]),
+            (
+                r"Path: C:\Users\John Smith\Documents\secret.txt",
+                &["John Smith", "Documents", "secret.txt"],
+            ),
+            (
+                r"Path: C:\data\My Secret File.txt",
+                &["My Secret", "File.txt"],
+            ),
+            (
+                r"Path: \\server\O'Brien Files\secret.txt",
+                &["O'Brien", "Brien", "secret.txt"],
+            ),
+            (
+                r"Path: /home/O'Brien/My Files/secret.txt",
+                &["O'Brien", "Brien", "secret.txt"],
+            ),
+            (
+                r#"Path: "C:\data\Bob's Files, a;b\secret.txt""#,
+                &["Bob's", "Brien", "secret.txt"],
+            ),
+            (
+                r"Path: 'C:\Users\O'Brien\My Files\secret.txt'",
+                &["O'Brien", "Brien", "secret.txt"],
+            ),
+            (r"Path: C:\Program Files", &["Program", "Files"]),
+            (
+                r"Path: C:\Program Files\Common Files",
+                &["Program", "Common", "Files"],
+            ),
+            (r"Path: C:\data\My Dir; note", &["My Dir", "Dir"]),
+        ];
+        for (text, needles) in cases {
+            let preview =
+                ReportPreview::new(&redaction_document(text), &RedactionOptions::default());
+            assert!(
+                preview.privacy().redacted.contains(&"File paths"),
+                "path category was not detected for {text}"
+            );
+            if text.contains("Users") || text.contains("\\Users\\") || text.contains("/home/") {
+                assert!(
+                    preview.privacy().redacted.contains(&"Usernames"),
+                    "username category was not detected for {text}"
+                );
+            }
+            for format in [
+                ReportFormat::Json,
+                ReportFormat::Markdown,
+                ReportFormat::Html,
+            ] {
+                let rendered = String::from_utf8(preview.render(format).unwrap()).unwrap();
+                let placeholder = if format == ReportFormat::Markdown {
+                    r"\[path hidden\]"
+                } else {
+                    "[path hidden]"
+                };
+                assert!(rendered.contains(placeholder), "{text} -> {rendered}");
+                for needle in needles {
+                    assert!(!rendered.contains(needle), "{text} leaked {needle}");
+                    let html_needle = needle.replace('\'', "&#39;");
+                    if html_needle != *needle {
+                        assert!(
+                            !rendered.contains(&html_needle),
+                            "{text} leaked escaped {needle}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn redaction_handles_username_apostrophes_and_preserves_following_context() {
+        let text = r"User: O'Brien; Path: C:\Users\O'Brien\TraceLens\data.db; peer 203.0.113.7";
+        let preview = ReportPreview::new(&redaction_document(text), &RedactionOptions::default());
+        for format in [
+            ReportFormat::Json,
+            ReportFormat::Markdown,
+            ReportFormat::Html,
+        ] {
+            let rendered = String::from_utf8(preview.render(format).unwrap()).unwrap();
+            assert!(!rendered.contains("O'Brien"));
+            assert!(!rendered.contains("O&#39;Brien"));
+            assert!(!rendered.contains("203.0.113.7"));
+            let (user_placeholder, path_placeholder, ip_placeholder) =
+                if format == ReportFormat::Markdown {
+                    (r"\[user hidden\]", r"\[path hidden\]", r"\[IP hidden\]")
+                } else {
+                    ("[user hidden]", "[path hidden]", "[IP hidden]")
+                };
+            assert!(rendered.contains(user_placeholder), "{rendered}");
+            assert!(rendered.contains(path_placeholder), "{rendered}");
+            assert!(rendered.contains(ip_placeholder), "{rendered}");
+            assert!(rendered.contains("peer"));
+        }
+        let redacted = &preview.privacy().redacted;
+        assert!(redacted.contains(&"Usernames"));
+        assert!(redacted.contains(&"File paths"));
+        assert!(redacted.contains(&"IP addresses"));
+    }
+
+    #[test]
+    fn single_quoted_usernames_with_apostrophes_and_spaces_are_hidden() {
+        for text in [
+            r"User: 'O'Brien'; note",
+            r"Username: 'O'Brien, Jr'; note",
+            r"User: 'John Smith'",
+            r"Account = O'Brien",
+        ] {
+            let preview =
+                ReportPreview::new(&redaction_document(text), &RedactionOptions::default());
+            let output = String::from_utf8(preview.render(ReportFormat::Json).unwrap()).unwrap();
+            assert!(!output.contains("O'Brien"), "{text} -> {output}");
+            assert!(!output.contains("Brien"), "{text} -> {output}");
+            assert!(!output.contains("John Smith"), "{text} -> {output}");
+            assert!(output.contains("[user hidden]"), "{text} -> {output}");
+            if text.contains("note") {
+                assert!(output.contains("note"), "{text} -> {output}");
+            }
+            assert!(
+                preview.privacy().redacted.contains(&"Usernames"),
+                "username category was not detected for {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn redaction_stops_before_following_prose_after_a_space_component() {
+        let text = r"Path: C:\Users\O'Brien\My Files\data.db was modified";
+        let preview = ReportPreview::new(&redaction_document(text), &RedactionOptions::default());
+        let output = String::from_utf8(preview.render(ReportFormat::Json).unwrap()).unwrap();
+        assert!(!output.contains("O'Brien"));
+        assert!(!output.contains("My Files"));
+        assert!(!output.contains("data.db"));
+        assert!(output.contains("[path hidden]"));
+        assert!(output.contains("was modified"));
+
+        let text = r"Path: C:\data\My Dir; note";
+        let preview = ReportPreview::new(&redaction_document(text), &RedactionOptions::default());
+        let output = String::from_utf8(preview.render(ReportFormat::Json).unwrap()).unwrap();
+        assert!(!output.contains("My Dir"));
+        assert!(output.contains("[path hidden]; note"), "{output}");
+    }
+
+    #[test]
+    fn every_user_controlled_field_is_escaped_in_html_and_markdown() {
+        let mut document = document();
+        document.title = "Title 卡顿 </title><script>alert('t')</script> \"q\"".to_owned();
+        document.environment = vec!["Env <img src=x onerror=alert('e')>".to_owned()];
+        document.data_sources = vec!["Source & <b>bold</b>".to_owned()];
+        document.findings[0].text =
+            "[link](javascript:alert(1)) `code` | <svg onload=alert(1)>".to_owned();
+        if let Some(process) = document.findings[0].process.as_mut() {
+            process.name = "proc</li><script>x</script>".to_owned();
+            process.instance_id = "id\" onmouseover=\"alert(1)".to_owned();
+            process.command_line = Some("cmd && <script>alert('c')</script>".to_owned());
+        }
+        document.uncertainties = vec!["Uncertain </section><script>x</script>".to_owned()];
+        document.evidence[0].source = "src&".to_owned();
+        document.evidence[0].reference_id = "ref<tag>".to_owned();
+        document.evidence[0].summary = "Evidence </li><img src=x onerror=alert(1)>".to_owned();
+        let preview = ReportPreview::new(
+            &document,
+            &RedactionOptions {
+                redact_command_lines: false,
+                ..Default::default()
+            },
+        );
+
+        let html = String::from_utf8(preview.render(ReportFormat::Html).unwrap()).unwrap();
+        assert!(html.contains("charset=\"utf-8\""));
+        assert!(html.contains("卡顿"));
+        assert!(html.contains("&lt;script&gt;"));
+        assert!(html.contains("&lt;img"));
+        for raw in [
+            "<script",
+            "<svg",
+            "<img",
+            "</li><",
+            "onmouseover=\"alert",
+            "</title><script",
+        ] {
+            assert!(!html.contains(raw), "unescaped {raw} in HTML output");
+        }
+
+        let markdown = String::from_utf8(preview.render(ReportFormat::Markdown).unwrap()).unwrap();
+        assert!(markdown.contains("卡顿"));
+        assert!(markdown.contains("&lt;script&gt;"));
+        assert!(markdown.contains("\\[link\\](javascript:alert(1))"));
+        for raw in ["<script", "<svg", "<img", "[link]("] {
+            assert!(
+                !markdown.contains(raw),
+                "unescaped {raw} in Markdown output"
+            );
+        }
+
+        let json_bytes = preview.render(ReportFormat::Json).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&json_bytes).unwrap();
+        assert_eq!(json["title"], document.title);
+        assert_eq!(json["findings"][0]["text"], document.findings[0].text);
+        assert_eq!(json["evidence"][0]["reference_id"], "ref<tag>");
+        let json_text = String::from_utf8(json_bytes).unwrap();
+        assert!(json_text.contains("卡顿"));
+    }
+
+    #[test]
+    fn format_keys_match_storage_identifiers_and_serialized_template_slugs() {
+        assert_eq!(ReportFormat::Json.key(), "json");
+        assert_eq!(ReportFormat::Markdown.key(), "markdown");
+        assert_eq!(ReportFormat::Html.key(), "html");
+        assert_eq!(ReportFormat::Pdf.key(), "pdf");
+        assert_eq!(
+            serde_json::to_value(ReportTemplate::SystemOverview).unwrap(),
+            serde_json::Value::String("system_overview".to_owned())
+        );
+        assert_eq!(
+            serde_json::to_value(ReportTemplate::FileActivity).unwrap(),
+            serde_json::Value::String("file_activity".to_owned())
+        );
     }
 }
 

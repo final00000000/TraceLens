@@ -27,9 +27,7 @@ pub(crate) fn compare(
     };
     let reports: Option<Vec<_>> = tasks.iter().map(|task| task.report.as_ref()).collect();
     let Some(reports) = reports else {
-        result
-            .limitations
-            .push("At least one source report is missing.".into());
+        result.limitations.push("至少缺少一份源报告。".into());
         return result;
     };
     let Some((first, rest)) = reports.split_first() else {
@@ -37,16 +35,18 @@ pub(crate) fn compare(
     };
     result.matching_windows = rest.iter().all(|report| report.interval == first.interval);
     if !result.matching_windows {
-        result.limitations.push(
-            "Reported time windows differ. Matching coverage windows cannot be verified.".into(),
-        );
+        result
+            .limitations
+            .push("报告的时间窗口不一致，无法验证覆盖窗口是否匹配。".into());
     }
 
     let same_sources = tasks.iter().all(|task| {
         task.session_id == tasks[0].session_id && task.monitor_run_id == tasks[0].monitor_run_id
     }) && (tasks[0].session_id.is_some() || tasks[0].monitor_run_id.is_some());
     if !same_sources {
-        result.limitations.push("Different or missing source recordings. Capture configuration, host environment and declared sampling cadence are not available for a cross-recording comparison.".into());
+        result.limitations.push(
+            "源录制不同或缺失。跨录制对比无法获取采集配置、主机环境和声明的采样节奏。".into(),
+        );
     }
     let has_complete_sources = |report: &tracelens_analysis::rules::DiagnosticRunReport| {
         !report.source_coverage.is_empty()
@@ -68,7 +68,9 @@ pub(crate) fn compare(
             .iter()
             .all(|report| source_set(report) == source_set(first));
     if !complete {
-        result.limitations.push("Source sets, observed counts or completeness differ. Missing, lost and truncated data prevent numeric comparison.".into());
+        result.limitations.push(
+            "源集合、观察计数或完整性不一致。缺失、丢失和截断的数据导致无法进行数值对比。".into(),
+        );
     }
     let rules = |report: &tracelens_analysis::rules::DiagnosticRunReport| {
         report
@@ -90,7 +92,9 @@ pub(crate) fn compare(
             })
         });
     if !result.matching_rules {
-        result.limitations.push("Scenario, evaluated rule versions or execution completeness differ. Anomaly frequencies are not comparable.".into());
+        result
+            .limitations
+            .push("场景、已评估的规则版本或执行完整性不一致，异常频率不可比较。".into());
     }
     if result.matching_rules && result.matching_windows && same_sources && complete {
         result.anomaly_matches = reports
@@ -179,7 +183,7 @@ mod tests {
             result
                 .limitations
                 .iter()
-                .any(|note| note.contains("Different or missing source recordings"))
+                .any(|note| note.contains("源录制不同或缺失"))
         );
     }
 
@@ -197,7 +201,7 @@ mod tests {
             result
                 .limitations
                 .iter()
-                .any(|note| note.contains("completeness differ"))
+                .any(|note| note.contains("完整性不一致"))
         );
     }
 

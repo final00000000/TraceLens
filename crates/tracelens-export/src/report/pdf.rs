@@ -16,6 +16,10 @@ const WIDTH: f32 = 595.0;
 const HEIGHT: f32 = 842.0;
 const INSET: f32 = 50.0;
 const BOTTOM: f32 = HEIGHT - 58.0;
+const MAX_PDF_LINES: usize = 25_000;
+const MAX_PDF_INPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PDF_PAGES: usize = 1_000;
+const MAX_FONT_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(super) fn render(sections: &[(String, Vec<String>)]) -> Result<Vec<u8>, ReportError> {
     let lines = sections
@@ -32,8 +36,12 @@ pub(super) fn render(sections: &[(String, Vec<String>)]) -> Result<Vec<u8>, Repo
         })
         .flat_map(|(style, text)| text.split('\n').map(move |text| (style, clean_line(text))))
         .collect::<Vec<_>>();
+    check_pdf_input_size(&lines)?;
 
     let (font, layout) = font_candidates().into_iter().find_map(|path| {
+        if fs::metadata(&path).ok()?.len() > MAX_FONT_BYTES {
+            return None;
+        }
         let data: Data = fs::read(path).ok()?.into();
         let font_ref = FontRef::from_index(data.as_ref(), 0).ok()?;
         // Embed only fonts that permit preview/print embedding and subsetting.
@@ -53,6 +61,9 @@ pub(super) fn render(sections: &[(String, Vec<String>)]) -> Result<Vec<u8>, Repo
     }).ok_or_else(|| ReportError::Pdf(
         "no supported local font can render every report character. Edit the report text or choose HTML, Markdown, or JSON".to_owned()
     ))?;
+    if layout.len() > MAX_PDF_PAGES {
+        return Err(pdf_too_large());
+    }
 
     let settings = || PageSettings::from_wh(WIDTH, HEIGHT).expect("fixed A4 dimensions");
     let mut document = Document::new();
@@ -91,6 +102,23 @@ pub(super) fn render(sections: &[(String, Vec<String>)]) -> Result<Vec<u8>, Repo
     document
         .finish()
         .map_err(|error| ReportError::Pdf(format!("{error:?}")))
+}
+
+fn pdf_too_large() -> ReportError {
+    ReportError::Pdf(
+        "report is too large for PDF export. Reduce the report content or choose HTML, Markdown, or JSON."
+            .to_owned(),
+    )
+}
+
+fn check_pdf_input_size(lines: &[(Style, String)]) -> Result<(), ReportError> {
+    let bytes = lines
+        .iter()
+        .fold(0usize, |total, (_, text)| total.saturating_add(text.len()));
+    if lines.len() > MAX_PDF_LINES || bytes > MAX_PDF_INPUT_BYTES {
+        return Err(pdf_too_large());
+    }
+    Ok(())
 }
 
 fn font_candidates() -> Vec<PathBuf> {
@@ -217,4 +245,23 @@ fn layout(font: &FontRef<'_>, lines: &[(Style, String)]) -> Option<Vec<Vec<Line>
     }
     pages.push(page);
     Some(pages)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_PDF_INPUT_BYTES, MAX_PDF_LINES, Style, check_pdf_input_size};
+
+    #[test]
+    fn oversized_pdf_inputs_are_rejected_before_layout() {
+        let small = vec![(Style::Body, "report".to_owned())];
+        assert!(check_pdf_input_size(&small).is_ok());
+
+        let too_many_lines = vec![(Style::Body, String::new()); MAX_PDF_LINES + 1];
+        let error = check_pdf_input_size(&too_many_lines).unwrap_err();
+        assert!(error.to_string().contains("too large"));
+
+        let too_large = vec![(Style::Body, "x".repeat(MAX_PDF_INPUT_BYTES + 1))];
+        let error = check_pdf_input_size(&too_large).unwrap_err();
+        assert!(error.to_string().contains("too large"));
+    }
 }

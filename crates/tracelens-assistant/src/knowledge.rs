@@ -96,9 +96,20 @@ pub fn classify_knowledge_question(question: &str) -> Option<KnowledgeQuestion<'
 
 impl KnowledgeQuestion<'_> {
     /// Guard for direct callers that bypass the assistant text field.
+    ///
+    /// The limit is counted in Unicode scalar values so it matches the
+    /// character-based UI limit and does not reject multibyte Chinese or emoji
+    /// text early. Line breaks and tabs are allowed for multiline questions;
+    /// other control characters remain invalid.
     pub fn validate_text(question: &str) -> Result<(), &'static str> {
-        if question.len() > MAX_QUERY_TEXT_BYTES || question.chars().any(char::is_control) {
-            return Err("Knowledge questions exceed the text limit or contain control characters.");
+        if question.chars().count() > MAX_QUERY_TEXT_BYTES {
+            return Err("Knowledge questions exceed the 1,024-character limit.");
+        }
+        if question
+            .chars()
+            .any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
+        {
+            return Err("Knowledge questions contain unsupported control characters.");
         }
         Ok(())
     }
@@ -152,5 +163,47 @@ mod tests {
         assert_eq!(question.intent, KnowledgeIntent::Cases);
         assert_eq!(question.keyword, Some("compare past diagnoses '%'"));
         assert!(KnowledgeQuestion::validate_text(&"x".repeat(MAX_QUERY_TEXT_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn question_limits_count_unicode_characters_not_utf8_bytes() {
+        assert!(KnowledgeQuestion::validate_text(&"x".repeat(MAX_QUERY_TEXT_BYTES)).is_ok());
+        assert!(KnowledgeQuestion::validate_text(&"x".repeat(MAX_QUERY_TEXT_BYTES + 1)).is_err());
+
+        let chinese = "诊".repeat(MAX_QUERY_TEXT_BYTES);
+        assert!(chinese.len() > MAX_QUERY_TEXT_BYTES);
+        assert!(KnowledgeQuestion::validate_text(&chinese).is_ok());
+        assert!(KnowledgeQuestion::validate_text(&"诊".repeat(MAX_QUERY_TEXT_BYTES + 1)).is_err());
+
+        let emoji = "🧪".repeat(MAX_QUERY_TEXT_BYTES);
+        assert!(KnowledgeQuestion::validate_text(&emoji).is_ok());
+        assert!(KnowledgeQuestion::validate_text(&"🧪".repeat(MAX_QUERY_TEXT_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn multiline_questions_allow_newlines_and_tabs_but_reject_other_controls() {
+        assert!(
+            KnowledgeQuestion::validate_text("查询历史诊断：CPU\n请对比\r\n第二行\t详情").is_ok()
+        );
+        assert!(KnowledgeQuestion::validate_text("line one\nline two").is_ok());
+
+        for invalid in ["\0", "\u{0007}", "\u{001b}", "\u{007f}", "\u{0085}"] {
+            let question = format!("查询历史诊断{invalid}");
+            assert!(
+                KnowledgeQuestion::validate_text(&question).is_err(),
+                "control {invalid:?} was accepted"
+            );
+            assert!(
+                KnowledgeQuestion::validate_text(&question)
+                    .unwrap_err()
+                    .contains("control")
+            );
+        }
+        let too_long = "x".repeat(MAX_QUERY_TEXT_BYTES + 1);
+        assert!(
+            KnowledgeQuestion::validate_text(&too_long)
+                .unwrap_err()
+                .contains("limit")
+        );
     }
 }
