@@ -4,7 +4,7 @@
 //! module-relative addresses, and all counts are sample counts rather than measured
 //! function execution time.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -104,8 +104,9 @@ impl std::fmt::Display for StackParseError {
 impl std::error::Error for StackParseError {}
 
 /// Parse the stable StackWalk payload prefix and bounded frame address array.
-/// Partial address words and addresses omitted by `max_depth` mark the result as
-/// truncated. An empty address array is retained as a missing stack.
+/// Partial address words, including a trailing partial word with zero complete
+/// addresses, and addresses omitted by `max_depth` mark the result as truncated.
+/// A payload with no address words at all is retained as a missing stack.
 pub fn parse_stack_walk_payload(
     payload: &[u8],
     pointer_size: usize,
@@ -141,10 +142,10 @@ pub fn parse_stack_walk_payload(
         .collect::<Vec<_>>();
 
     let truncated = complete_words > max_depth || !raw_frames.len().is_multiple_of(pointer_size);
-    let status = if addresses.is_empty() {
-        StackStatus::Missing
-    } else if truncated {
+    let status = if truncated {
         StackStatus::Truncated
+    } else if addresses.is_empty() {
+        StackStatus::Missing
     } else {
         StackStatus::Complete
     };
@@ -292,7 +293,8 @@ pub fn analyze_profile_samples(
         root.inclusive_samples += 1;
         let mut node = &mut root;
         let mut path = Vec::with_capacity(frames.len());
-        let mut modules_in_sample = std::collections::BTreeSet::new();
+        let mut modules_in_sample = BTreeSet::new();
+        let mut functions_in_sample = BTreeSet::new();
         for frame in &frames {
             let key = FunctionKey::from_frame(frame);
             let display = key.display_name();
@@ -300,8 +302,12 @@ pub fn analyze_profile_samples(
             if let Some(module) = &key.module_id {
                 modules_in_sample.insert(module.clone());
             }
-            let counts = function_counts.entry(key.clone()).or_default();
-            counts.0 += 1;
+            // Inclusive hotspots count each sample at most once per function even
+            // when the same function appears multiple times in a recursive stack.
+            if functions_in_sample.insert(key.clone()) {
+                let counts = function_counts.entry(key.clone()).or_default();
+                counts.0 += 1;
+            }
             let child_index = node.children.iter().position(|child| child.key == key);
             let index = child_index.unwrap_or_else(|| {
                 node.children.push(CallTreeNode {
@@ -606,6 +612,67 @@ mod tests {
         assert_eq!(result.incomplete_stack_sample_count, 1);
         assert!(result.root.children.is_empty());
         assert!(result.folded_stacks.is_empty());
+    }
+
+    #[test]
+    fn recursive_frames_count_function_inclusive_samples_once_per_sample() {
+        let samples = vec![sample(
+            1,
+            10,
+            vec![
+                frame("main", 0x1100, "app.exe"),
+                frame("fib", 0x1200, "app.exe"),
+                frame("fib", 0x1200, "app.exe"),
+            ],
+        )];
+        let result = analyze_profile_samples(
+            &samples,
+            ProfileFilter::default(),
+            StackFrameOrder::RootToLeaf,
+        );
+        assert_eq!(result.root.inclusive_samples, 1);
+        let fib_hotspot = result
+            .function_hotspots
+            .iter()
+            .find(|item| item.key.symbol_or_address == "fib")
+            .unwrap();
+        assert_eq!(
+            (fib_hotspot.inclusive_samples, fib_hotspot.exclusive_samples),
+            (1, 1)
+        );
+        let fib_node = &result.root.children[0].children[0];
+        assert_eq!(fib_node.key.symbol_or_address, "fib");
+        assert_eq!(fib_node.inclusive_samples, 1);
+        assert_eq!(fib_node.children[0].key.symbol_or_address, "fib");
+        assert_eq!(fib_node.children[0].exclusive_samples, 1);
+    }
+
+    #[test]
+    fn partial_trailing_word_without_complete_addresses_is_truncated() {
+        let mut header = Vec::new();
+        header.extend_from_slice(&1_i64.to_le_bytes());
+        header.extend_from_slice(&2_u32.to_le_bytes());
+        header.extend_from_slice(&3_u32.to_le_bytes());
+
+        for pointer_size in [4_usize, 8] {
+            for extra in 1..pointer_size {
+                let mut payload = header.clone();
+                payload.extend(std::iter::repeat_n(0xff_u8, extra));
+                let parsed = parse_stack_walk_payload(&payload, pointer_size, 8).unwrap();
+                assert!(parsed.addresses.is_empty());
+                assert_eq!(
+                    parsed.status,
+                    StackStatus::Truncated,
+                    "pointer_size {pointer_size}, extra {extra}"
+                );
+            }
+        }
+
+        let mut complete_word = header.clone();
+        complete_word.extend_from_slice(&0x1234_u32.to_le_bytes());
+        let parsed = parse_stack_walk_payload(&complete_word, 4, 8).unwrap();
+        assert_eq!(parsed.addresses, vec![0x1234]);
+        assert_eq!(parsed.status, StackStatus::Complete);
     }
 
     #[test]

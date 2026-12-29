@@ -322,8 +322,19 @@ fn rule(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::AtomicBool;
+    use std::time::SystemTime;
+
     use super::*;
-    use crate::rules::validate_rule_set;
+    use crate::root_cause::analyze_rule_report;
+    use crate::rules::{
+        DIAGNOSTIC_RUN_REPORT_SCHEMA_VERSION, DiagnosticRunReport, DiagnosticSourceCoverage,
+        DiagnosticSourceState, MAX_EVIDENCE_REFERENCES_PER_MATCH, MAX_EVIDENCE_REFERENCES_PER_RULE,
+        MAX_RULE_MATCHES, ObservationKind, RuleExecutionState, RuleObservation, evaluate_rules,
+        validate_rule_set,
+    };
+    use crate::{EvidenceReference, TimeRange};
 
     #[test]
     fn all_seven_requested_scenarios_have_explicit_sources_and_limits() {
@@ -359,6 +370,348 @@ mod tests {
                     rule_id
                 );
             }
+        }
+    }
+
+    fn file_event(millis: u64, id: i64) -> RuleObservation {
+        RuleObservation {
+            timestamp: SystemTime::UNIX_EPOCH + Duration::from_millis(millis),
+            source: RuleDataSource::FileEvents,
+            evidence: EvidenceReference::StoredFileActivity {
+                activity_id: id,
+                session_id: Some(7),
+            },
+            kind: ObservationKind::Event {
+                event_type: "file.write".to_owned(),
+                provider: Some("NT Kernel FileIo".to_owned()),
+                process_id: Some(42),
+                process_instance_id: None,
+            },
+        }
+    }
+
+    fn network_event(millis: u64, id: i64) -> RuleObservation {
+        RuleObservation {
+            timestamp: SystemTime::UNIX_EPOCH + Duration::from_millis(millis),
+            source: RuleDataSource::NetworkEvents,
+            evidence: EvidenceReference::StoredNetworkEvent {
+                network_event_id: id,
+                session_id: 7,
+            },
+            kind: ObservationKind::Event {
+                event_type: "network.attempt".to_owned(),
+                provider: Some("Microsoft-Windows-TCPIP".to_owned()),
+                process_id: Some(42),
+                process_instance_id: None,
+            },
+        }
+    }
+
+    fn metric_event(second: u64, metric_type: &str, value: f64, sample_id: i64) -> RuleObservation {
+        RuleObservation {
+            timestamp: SystemTime::UNIX_EPOCH + Duration::from_secs(second),
+            source: RuleDataSource::SystemMetrics,
+            evidence: EvidenceReference::MetricSample {
+                source: "windows-pdh".to_owned(),
+                sample_id: sample_id.to_string(),
+            },
+            kind: ObservationKind::Metric {
+                metric_type: metric_type.to_owned(),
+                value,
+                process_id: None,
+                process_instance_id: None,
+            },
+        }
+    }
+
+    fn available_coverage(
+        source: RuleDataSource,
+        observed_records: u64,
+    ) -> DiagnosticSourceCoverage {
+        DiagnosticSourceCoverage {
+            source,
+            observed_records,
+            query_limit_reached: false,
+            losses_reported: 0,
+            state: DiagnosticSourceState::Available,
+            explanation: "synthetic regression fixture".to_owned(),
+        }
+    }
+
+    #[test]
+    fn builtin_burst_rules_produce_bounded_report_for_dense_file_and_network_events() {
+        let rules = builtin_rule_definitions();
+        let mut observations = Vec::new();
+        // 162 FileIo events inside one 10 second span followed by sustained
+        // moderate activity over the 30 second observation interval.
+        for index in 0..162u64 {
+            observations.push(file_event(index * 60, index as i64 + 1));
+        }
+        for index in 0..120u64 {
+            observations.push(file_event(10_000 + index * 160, 163 + index as i64));
+        }
+        for index in 0..250u64 {
+            observations.push(network_event(index * 40, index as i64 + 1));
+        }
+        let executions = evaluate_rules(&rules, &observations, &AtomicBool::new(false)).unwrap();
+        let file_rule = executions
+            .iter()
+            .find(|execution| execution.rule_id == "tracelens.p11.file-activity-burst")
+            .unwrap();
+        assert_eq!(file_rule.state, RuleExecutionState::Matched);
+        assert!(file_rule.matches.len() <= MAX_RULE_MATCHES);
+        assert!(
+            !file_rule
+                .explanation
+                .to_ascii_lowercase()
+                .contains("truncated")
+        );
+        let file_references = file_rule
+            .matches
+            .iter()
+            .flat_map(|matched| matched.evidence_references.iter().cloned())
+            .collect::<BTreeSet<_>>();
+        assert!(file_references.len() <= MAX_EVIDENCE_REFERENCES_PER_RULE);
+        assert!(
+            file_rule
+                .matches
+                .iter()
+                .all(|matched| matched.evidence_references.len()
+                    <= MAX_EVIDENCE_REFERENCES_PER_MATCH)
+        );
+        assert!(file_rule.matches.iter().all(|matched| {
+            matched
+                .time_range
+                .end
+                .duration_since(matched.time_range.start)
+                .unwrap()
+                <= Duration::from_secs(10)
+        }));
+
+        let network_rule = executions
+            .iter()
+            .find(|execution| execution.rule_id == "tracelens.p11.network-connection-burst")
+            .unwrap();
+        assert_eq!(network_rule.state, RuleExecutionState::Matched);
+        assert_eq!(network_rule.matches.len(), 1);
+        assert_eq!(network_rule.matches[0].evidence_count, 250);
+        assert!(
+            !network_rule
+                .explanation
+                .to_ascii_lowercase()
+                .contains("truncated")
+        );
+
+        let report = DiagnosticRunReport {
+            schema_version: DIAGNOSTIC_RUN_REPORT_SCHEMA_VERSION,
+            task_id: 1,
+            scenario_id: "frequent-file-access".to_owned(),
+            interval: TimeRange {
+                start: SystemTime::UNIX_EPOCH,
+                end: SystemTime::UNIX_EPOCH + Duration::from_secs(30),
+            },
+            source_coverage: vec![
+                available_coverage(RuleDataSource::FileEvents, 282),
+                available_coverage(RuleDataSource::NetworkEvents, 250),
+            ],
+            executions: executions.clone(),
+            notes: Vec::new(),
+        };
+        let analysis = analyze_rule_report(&report, Some(7), None).unwrap();
+        assert!(!analysis.cases.is_empty());
+
+        let mut replayed = observations.clone();
+        replayed.reverse();
+        assert_eq!(
+            evaluate_rules(&rules, &observations, &AtomicBool::new(false)).unwrap(),
+            evaluate_rules(&rules, &replayed, &AtomicBool::new(false)).unwrap()
+        );
+    }
+
+    #[test]
+    fn builtin_system_stall_rule_reports_thirty_second_sustained_load() {
+        let rules = builtin_rule_definitions();
+        let mut observations = Vec::new();
+        let mut sample_id = 1i64;
+        for second in 0..30u64 {
+            observations.push(metric_event(
+                second,
+                "system_cpu_utilization_percent",
+                92.0,
+                sample_id,
+            ));
+            sample_id += 1;
+            // Physical, logical, and total disk rows are all emitted by the
+            // metrics collector for a single busy disk.
+            for _ in 0..3 {
+                observations.push(metric_event(
+                    second,
+                    "disk_read_bytes_per_second",
+                    80_000_000.0,
+                    sample_id,
+                ));
+                sample_id += 1;
+            }
+        }
+        let executions = evaluate_rules(&rules, &observations, &AtomicBool::new(false)).unwrap();
+        let stall = executions
+            .iter()
+            .find(|execution| execution.rule_id == "tracelens.p11.system-stall-signal")
+            .unwrap();
+        assert_eq!(stall.state, RuleExecutionState::Matched);
+        assert!(!stall.explanation.to_ascii_lowercase().contains("truncated"));
+        assert!(stall.matches.len() <= 4);
+        assert!(stall.matches.iter().all(|matched| {
+            matched
+                .time_range
+                .end
+                .duration_since(matched.time_range.start)
+                .unwrap()
+                <= Duration::from_secs(10)
+        }));
+        let covered = stall
+            .matches
+            .iter()
+            .flat_map(|matched| matched.evidence_references.iter().cloned())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(covered.len(), 120);
+
+        let report = DiagnosticRunReport {
+            schema_version: DIAGNOSTIC_RUN_REPORT_SCHEMA_VERSION,
+            task_id: 2,
+            scenario_id: "system-stall".to_owned(),
+            interval: TimeRange {
+                start: SystemTime::UNIX_EPOCH,
+                end: SystemTime::UNIX_EPOCH + Duration::from_secs(30),
+            },
+            source_coverage: vec![available_coverage(
+                RuleDataSource::SystemMetrics,
+                observations.len() as u64,
+            )],
+            executions: executions.clone(),
+            notes: Vec::new(),
+        };
+        let analysis = analyze_rule_report(&report, Some(7), Some(1)).unwrap();
+        assert!(!analysis.cases.is_empty());
+
+        let mut replayed = observations.clone();
+        replayed.reverse();
+        let replayed_executions =
+            evaluate_rules(&rules, &replayed, &AtomicBool::new(false)).unwrap();
+        let replayed_stall = replayed_executions
+            .iter()
+            .find(|execution| execution.rule_id == "tracelens.p11.system-stall-signal")
+            .unwrap();
+        assert_eq!(stall, replayed_stall);
+    }
+
+    #[test]
+    fn builtin_file_burst_truncates_extreme_window_and_still_produces_report() {
+        let rules = builtin_rule_definitions();
+        let observations = (0..9_000u64)
+            .map(|index| file_event(index, index as i64 + 1))
+            .collect::<Vec<_>>();
+        let executions = evaluate_rules(&rules, &observations, &AtomicBool::new(false)).unwrap();
+        let file_rule = executions
+            .iter()
+            .find(|execution| execution.rule_id == "tracelens.p11.file-activity-burst")
+            .unwrap();
+        assert_eq!(file_rule.state, RuleExecutionState::Matched);
+        assert!(file_rule.matches.len() <= MAX_RULE_MATCHES);
+        let total = file_rule
+            .matches
+            .iter()
+            .map(|matched| matched.evidence_references.len())
+            .sum::<usize>();
+        assert_eq!(total, MAX_EVIDENCE_REFERENCES_PER_RULE);
+        assert!(
+            file_rule
+                .matches
+                .iter()
+                .all(|matched| matched.evidence_references.len()
+                    <= MAX_EVIDENCE_REFERENCES_PER_MATCH)
+        );
+        assert!(
+            file_rule
+                .explanation
+                .to_ascii_lowercase()
+                .contains("truncated")
+        );
+        assert!(file_rule.matches.iter().any(|matched| {
+            matched
+                .explanation
+                .to_ascii_lowercase()
+                .contains("truncated")
+        }));
+
+        let report = DiagnosticRunReport {
+            schema_version: DIAGNOSTIC_RUN_REPORT_SCHEMA_VERSION,
+            task_id: 3,
+            scenario_id: "frequent-file-access".to_owned(),
+            interval: TimeRange {
+                start: SystemTime::UNIX_EPOCH,
+                end: SystemTime::UNIX_EPOCH + Duration::from_secs(30),
+            },
+            source_coverage: vec![available_coverage(RuleDataSource::FileEvents, 9_000)],
+            executions,
+            notes: Vec::new(),
+        };
+        let analysis = analyze_rule_report(&report, Some(7), None).unwrap();
+        assert!(!analysis.cases.is_empty());
+    }
+
+    #[test]
+    fn builtin_metric_compare_rules_bound_dense_long_interval_without_failing() {
+        let rules = builtin_rule_definitions();
+        let mut observations = Vec::new();
+        let mut sample_id = 1i64;
+        // A 150 second diagnostic interval at one sample per second exceeds
+        // the 128-match rule cap for both the CPU and disk built-in rules.
+        for second in 0..150u64 {
+            observations.push(metric_event(
+                second,
+                "system_cpu_utilization_percent",
+                95.0,
+                sample_id,
+            ));
+            sample_id += 1;
+            observations.push(metric_event(
+                second,
+                "disk_read_bytes_per_second",
+                120_000_000.0,
+                sample_id,
+            ));
+            sample_id += 1;
+        }
+        let executions = evaluate_rules(&rules, &observations, &AtomicBool::new(false)).unwrap();
+        for rule_id in ["tracelens.p11.cpu-high", "tracelens.p11.disk-io-spike"] {
+            let execution = executions
+                .iter()
+                .find(|execution| execution.rule_id == rule_id)
+                .unwrap();
+            assert_eq!(execution.state, RuleExecutionState::Matched);
+            assert_eq!(execution.matches.len(), MAX_RULE_MATCHES);
+            assert!(
+                execution
+                    .explanation
+                    .to_ascii_lowercase()
+                    .contains("truncated")
+            );
+            assert!(execution.matches.iter().any(|matched| {
+                matched
+                    .explanation
+                    .to_ascii_lowercase()
+                    .contains("truncated")
+            }));
+            assert!(execution.matches.iter().all(|matched| {
+                matched.evidence_references.len() <= MAX_EVIDENCE_REFERENCES_PER_MATCH
+            }));
+            let total = execution
+                .matches
+                .iter()
+                .map(|matched| matched.evidence_references.len())
+                .sum::<usize>();
+            assert!(total <= MAX_EVIDENCE_REFERENCES_PER_RULE);
         }
     }
 }

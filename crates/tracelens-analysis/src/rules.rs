@@ -3,7 +3,7 @@
 //! Rule evaluation consumes records already authorized and loaded by the host.
 //! It does not collect system data or access storage.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
@@ -24,6 +24,7 @@ pub const MAX_EVIDENCE_REFERENCES_PER_RULE: usize = 8_192;
 pub const MAX_RULE_CONDITION_DEPTH: usize = 8;
 pub const MAX_RULE_CONDITION_NODES: usize = 64;
 pub const MAX_RULE_WINDOW: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const OUTPUT_TRUNCATED_NOTE: &str = "Rule output was truncated at the per-rule match or evidence limits; additional matching evidence was omitted.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -468,14 +469,15 @@ fn evaluate_validated_rule(
         ));
     }
     let evaluated = evaluate_condition(&rule.conditions, &declared_observations, budget)?;
-    let total_evidence = evaluated
+    let ConditionEvaluation { matches, truncated } = evaluated;
+    let total_evidence = matches
         .iter()
         .map(|item| item.evidence_references.len())
         .sum::<usize>();
-    if evaluated.len() > MAX_RULE_MATCHES {
+    if matches.len() > MAX_RULE_MATCHES {
         return Err(RuleError::OutputLimit(format!(
             "{} matches exceed the per-rule maximum of {MAX_RULE_MATCHES}",
-            evaluated.len()
+            matches.len()
         )));
     }
     if total_evidence > MAX_EVIDENCE_REFERENCES_PER_RULE {
@@ -483,7 +485,7 @@ fn evaluate_validated_rule(
             "{total_evidence} evidence references exceed the per-rule maximum of {MAX_EVIDENCE_REFERENCES_PER_RULE}"
         )));
     }
-    let state = if evaluated.is_empty() {
+    let state = if matches.is_empty() {
         if condition_data_sufficient(&rule.conditions, &declared_observations, budget)? {
             RuleExecutionState::EvaluatedNoMatch
         } else {
@@ -492,25 +494,60 @@ fn evaluate_validated_rule(
     } else {
         RuleExecutionState::Matched
     };
-    Ok(base(
-        state,
-        evaluated,
-        if state == RuleExecutionState::Matched {
-            rule.result_description.clone()
-        } else if state == RuleExecutionState::InsufficientData {
-            "required metric samples, process identities, or event sources were not supplied"
-                .to_owned()
-        } else {
-            "supplied observations did not satisfy the rule conditions".to_owned()
-        },
-    ))
+    let mut explanation = if state == RuleExecutionState::Matched {
+        rule.result_description.clone()
+    } else if state == RuleExecutionState::InsufficientData {
+        "required metric samples, process identities, or event sources were not supplied".to_owned()
+    } else {
+        "supplied observations did not satisfy the rule conditions".to_owned()
+    };
+    if truncated {
+        explanation.push(' ');
+        explanation.push_str(OUTPUT_TRUNCATED_NOTE);
+    }
+    Ok(base(state, matches, explanation))
+}
+
+/// Result of evaluating one condition tree node. Bounded conditions report a
+/// deterministic prefix of matches instead of failing the whole task; the flag
+/// records that at least one match or evidence reference was omitted.
+struct ConditionEvaluation {
+    matches: Vec<RuleMatch>,
+    truncated: bool,
+}
+
+impl ConditionEvaluation {
+    fn complete(matches: Vec<RuleMatch>) -> Self {
+        Self {
+            matches,
+            truncated: false,
+        }
+    }
+
+    fn bounded(matches: Vec<RuleMatch>, truncated: bool) -> Self {
+        Self { matches, truncated }
+    }
+}
+
+fn ensure_truncation_marker(matches: &mut [RuleMatch]) {
+    if matches
+        .iter()
+        .any(|item| item.explanation.to_ascii_lowercase().contains("truncated"))
+    {
+        return;
+    }
+    if let Some(last) = matches.last_mut() {
+        last.explanation.push_str(
+            "; additional matching evidence or matches were truncated by the per-rule output limits",
+        );
+    }
 }
 
 fn evaluate_condition(
     condition: &RuleCondition,
     observations: &[&RuleObservation],
     budget: &mut ExecutionBudget<'_>,
-) -> Result<Vec<RuleMatch>, RuleError> {
+) -> Result<ConditionEvaluation, RuleError> {
     budget.spend(1)?;
     match condition {
         RuleCondition::EventMatches {
@@ -523,39 +560,26 @@ fn evaluate_condition(
                 provider: provider.clone(),
                 process_id: *process_id,
             };
-            let mut matches = Vec::new();
-            for observation in observations.iter().copied() {
-                budget.spend(1)?;
-                if event_matches(&predicate, observation) {
-                    push_bounded_match(
-                        &mut matches,
-                        single_observation_match(observation, "event matched"),
-                    )?;
-                }
-            }
-            Ok(matches)
+            bounded_observation_matches(observations, "event matched", budget, |observation| {
+                event_matches(&predicate, observation)
+            })
         }
         RuleCondition::MetricCompare {
             metric_type,
             operator,
             threshold,
-        } => {
-            let mut matches = Vec::new();
-            for observation in observations.iter().copied() {
-                budget.spend(1)?;
-                if matches!(
+        } => bounded_observation_matches(
+            observations,
+            "metric matched threshold",
+            budget,
+            |observation| {
+                matches!(
                     &observation.kind,
                     ObservationKind::Metric { metric_type: observed, value, .. }
                         if observed == metric_type && compare(*value, *operator, *threshold)
-                ) {
-                    push_bounded_match(
-                        &mut matches,
-                        single_observation_match(observation, "metric matched threshold"),
-                    )?;
-                }
-            }
-            Ok(matches)
-        }
+                )
+            },
+        ),
         RuleCondition::MetricTrend {
             metric_type,
             minimum_samples,
@@ -563,7 +587,7 @@ fn evaluate_condition(
             window,
             process_instance_id,
         } => {
-            let mut groups: HashMap<Option<String>, Vec<&RuleObservation>> = HashMap::new();
+            let mut groups: BTreeMap<Option<String>, Vec<&RuleObservation>> = BTreeMap::new();
             for observation in observations.iter().copied() {
                 budget.spend(1)?;
                 if let ObservationKind::Metric {
@@ -586,7 +610,9 @@ fn evaluate_condition(
                 }
             }
             let mut results = Vec::new();
-            for (process, mut samples) in groups {
+            let mut total_references = 0usize;
+            let mut truncated = false;
+            'processes: for (process, mut samples) in groups {
                 budget.sorting(samples.len())?;
                 samples.sort_by_key(|sample| sample.timestamp);
                 let mut start = 0;
@@ -622,11 +648,11 @@ fn evaluate_condition(
                     if last_value - first_value < *minimum_increase {
                         continue;
                     }
-                    if span.len() > MAX_EVIDENCE_REFERENCES_PER_MATCH {
-                        return Err(RuleError::OutputLimit(format!(
-                            "metric trend spans {} evidence records, maximum is {MAX_EVIDENCE_REFERENCES_PER_MATCH}",
-                            span.len()
-                        )));
+                    if results.len() >= MAX_RULE_MATCHES
+                        || total_references >= MAX_EVIDENCE_REFERENCES_PER_RULE
+                    {
+                        truncated = true;
+                        break 'processes;
                     }
                     let mut refs = span
                         .iter()
@@ -635,25 +661,46 @@ fn evaluate_condition(
                     budget.sorting(refs.len())?;
                     refs.sort();
                     refs.dedup();
-                    push_bounded_match(
-                        &mut results,
-                        RuleMatch {
-                            time_range: TimeRange {
-                                start: first.timestamp,
-                                end: last.timestamp,
-                            },
-                            evidence_count: refs.len() as u64,
-                            evidence_references: refs,
-                            explanation: format!(
-                                "{metric_type} increased by {:.3} within the configured window for process instance {}",
-                                last_value - first_value,
-                                process.as_deref().unwrap_or("system scope")
-                            ),
+                    let observed_references = refs.len();
+                    let remaining_references =
+                        MAX_EVIDENCE_REFERENCES_PER_RULE.saturating_sub(total_references);
+                    let cap = MAX_EVIDENCE_REFERENCES_PER_MATCH.min(remaining_references);
+                    let mut explanation = format!(
+                        "{metric_type} increased by {:.3} within the configured window for process instance {}",
+                        last_value - first_value,
+                        process.as_deref().unwrap_or("system scope")
+                    );
+                    if refs.len() > cap {
+                        let limit = if cap == MAX_EVIDENCE_REFERENCES_PER_MATCH {
+                            "per-match"
+                        } else {
+                            "per-rule"
+                        };
+                        refs.truncate(cap);
+                        explanation.push_str(&format!(
+                            "; evidence references truncated to {} of {observed_references} by the {limit} output limit",
+                            refs.len()
+                        ));
+                        truncated = true;
+                    }
+                    total_references += refs.len();
+                    results.push(RuleMatch {
+                        time_range: TimeRange {
+                            start: first.timestamp,
+                            end: last.timestamp,
                         },
-                    )?;
+                        evidence_count: refs.len() as u64,
+                        evidence_references: refs,
+                        explanation,
+                    });
                 }
             }
-            deduplicate_matches(results, budget)
+            let (mut matches, deduplicated_truncated) = deduplicate_matches(results, budget)?;
+            let truncated = truncated || deduplicated_truncated;
+            if truncated {
+                ensure_truncation_marker(&mut matches);
+            }
+            Ok(ConditionEvaluation::bounded(matches, truncated))
         }
         RuleCondition::CountInWindow {
             event,
@@ -668,83 +715,62 @@ fn evaluate_condition(
                 }
             }
             budget.sorting(matching.len())?;
-            matching.sort_by_key(|observation| observation.timestamp);
-            let mut results = Vec::new();
-            let mut left = 0;
-            for right in 0..matching.len() {
-                budget.spend(1)?;
-                while matching[right]
-                    .timestamp
-                    .duration_since(matching[left].timestamp)
-                    .unwrap_or_default()
-                    > *window
-                {
-                    budget.spend(1)?;
-                    left += 1;
-                }
-                let count = right - left + 1;
-                if count >= *minimum_count as usize {
-                    let slice = &matching[left..=right];
-                    if slice.len() > MAX_EVIDENCE_REFERENCES_PER_MATCH {
-                        return Err(RuleError::OutputLimit(format!(
-                            "event window contains {} evidence records, maximum is {MAX_EVIDENCE_REFERENCES_PER_MATCH}",
-                            slice.len()
-                        )));
-                    }
-                    let mut refs = slice
-                        .iter()
-                        .map(|item| item.evidence.clone())
-                        .collect::<Vec<_>>();
-                    budget.sorting(refs.len())?;
-                    refs.sort();
-                    refs.dedup();
-                    let start = slice.first().expect("non-empty window").timestamp;
-                    let end = slice.last().expect("non-empty window").timestamp;
-                    push_bounded_match(
-                        &mut results,
-                        RuleMatch {
-                            time_range: TimeRange { start, end },
-                            evidence_count: refs.len() as u64,
-                            evidence_references: refs,
-                            explanation: format!(
-                                "{count} matching events occurred in the configured window"
-                            ),
-                        },
-                    )?;
-                }
-            }
-            deduplicate_matches(results, budget)
+            matching.sort_by(|left, right| {
+                left.timestamp
+                    .cmp(&right.timestamp)
+                    .then_with(|| left.evidence.cmp(&right.evidence))
+            });
+            count_in_window(&matching, *window, *minimum_count as usize, budget)
         }
         RuleCondition::AllWithinWindow { conditions, window } => {
-            let mut child_matches = Vec::with_capacity(conditions.len());
+            let mut child_outputs = Vec::with_capacity(conditions.len());
             for child in conditions {
-                let matches = evaluate_condition(child, observations, budget)?;
-                if matches.is_empty() {
-                    return Ok(Vec::new());
+                let output = evaluate_condition(child, observations, budget)?;
+                if output.matches.is_empty() {
+                    return Ok(ConditionEvaluation::bounded(Vec::new(), output.truncated));
                 }
-                child_matches.push(matches);
+                child_outputs.push(output);
             }
-            combine_within_window(&child_matches, *window, budget)
+            combine_within_window(child_outputs, *window, budget)
         }
         RuleCondition::All { conditions } => {
             let mut combined = Vec::new();
+            let mut child_truncated = false;
             for child in conditions {
-                let matches = evaluate_condition(child, observations, budget)?;
-                if matches.is_empty() {
-                    return Ok(Vec::new());
+                let output = evaluate_condition(child, observations, budget)?;
+                if output.matches.is_empty() {
+                    return Ok(ConditionEvaluation::bounded(Vec::new(), output.truncated));
                 }
-                combined.extend(matches);
+                child_truncated |= output.truncated;
+                combined.extend(output.matches);
             }
-            combine_matches(combined, budget)
+            let (matches, truncated) = combine_matches(combined, budget)?;
+            let mut matches = matches;
+            if child_truncated {
+                ensure_truncation_marker(&mut matches);
+            }
+            Ok(ConditionEvaluation::bounded(
+                matches,
+                child_truncated || truncated,
+            ))
         }
         RuleCondition::Any { conditions } => {
             let mut combined = Vec::new();
+            let mut child_truncated = false;
             for child in conditions {
-                let mut next = combined;
-                next.extend(evaluate_condition(child, observations, budget)?);
-                combined = deduplicate_matches(next, budget)?;
+                let output = evaluate_condition(child, observations, budget)?;
+                child_truncated |= output.truncated;
+                combined.extend(output.matches);
             }
-            Ok(combined)
+            let (matches, truncated) = deduplicate_matches(combined, budget)?;
+            let mut matches = matches;
+            if child_truncated {
+                ensure_truncation_marker(&mut matches);
+            }
+            Ok(ConditionEvaluation::bounded(
+                matches,
+                child_truncated || truncated,
+            ))
         }
     }
 }
@@ -863,6 +889,43 @@ fn event_matches(predicate: &EventPredicate, observation: &RuleObservation) -> b
             .is_none_or(|expected| *process_id == Some(expected))
 }
 
+/// Convert matching observations into at most `MAX_RULE_MATCHES` single-event
+/// matches ordered deterministically by timestamp and evidence. Each match
+/// carries one evidence reference, well within the per-match and per-rule
+/// reference caps. Additional matching observations set the truncation flag
+/// instead of failing the rule.
+fn bounded_observation_matches(
+    observations: &[&RuleObservation],
+    explanation: &str,
+    budget: &mut ExecutionBudget<'_>,
+    mut matches_observation: impl FnMut(&RuleObservation) -> bool,
+) -> Result<ConditionEvaluation, RuleError> {
+    let mut matches = Vec::new();
+    for observation in observations.iter().copied() {
+        budget.spend(1)?;
+        if matches_observation(observation) {
+            matches.push(single_observation_match(observation, explanation));
+        }
+    }
+    if matches.len() > 1 {
+        budget.sorting(matches.len())?;
+        matches.sort_by(|left, right| {
+            left.time_range
+                .start
+                .cmp(&right.time_range.start)
+                .then_with(|| left.time_range.end.cmp(&right.time_range.end))
+                .then_with(|| left.evidence_references.cmp(&right.evidence_references))
+        });
+    }
+    let cap = MAX_RULE_MATCHES.min(MAX_EVIDENCE_REFERENCES_PER_RULE);
+    let truncated = matches.len() > cap;
+    if truncated {
+        matches.truncate(cap);
+        ensure_truncation_marker(&mut matches);
+    }
+    Ok(ConditionEvaluation::bounded(matches, truncated))
+}
+
 fn single_observation_match(observation: &RuleObservation, explanation: &str) -> RuleMatch {
     RuleMatch {
         time_range: TimeRange {
@@ -875,21 +938,227 @@ fn single_observation_match(observation: &RuleObservation, explanation: &str) ->
     }
 }
 
+/// Coalesce overlapping qualifying `CountInWindow` windows into representative
+/// windows using a greedy interval cover. Every emitted match still spans at
+/// most the configured window and contains at least `minimum_count` matching
+/// events. A window that exceeds the per-match evidence reference cap is split
+/// into balanced segments that all satisfy `minimum_count`; if no such split
+/// fits within the cap, segments remain at least `minimum_count` events and
+/// their evidence references are explicitly truncated. Output caps truncate
+/// deterministically and are reported in the match and execution explanations
+/// instead of failing the run.
+fn count_in_window(
+    matching: &[&RuleObservation],
+    window: Duration,
+    minimum_count: usize,
+    budget: &mut ExecutionBudget<'_>,
+) -> Result<ConditionEvaluation, RuleError> {
+    let mut qualifying: Vec<(usize, usize)> = Vec::new();
+    let mut left = 0usize;
+    for right in 0..matching.len() {
+        budget.spend(1)?;
+        while matching[right]
+            .timestamp
+            .duration_since(matching[left].timestamp)
+            .unwrap_or_default()
+            > window
+        {
+            budget.spend(1)?;
+            left += 1;
+        }
+        if right - left + 1 >= minimum_count {
+            qualifying.push((left, right));
+        }
+    }
+    if qualifying.is_empty() {
+        return Ok(ConditionEvaluation::complete(Vec::new()));
+    }
+    let mut results = Vec::new();
+    let mut total_references = 0usize;
+    let mut truncated = false;
+    let mut pos = qualifying[0].0;
+    let mut next_window = 0usize;
+    while pos < matching.len() {
+        if results.len() >= MAX_RULE_MATCHES || total_references >= MAX_EVIDENCE_REFERENCES_PER_RULE
+        {
+            if next_window < qualifying.len() {
+                truncated = true;
+            }
+            break;
+        }
+        let mut best: Option<usize> = None;
+        while next_window < qualifying.len() && qualifying[next_window].0 <= pos {
+            best = Some(next_window);
+            next_window += 1;
+        }
+        let Some(best_index) = best else {
+            if next_window < qualifying.len() {
+                pos = qualifying[next_window].0;
+                continue;
+            }
+            break;
+        };
+        let (window_left, window_right) = qualifying[best_index];
+        if window_right < pos {
+            if next_window < qualifying.len() {
+                pos = qualifying[next_window].0;
+                continue;
+            }
+            break;
+        }
+        let window_event_count = window_right - window_left + 1;
+        let chunk_sizes = count_in_window_segment_sizes(
+            matching,
+            window_left,
+            window_right,
+            minimum_count,
+            budget,
+        )?;
+        let mut chunk_start = window_left;
+        let mut exhausted = false;
+        for chunk_size in chunk_sizes {
+            if results.len() >= MAX_RULE_MATCHES
+                || total_references >= MAX_EVIDENCE_REFERENCES_PER_RULE
+            {
+                truncated = true;
+                exhausted = true;
+                break;
+            }
+            let remaining_references =
+                MAX_EVIDENCE_REFERENCES_PER_RULE.saturating_sub(total_references);
+            // Never emit a segment whose retained evidence falls below the
+            // minimum count when the per-match cap could have held it; omit
+            // any remaining segments and flag truncation instead.
+            if remaining_references < minimum_count.min(MAX_EVIDENCE_REFERENCES_PER_MATCH) {
+                truncated = true;
+                exhausted = true;
+                break;
+            }
+            let chunk_end = chunk_start + chunk_size;
+            let chunk_slice = &matching[chunk_start..chunk_end];
+            let chunk_event_count = chunk_slice.len();
+            let mut seen = BTreeSet::new();
+            for observation in chunk_slice {
+                budget.spend(1)?;
+                seen.insert(observation.evidence.clone());
+            }
+            let chunk_reference_count = seen.len();
+            let mut references = seen.into_iter().collect::<Vec<_>>();
+            let cap = MAX_EVIDENCE_REFERENCES_PER_MATCH.min(remaining_references);
+            let chunk_truncated = references.len() > cap;
+            if chunk_truncated {
+                references.truncate(cap);
+                truncated = true;
+            }
+            let start = chunk_slice
+                .first()
+                .expect("non-empty matching window")
+                .timestamp;
+            let end = chunk_slice
+                .last()
+                .expect("non-empty matching window")
+                .timestamp;
+            let whole_window = chunk_start == window_left && chunk_end == window_right + 1;
+            let mut explanation = if whole_window {
+                format!("{window_event_count} matching events occurred in the configured window")
+            } else {
+                format!(
+                    "{window_event_count} matching events occurred in the configured window; evidence references were split into bounded segments (this segment covers {chunk_event_count} events and retains {} of {chunk_reference_count} references)",
+                    references.len()
+                )
+            };
+            if chunk_truncated {
+                let limit = if cap == MAX_EVIDENCE_REFERENCES_PER_MATCH {
+                    "per-match"
+                } else {
+                    "per-rule"
+                };
+                explanation.push_str(&format!(
+                    "; evidence references truncated to {} of {chunk_reference_count} by the {limit} output limit",
+                    references.len()
+                ));
+            }
+            total_references += references.len();
+            // Preserve the represented event count when evidence references
+            // had to be capped below the configured minimum count (only
+            // possible when minimum_count exceeds the per-match reference
+            // cap or duplicate references collapse the retained set).
+            let evidence_count =
+                if chunk_event_count >= minimum_count && references.len() < minimum_count {
+                    chunk_event_count as u64
+                } else {
+                    references.len() as u64
+                };
+            results.push(RuleMatch {
+                time_range: TimeRange { start, end },
+                evidence_count,
+                evidence_references: references,
+                explanation,
+            });
+            chunk_start = chunk_end;
+        }
+        if exhausted {
+            break;
+        }
+        debug_assert_eq!(chunk_start, window_right + 1);
+        pos = window_right + 1;
+    }
+    if truncated {
+        ensure_truncation_marker(&mut results);
+    }
+    Ok(ConditionEvaluation::bounded(results, truncated))
+}
+
+/// Choose deterministic, balanced event-count segments for one qualifying
+/// window. Every returned segment contains at least `minimum_count` events
+/// and the sizes always sum to the window event count.
+fn count_in_window_segment_sizes(
+    matching: &[&RuleObservation],
+    window_left: usize,
+    window_right: usize,
+    minimum_count: usize,
+    budget: &mut ExecutionBudget<'_>,
+) -> Result<Vec<usize>, RuleError> {
+    let event_count = window_right - window_left + 1;
+    if event_count <= MAX_EVIDENCE_REFERENCES_PER_MATCH {
+        return Ok(vec![event_count]);
+    }
+    // A window whose distinct evidence already fits the per-match cap does
+    // not need splitting even if it holds more events than the cap.
+    let mut unique = BTreeSet::new();
+    for observation in &matching[window_left..=window_right] {
+        budget.spend(1)?;
+        unique.insert(observation.evidence.clone());
+    }
+    if unique.len() <= MAX_EVIDENCE_REFERENCES_PER_MATCH {
+        return Ok(vec![event_count]);
+    }
+    let minimum_segments = event_count.div_ceil(MAX_EVIDENCE_REFERENCES_PER_MATCH);
+    if event_count / minimum_segments >= minimum_count {
+        return Ok(balanced_chunk_sizes(event_count, minimum_segments));
+    }
+    // Splitting into cap-sized segments cannot satisfy the minimum count for
+    // every segment. Use the largest number of segments that still meets the
+    // minimum count and let the reference cap truncate oversized segments
+    // with an explicit note.
+    let segments = (event_count / minimum_count).max(1);
+    Ok(balanced_chunk_sizes(event_count, segments))
+}
+
+fn balanced_chunk_sizes(total: usize, chunks: usize) -> Vec<usize> {
+    let base = total / chunks;
+    let extra = total % chunks;
+    (0..chunks)
+        .map(|index| base + usize::from(index < extra))
+        .collect()
+}
+
 fn combine_matches(
     matches: Vec<RuleMatch>,
     budget: &mut ExecutionBudget<'_>,
-) -> Result<Vec<RuleMatch>, RuleError> {
+) -> Result<(Vec<RuleMatch>, bool), RuleError> {
     if matches.is_empty() {
-        return Ok(Vec::new());
-    }
-    let evidence_total = matches
-        .iter()
-        .map(|item| item.evidence_references.len())
-        .sum::<usize>();
-    if evidence_total > MAX_EVIDENCE_REFERENCES_PER_RULE {
-        return Err(RuleError::OutputLimit(format!(
-            "combined conditions require {evidence_total} evidence references, maximum is {MAX_EVIDENCE_REFERENCES_PER_RULE}"
-        )));
+        return Ok((Vec::new(), false));
     }
     let start = matches
         .iter()
@@ -908,125 +1177,285 @@ fn combine_matches(
     budget.sorting(refs.len())?;
     refs.sort();
     refs.dedup();
+    let observed_references = refs.len();
+    let mut truncated = false;
     if refs.len() > MAX_EVIDENCE_REFERENCES_PER_MATCH {
-        return Err(RuleError::OutputLimit(format!(
-            "combined match requires {} evidence references, maximum is {MAX_EVIDENCE_REFERENCES_PER_MATCH}",
-            refs.len()
-        )));
+        refs.truncate(MAX_EVIDENCE_REFERENCES_PER_MATCH);
+        truncated = true;
     }
-    Ok(vec![RuleMatch {
-        time_range: TimeRange { start, end },
-        evidence_count: refs.len() as u64,
-        evidence_references: refs,
-        explanation: "all configured conditions matched within the replay interval".to_owned(),
-    }])
+    let mut explanation = "all configured conditions matched within the replay interval".to_owned();
+    if truncated {
+        explanation.push_str(&format!(
+            "; evidence references truncated to {} of {observed_references} by the per-match output limit",
+            refs.len()
+        ));
+    }
+    Ok((
+        vec![RuleMatch {
+            time_range: TimeRange { start, end },
+            evidence_count: refs.len() as u64,
+            evidence_references: refs,
+            explanation,
+        }],
+        truncated,
+    ))
 }
 
 fn deduplicate_matches(
     mut matches: Vec<RuleMatch>,
     budget: &mut ExecutionBudget<'_>,
-) -> Result<Vec<RuleMatch>, RuleError> {
+) -> Result<(Vec<RuleMatch>, bool), RuleError> {
     budget.sorting(matches.len())?;
     let mut unique = BTreeMap::new();
     for item in matches.drain(..) {
         budget.sorting(item.evidence_references.len())?;
-        let mut refs = item.evidence_references.clone();
+        let mut refs = item.evidence_references;
         refs.sort();
         refs.dedup();
-        let key = (item.time_range.start, item.time_range.end, refs);
-        unique.entry(key).or_insert(item);
+        let key = (item.time_range.start, item.time_range.end, refs.clone());
+        let normalized = RuleMatch {
+            time_range: item.time_range,
+            evidence_count: refs.len() as u64,
+            evidence_references: refs,
+            explanation: item.explanation,
+        };
+        unique.entry(key).or_insert(normalized);
     }
-    let result = unique.into_values().collect::<Vec<_>>();
-    if result.len() > MAX_RULE_MATCHES {
-        return Err(RuleError::OutputLimit(format!(
-            "{} matches exceed the per-rule maximum of {MAX_RULE_MATCHES}",
-            result.len()
-        )));
+    let all = unique.into_values().collect::<Vec<_>>();
+    let mut results = Vec::new();
+    let mut total_references = 0usize;
+    let mut truncated = false;
+    for mut item in all {
+        if results.len() >= MAX_RULE_MATCHES || total_references >= MAX_EVIDENCE_REFERENCES_PER_RULE
+        {
+            truncated = true;
+            break;
+        }
+        let remaining = MAX_EVIDENCE_REFERENCES_PER_RULE - total_references;
+        let cap = MAX_EVIDENCE_REFERENCES_PER_MATCH.min(remaining);
+        if item.evidence_references.len() > cap {
+            let observed = item.evidence_references.len();
+            let limit = if cap == MAX_EVIDENCE_REFERENCES_PER_MATCH {
+                "per-match"
+            } else {
+                "per-rule"
+            };
+            item.evidence_references.truncate(cap);
+            item.evidence_count = cap as u64;
+            item.explanation.push_str(&format!(
+                "; evidence references truncated to {} of {observed} by the {limit} output limit",
+                cap
+            ));
+            truncated = true;
+        }
+        total_references += item.evidence_references.len();
+        results.push(item);
     }
-    let evidence_total = result
-        .iter()
-        .map(|item| item.evidence_references.len())
-        .sum::<usize>();
-    if evidence_total > MAX_EVIDENCE_REFERENCES_PER_RULE {
-        return Err(RuleError::OutputLimit(format!(
-            "{evidence_total} evidence references exceed the per-rule maximum of {MAX_EVIDENCE_REFERENCES_PER_RULE}"
-        )));
+    if truncated {
+        ensure_truncation_marker(&mut results);
     }
-    Ok(result)
+    Ok((results, truncated))
 }
 
+/// Combine child conditions so that at least one match from every child falls
+/// inside one shared window. Matches are clustered into representative maximal
+/// windows instead of materializing the full Cartesian product. Output caps
+/// truncate deterministically and are reported explicitly.
 fn combine_within_window(
-    child_matches: &[Vec<RuleMatch>],
+    child_outputs: Vec<ConditionEvaluation>,
     window: Duration,
     budget: &mut ExecutionBudget<'_>,
-) -> Result<Vec<RuleMatch>, RuleError> {
-    let Some(first) = child_matches.first() else {
-        return Ok(Vec::new());
+) -> Result<ConditionEvaluation, RuleError> {
+    if child_outputs.is_empty() {
+        return Ok(ConditionEvaluation::complete(Vec::new()));
+    }
+    let child_count = child_outputs.len();
+    if child_count == 1 {
+        return Ok(child_outputs
+            .into_iter()
+            .next()
+            .expect("single child output"));
+    }
+    let full_child_mask = if child_count == 64 {
+        u64::MAX
+    } else {
+        (1u64 << child_count) - 1
     };
-    let mut combined = first.clone();
-    for next_matches in child_matches.iter().skip(1) {
+    let mut truncated = false;
+    let mut entries: Vec<(usize, RuleMatch)> = Vec::new();
+    for (child_index, output) in child_outputs.into_iter().enumerate() {
+        truncated |= output.truncated;
+        for mut matched in output.matches {
+            budget.spend(1)?;
+            matched.evidence_references.sort();
+            matched.evidence_references.dedup();
+            matched.evidence_count = matched.evidence_references.len() as u64;
+            entries.push((child_index, matched));
+        }
+    }
+    budget.sorting(entries.len())?;
+    entries.sort_by(|(left_child, left), (right_child, right)| {
+        left.time_range
+            .start
+            .cmp(&right.time_range.start)
+            .then_with(|| left.time_range.end.cmp(&right.time_range.end))
+            .then_with(|| left_child.cmp(right_child))
+            .then_with(|| left.evidence_references.cmp(&right.evidence_references))
+    });
+    let mut consumed = vec![false; entries.len()];
+    let mut results: Vec<RuleMatch> = Vec::new();
+    let mut total_references = 0usize;
+    let mut cursor = 0usize;
+    while let Some(anchor_index) = (cursor..entries.len()).find(|&index| !consumed[index]) {
+        cursor = anchor_index + 1;
         budget.spend(1)?;
-        let mut candidates = Vec::new();
-        for existing in &combined {
-            for next in next_matches {
-                budget.spend(1)?;
-                let start = existing.time_range.start.min(next.time_range.start);
-                let end = existing.time_range.end.max(next.time_range.end);
-                if end.duration_since(start).unwrap_or_default() > window {
+        if results.len() >= MAX_RULE_MATCHES || total_references >= MAX_EVIDENCE_REFERENCES_PER_RULE
+        {
+            truncated = true;
+            break;
+        }
+        let anchor = &entries[anchor_index].1;
+        let anchor_start = anchor.time_range.start;
+        let anchor_end = anchor.time_range.end;
+        if anchor_end.duration_since(anchor_start).unwrap_or_default() > window {
+            consumed[anchor_index] = true;
+            continue;
+        }
+        budget.spend(entries.len() + 1)?;
+        let mut selected: Vec<usize> = entries
+            .iter()
+            .enumerate()
+            .filter(|(index, (_, matched))| {
+                !consumed[*index]
+                    && matched.time_range.start >= anchor_start
+                    && matched
+                        .time_range
+                        .end
+                        .duration_since(anchor_start)
+                        .unwrap_or_default()
+                        <= window
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let mut selected_mask = selected
+            .iter()
+            .fold(0u64, |mask, &index| mask | (1u64 << entries[index].0));
+        if selected_mask != full_child_mask {
+            let mut candidate_ends: Vec<SystemTime> = vec![anchor_end];
+            for (_, matched) in &entries {
+                let end = matched.time_range.end;
+                if end > anchor_end
+                    && end.duration_since(anchor_start).unwrap_or_default() <= window
+                {
+                    candidate_ends.push(end);
+                }
+            }
+            budget.sorting(candidate_ends.len())?;
+            candidate_ends.sort();
+            candidate_ends.dedup();
+            let mut fallback: Option<(Vec<usize>, u64)> = None;
+            for max_end in candidate_ends {
+                budget.spend(entries.len() + 1)?;
+                let candidate: Vec<usize> = entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, matched))| {
+                        matched.time_range.end <= max_end
+                            && matched.time_range.start <= max_end
+                            && max_end
+                                .duration_since(matched.time_range.start)
+                                .unwrap_or_default()
+                                <= window
+                    })
+                    .map(|(index, _)| index)
+                    .collect();
+                let mask = candidate
+                    .iter()
+                    .fold(0u64, |mask, &index| mask | (1u64 << entries[index].0));
+                if mask == full_child_mask {
+                    fallback = Some((candidate, mask));
+                    break;
+                }
+            }
+            match fallback {
+                Some((candidate, mask)) => {
+                    selected = candidate;
+                    selected_mask = mask;
+                }
+                None => {
+                    consumed[anchor_index] = true;
                     continue;
                 }
-                let mut references = existing.evidence_references.clone();
-                references.extend(next.evidence_references.iter().cloned());
-                budget.sorting(references.len())?;
-                references.sort();
-                references.dedup();
-                if references.len() > MAX_EVIDENCE_REFERENCES_PER_MATCH {
-                    return Err(RuleError::OutputLimit(format!(
-                        "time-window match requires {} evidence references, maximum is {MAX_EVIDENCE_REFERENCES_PER_MATCH}",
-                        references.len()
-                    )));
-                }
-                push_bounded_match(
-                    &mut candidates,
-                    RuleMatch {
-                        time_range: TimeRange { start, end },
-                        evidence_count: references.len() as u64,
-                        evidence_references: references,
-                        explanation: format!(
-                            "all configured conditions matched within a {window:?} interval"
-                        ),
-                    },
-                )?;
             }
         }
-        combined = deduplicate_matches(candidates, budget)?;
+        debug_assert_eq!(selected_mask, full_child_mask);
+        let mut group_start = anchor_start;
+        let mut group_end = anchor_end;
+        let mut references = Vec::new();
+        for &index in &selected {
+            let matched = &entries[index].1;
+            group_start = group_start.min(matched.time_range.start);
+            group_end = group_end.max(matched.time_range.end);
+            references.extend(matched.evidence_references.iter().cloned());
+        }
+        budget.sorting(references.len())?;
+        references.sort();
+        references.dedup();
+        let group_reference_count = references.len();
+        let remaining_references =
+            MAX_EVIDENCE_REFERENCES_PER_RULE.saturating_sub(total_references);
+        let cap = MAX_EVIDENCE_REFERENCES_PER_MATCH.min(remaining_references);
+        let mut group_truncated = false;
+        if references.len() > cap {
+            references.truncate(cap);
+            group_truncated = true;
+            truncated = true;
+        }
+        let mut explanation =
+            format!("all configured conditions matched within a {window:?} interval");
+        if group_truncated {
+            let limit = if cap == MAX_EVIDENCE_REFERENCES_PER_MATCH {
+                "per-match"
+            } else {
+                "per-rule"
+            };
+            explanation.push_str(&format!(
+                "; evidence references truncated to {} of {group_reference_count} by the {limit} output limit",
+                references.len()
+            ));
+        }
+        total_references += references.len();
+        results.push(RuleMatch {
+            time_range: TimeRange {
+                start: group_start,
+                end: group_end,
+            },
+            evidence_count: references.len() as u64,
+            evidence_references: references,
+            explanation,
+        });
+        for &index in &selected {
+            consumed[index] = true;
+        }
     }
-    Ok(combined)
-}
-
-fn push_bounded_match(matches: &mut Vec<RuleMatch>, item: RuleMatch) -> Result<(), RuleError> {
-    if item.evidence_references.len() > MAX_EVIDENCE_REFERENCES_PER_MATCH {
-        return Err(RuleError::OutputLimit(format!(
-            "match has {} evidence references, maximum is {MAX_EVIDENCE_REFERENCES_PER_MATCH}",
-            item.evidence_references.len()
-        )));
+    if results.len() > 1 {
+        budget.sorting(results.len())?;
+        results.sort_by(|left, right| {
+            left.time_range
+                .start
+                .cmp(&right.time_range.start)
+                .then_with(|| left.time_range.end.cmp(&right.time_range.end))
+                .then_with(|| left.evidence_references.cmp(&right.evidence_references))
+        });
+        results.dedup_by(|left, right| {
+            left.time_range == right.time_range
+                && left.evidence_references == right.evidence_references
+        });
     }
-    if matches.len() >= MAX_RULE_MATCHES {
-        return Err(RuleError::OutputLimit(format!(
-            "more than {MAX_RULE_MATCHES} matches were produced"
-        )));
+    if truncated {
+        ensure_truncation_marker(&mut results);
     }
-    let existing_evidence = matches
-        .iter()
-        .map(|matched| matched.evidence_references.len())
-        .sum::<usize>();
-    if existing_evidence + item.evidence_references.len() > MAX_EVIDENCE_REFERENCES_PER_RULE {
-        return Err(RuleError::OutputLimit(format!(
-            "more than {MAX_EVIDENCE_REFERENCES_PER_RULE} evidence references were produced"
-        )));
-    }
-    matches.push(item);
-    Ok(())
+    Ok(ConditionEvaluation::bounded(results, truncated))
 }
 
 fn compare(value: f64, operator: ComparisonOperator, threshold: f64) -> bool {
@@ -1325,6 +1754,23 @@ mod tests {
         }
     }
 
+    fn process_metric(timestamp: u64, value: f64, id: usize) -> RuleObservation {
+        RuleObservation {
+            timestamp: SystemTime::UNIX_EPOCH + Duration::from_secs(timestamp),
+            source: RuleDataSource::SystemMetrics,
+            evidence: EvidenceReference::MetricSample {
+                source: "windows-pdh".to_owned(),
+                sample_id: format!("sample-{id}"),
+            },
+            kind: ObservationKind::Metric {
+                metric_type: "process_private_bytes".to_owned(),
+                value,
+                process_id: Some(77),
+                process_instance_id: Some("session=4,pid=77,created=123".to_owned()),
+            },
+        }
+    }
+
     #[test]
     fn event_rule_preserves_original_evidence() {
         let definition = rule(
@@ -1465,7 +1911,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_observations_and_output_expansion_are_reported() {
+    fn invalid_observations_are_reported_and_event_matches_truncate_at_cap() {
         let definition = rule(
             "process.start",
             1,
@@ -1485,13 +1931,48 @@ mod tests {
             Err(RuleError::InvalidDefinition(_))
         ));
 
+        let boundary = (1..=MAX_RULE_MATCHES)
+            .map(|id| event(id as u64, "process_start", 3, id as i64))
+            .collect::<Vec<_>>();
+        let exact = evaluate_rule(&definition, &boundary).unwrap();
+        assert_eq!(exact.state, RuleExecutionState::Matched);
+        assert_eq!(exact.matches.len(), MAX_RULE_MATCHES);
+        assert!(!exact.explanation.to_ascii_lowercase().contains("truncated"));
+
         let many = (1..=MAX_RULE_MATCHES + 1)
             .map(|id| event(id as u64, "process_start", 3, id as i64))
             .collect::<Vec<_>>();
-        assert!(matches!(
-            evaluate_rule(&definition, &many),
-            Err(RuleError::OutputLimit(_))
-        ));
+        let result = evaluate_rule(&definition, &many).unwrap();
+        assert_eq!(result.state, RuleExecutionState::Matched);
+        assert_eq!(result.matches.len(), MAX_RULE_MATCHES);
+        assert!(
+            result
+                .explanation
+                .to_ascii_lowercase()
+                .contains("truncated")
+        );
+        assert!(result.matches.iter().all(|matched| {
+            matched.evidence_references.len() == 1 && matched.evidence_count == 1
+        }));
+        assert!(
+            result
+                .matches
+                .last()
+                .unwrap()
+                .explanation
+                .to_ascii_lowercase()
+                .contains("truncated")
+        );
+        let total = result
+            .matches
+            .iter()
+            .map(|matched| matched.evidence_references.len())
+            .sum::<usize>();
+        assert!(total <= MAX_EVIDENCE_REFERENCES_PER_RULE);
+        assert_eq!(evaluate_rule(&definition, &many).unwrap(), result);
+        let mut replayed = many.clone();
+        replayed.reverse();
+        assert_eq!(evaluate_rule(&definition, &replayed).unwrap(), result);
     }
 
     #[test]
@@ -1857,5 +2338,727 @@ mod tests {
         let result = evaluate_rule(&definition, &observations).unwrap();
         assert_eq!(result.state, RuleExecutionState::Matched);
         assert!(result.matches.iter().any(|item| item.evidence_count == 3));
+    }
+
+    fn file_event(millis: u64, id: i64) -> RuleObservation {
+        RuleObservation {
+            timestamp: SystemTime::UNIX_EPOCH + Duration::from_millis(millis),
+            source: RuleDataSource::FileEvents,
+            evidence: EvidenceReference::StoredFileActivity {
+                activity_id: id,
+                session_id: Some(7),
+            },
+            kind: ObservationKind::Event {
+                event_type: "file.write".to_owned(),
+                provider: Some("NT Kernel FileIo".to_owned()),
+                process_id: Some(33),
+                process_instance_id: None,
+            },
+        }
+    }
+
+    fn file_burst_rule(minimum_count: u32, window: Duration) -> RuleDefinition {
+        let mut definition = rule(
+            "file.burst",
+            1,
+            0,
+            RuleCondition::CountInWindow {
+                event: EventPredicate {
+                    event_type: None,
+                    provider: Some("NT Kernel FileIo".to_owned()),
+                    process_id: None,
+                },
+                window,
+                minimum_count,
+            },
+        );
+        definition.data_sources = vec![RuleDataSource::FileEvents];
+        definition
+    }
+
+    #[test]
+    fn count_in_window_coalesces_dense_burst_into_one_bounded_window() {
+        let definition = file_burst_rule(100, Duration::from_secs(10));
+        // 162 Kernel FileIo observations inside one 10 second span routinely
+        // overflowed the old per-endpoint output and aborted the task.
+        let observations = (1..=162)
+            .map(|index| file_event(1_000 + (index as u64 - 1) * 50, index))
+            .collect::<Vec<_>>();
+        let result = evaluate_rule(&definition, &observations).unwrap();
+        assert_eq!(result.state, RuleExecutionState::Matched);
+        assert_eq!(result.matches.len(), 1);
+        let matched = &result.matches[0];
+        assert_eq!(matched.evidence_count, 162);
+        assert_eq!(matched.evidence_references.len(), 162);
+        assert!(
+            matched
+                .time_range
+                .end
+                .duration_since(matched.time_range.start)
+                .unwrap()
+                <= Duration::from_secs(10)
+        );
+        assert!(
+            !result
+                .explanation
+                .to_ascii_lowercase()
+                .contains("truncated")
+        );
+        let mut replayed = observations.clone();
+        replayed.reverse();
+        assert_eq!(
+            evaluate_rule(&definition, &observations).unwrap(),
+            evaluate_rule(&definition, &replayed).unwrap()
+        );
+    }
+
+    #[test]
+    fn count_in_window_sustained_thirty_second_burst_stays_bounded_and_complete() {
+        let definition = file_burst_rule(100, Duration::from_secs(10));
+        // Ten events per second for 30 seconds: a single continuous qualifying
+        // episode whose overlapping windows used to emit nearly 200 matches.
+        let observations = (0..300)
+            .map(|index| file_event(index * 100, index as i64 + 1))
+            .collect::<Vec<_>>();
+        let result = evaluate_rule(&definition, &observations).unwrap();
+        assert_eq!(result.state, RuleExecutionState::Matched);
+        assert!(
+            !result
+                .explanation
+                .to_ascii_lowercase()
+                .contains("truncated")
+        );
+        assert!(result.matches.len() <= 4);
+        assert!(result.matches.iter().all(|matched| {
+            matched.evidence_count >= 100
+                && matched
+                    .time_range
+                    .end
+                    .duration_since(matched.time_range.start)
+                    .unwrap()
+                    <= Duration::from_secs(10)
+        }));
+        let mut covered = BTreeSet::new();
+        for matched in &result.matches {
+            covered.extend(matched.evidence_references.iter().cloned());
+        }
+        assert_eq!(covered.len(), 300);
+        let mut replayed = observations.clone();
+        replayed.reverse();
+        assert_eq!(
+            evaluate_rule(&definition, &observations).unwrap(),
+            evaluate_rule(&definition, &replayed).unwrap()
+        );
+    }
+
+    #[test]
+    fn count_in_window_splits_oversized_window_into_balanced_qualifying_segments() {
+        let definition = file_burst_rule(100, Duration::from_secs(10));
+        let observations = (0..1_100_i64)
+            .map(|index| file_event(index as u64, index + 1))
+            .collect::<Vec<_>>();
+        let result = evaluate_rule(&definition, &observations).unwrap();
+        assert_eq!(result.state, RuleExecutionState::Matched);
+        assert_eq!(result.matches.len(), 2);
+        assert!(
+            !result
+                .explanation
+                .to_ascii_lowercase()
+                .contains("truncated")
+        );
+        assert!(result.matches.iter().all(|matched| {
+            matched.evidence_count >= 100
+                && matched.evidence_references.len() <= MAX_EVIDENCE_REFERENCES_PER_MATCH
+        }));
+        let total = result
+            .matches
+            .iter()
+            .map(|matched| matched.evidence_references.len())
+            .sum::<usize>();
+        assert_eq!(total, 1_100);
+    }
+
+    #[test]
+    fn count_in_window_truncates_at_rule_evidence_cap_with_explicit_flag() {
+        let definition = file_burst_rule(100, Duration::from_secs(10));
+        let observations = (0..9_000)
+            .map(|index| file_event(index, index as i64 + 1))
+            .collect::<Vec<_>>();
+        let result = evaluate_rule(&definition, &observations).unwrap();
+        assert_eq!(result.state, RuleExecutionState::Matched);
+        assert!(result.matches.len() <= MAX_RULE_MATCHES);
+        let total = result
+            .matches
+            .iter()
+            .map(|matched| matched.evidence_references.len())
+            .sum::<usize>();
+        assert_eq!(total, MAX_EVIDENCE_REFERENCES_PER_RULE);
+        assert!(
+            result
+                .matches
+                .iter()
+                .all(|matched| matched.evidence_references.len()
+                    <= MAX_EVIDENCE_REFERENCES_PER_MATCH)
+        );
+        assert!(
+            result
+                .explanation
+                .to_ascii_lowercase()
+                .contains("truncated")
+        );
+        assert!(result.matches.iter().any(|matched| {
+            matched
+                .explanation
+                .to_ascii_lowercase()
+                .contains("truncated")
+        }));
+        let valid = observations
+            .iter()
+            .map(|observation| observation.evidence.clone())
+            .collect::<BTreeSet<_>>();
+        for matched in &result.matches {
+            assert!(
+                matched
+                    .evidence_references
+                    .iter()
+                    .all(|reference| valid.contains(reference))
+            );
+        }
+    }
+
+    #[test]
+    fn count_in_window_truncates_after_match_cap_with_explicit_flag() {
+        let mut definition = rule(
+            "process.burst",
+            1,
+            0,
+            RuleCondition::CountInWindow {
+                event: EventPredicate {
+                    event_type: Some("process_start".to_owned()),
+                    provider: None,
+                    process_id: Some(33),
+                },
+                window: Duration::from_secs(1),
+                minimum_count: 2,
+            },
+        );
+        definition.data_sources = vec![RuleDataSource::ProcessEvents];
+        let observations = (0..200_i64)
+            .flat_map(|burst| {
+                let base = burst as u64 * 3;
+                [
+                    event(base, "process_start", 33, burst * 2 + 1),
+                    event(base + 1, "process_start", 33, burst * 2 + 2),
+                ]
+            })
+            .collect::<Vec<_>>();
+        let result = evaluate_rule(&definition, &observations).unwrap();
+        assert_eq!(result.state, RuleExecutionState::Matched);
+        assert_eq!(result.matches.len(), MAX_RULE_MATCHES);
+        assert!(
+            result
+                .explanation
+                .to_ascii_lowercase()
+                .contains("truncated")
+        );
+        assert!(
+            result
+                .matches
+                .last()
+                .unwrap()
+                .explanation
+                .to_ascii_lowercase()
+                .contains("truncated")
+        );
+    }
+
+    #[test]
+    fn all_within_window_clusters_sustained_thirty_second_metrics() {
+        let mut definition = rule(
+            "system.stall",
+            1,
+            0,
+            RuleCondition::AllWithinWindow {
+                conditions: vec![
+                    RuleCondition::MetricCompare {
+                        metric_type: "cpu".to_owned(),
+                        operator: ComparisonOperator::GreaterThanOrEqual,
+                        threshold: 85.0,
+                    },
+                    RuleCondition::MetricCompare {
+                        metric_type: "disk_read_bytes_per_second".to_owned(),
+                        operator: ComparisonOperator::GreaterThanOrEqual,
+                        threshold: 50_000_000.0,
+                    },
+                ],
+                window: Duration::from_secs(10),
+            },
+        );
+        definition.data_sources = vec![RuleDataSource::SystemMetrics];
+        let mut observations = Vec::new();
+        for second in 0..30 {
+            observations.push(metric(second, "cpu", 92.0, &format!("cpu-{second}")));
+            for scope in ["physical", "logical", "total"] {
+                observations.push(metric(
+                    second,
+                    "disk_read_bytes_per_second",
+                    80_000_000.0,
+                    &format!("disk-{scope}-{second}"),
+                ));
+            }
+        }
+        let result = evaluate_rule(&definition, &observations).unwrap();
+        assert_eq!(result.state, RuleExecutionState::Matched);
+        assert!(
+            !result
+                .explanation
+                .to_ascii_lowercase()
+                .contains("truncated")
+        );
+        assert!(result.matches.len() <= 4);
+        assert!(result.matches.iter().all(|matched| {
+            matched
+                .time_range
+                .end
+                .duration_since(matched.time_range.start)
+                .unwrap()
+                <= Duration::from_secs(10)
+        }));
+        let covered = result
+            .matches
+            .iter()
+            .flat_map(|matched| matched.evidence_references.iter().cloned())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(covered.len(), 120);
+        let mut replayed = observations.clone();
+        replayed.reverse();
+        assert_eq!(
+            evaluate_rule(&definition, &observations).unwrap(),
+            evaluate_rule(&definition, &replayed).unwrap()
+        );
+    }
+
+    #[test]
+    fn all_within_window_covers_later_overlaps_with_shared_evidence() {
+        let mut definition = rule(
+            "overlap",
+            1,
+            0,
+            RuleCondition::AllWithinWindow {
+                conditions: vec![
+                    RuleCondition::MetricCompare {
+                        metric_type: "a".to_owned(),
+                        operator: ComparisonOperator::GreaterThanOrEqual,
+                        threshold: 1.0,
+                    },
+                    RuleCondition::MetricCompare {
+                        metric_type: "b".to_owned(),
+                        operator: ComparisonOperator::GreaterThanOrEqual,
+                        threshold: 1.0,
+                    },
+                ],
+                window: Duration::from_secs(10),
+            },
+        );
+        definition.data_sources = vec![RuleDataSource::SystemMetrics];
+        let observations = [
+            metric(1, "b", 2.0, "b1"),
+            metric(9, "a", 2.0, "a9"),
+            metric(15, "b", 2.0, "b15"),
+        ];
+        let result = evaluate_rule(&definition, &observations).unwrap();
+        assert_eq!(result.state, RuleExecutionState::Matched);
+        assert_eq!(result.matches.len(), 2);
+        assert!(result.matches.iter().all(|matched| {
+            matched
+                .time_range
+                .end
+                .duration_since(matched.time_range.start)
+                .unwrap()
+                <= Duration::from_secs(10)
+        }));
+        let covered = result
+            .matches
+            .iter()
+            .flat_map(|matched| matched.evidence_references.iter().cloned())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(covered.len(), 3);
+    }
+
+    #[test]
+    fn all_within_window_truncates_oversized_group_with_explicit_flag() {
+        let mut definition = rule(
+            "combined.burst",
+            1,
+            0,
+            RuleCondition::AllWithinWindow {
+                conditions: vec![
+                    RuleCondition::CountInWindow {
+                        event: EventPredicate {
+                            event_type: Some("file.write".to_owned()),
+                            provider: Some("NT Kernel FileIo".to_owned()),
+                            process_id: None,
+                        },
+                        window: Duration::from_secs(10),
+                        minimum_count: 100,
+                    },
+                    RuleCondition::MetricCompare {
+                        metric_type: "cpu".to_owned(),
+                        operator: ComparisonOperator::GreaterThanOrEqual,
+                        threshold: 85.0,
+                    },
+                ],
+                window: Duration::from_secs(10),
+            },
+        );
+        definition.data_sources = vec![RuleDataSource::FileEvents, RuleDataSource::SystemMetrics];
+        let mut observations = (0..8_500_i64)
+            .map(|index| file_event(index as u64, index + 1))
+            .collect::<Vec<_>>();
+        observations.push(metric(4, "cpu", 95.0, "cpu-4"));
+        let result = evaluate_rule(&definition, &observations).unwrap();
+        assert_eq!(result.state, RuleExecutionState::Matched);
+        assert!(result.matches.len() <= MAX_RULE_MATCHES);
+        let total = result
+            .matches
+            .iter()
+            .map(|matched| matched.evidence_references.len())
+            .sum::<usize>();
+        assert!(total <= MAX_EVIDENCE_REFERENCES_PER_RULE);
+        assert!(
+            result
+                .matches
+                .iter()
+                .all(|matched| matched.evidence_references.len()
+                    <= MAX_EVIDENCE_REFERENCES_PER_MATCH)
+        );
+        assert!(
+            result
+                .explanation
+                .to_ascii_lowercase()
+                .contains("truncated")
+        );
+        assert!(result.matches.iter().any(|matched| {
+            matched
+                .explanation
+                .to_ascii_lowercase()
+                .contains("truncated")
+        }));
+    }
+
+    #[test]
+    fn metric_compare_truncates_at_match_cap_without_failing() {
+        let mut definition = rule(
+            "cpu.high",
+            1,
+            20,
+            RuleCondition::MetricCompare {
+                metric_type: "cpu.utilization_percent".to_owned(),
+                operator: ComparisonOperator::GreaterThanOrEqual,
+                threshold: 90.0,
+            },
+        );
+        definition.data_sources = vec![RuleDataSource::SystemMetrics];
+        let observations = (0..MAX_RULE_MATCHES + 10)
+            .map(|index| {
+                metric(
+                    index as u64,
+                    "cpu.utilization_percent",
+                    95.0,
+                    &format!("cpu-{index}"),
+                )
+            })
+            .collect::<Vec<_>>();
+        let result = evaluate_rule(&definition, &observations).unwrap();
+        assert_eq!(result.state, RuleExecutionState::Matched);
+        assert_eq!(result.matches.len(), MAX_RULE_MATCHES);
+        assert!(
+            result
+                .explanation
+                .to_ascii_lowercase()
+                .contains("truncated")
+        );
+        assert!(result.matches.iter().all(|matched| {
+            matched.evidence_references.len() == 1
+                && matched.evidence_count == 1
+                && matched.explanation.contains("metric matched threshold")
+        }));
+        assert!(result.matches.iter().any(|matched| {
+            matched
+                .explanation
+                .to_ascii_lowercase()
+                .contains("truncated")
+        }));
+        let total = result
+            .matches
+            .iter()
+            .map(|matched| matched.evidence_references.len())
+            .sum::<usize>();
+        assert!(total <= MAX_EVIDENCE_REFERENCES_PER_RULE);
+        let valid = observations
+            .iter()
+            .map(|observation| observation.evidence.clone())
+            .collect::<BTreeSet<_>>();
+        assert!(
+            result
+                .matches
+                .iter()
+                .flat_map(|matched| matched.evidence_references.iter())
+                .all(|reference| valid.contains(reference))
+        );
+        assert_eq!(evaluate_rule(&definition, &observations).unwrap(), result);
+        let mut replayed = observations.clone();
+        replayed.reverse();
+        assert_eq!(evaluate_rule(&definition, &replayed).unwrap(), result);
+
+        let exact = evaluate_rule(&definition, &observations[..MAX_RULE_MATCHES]).unwrap();
+        assert_eq!(exact.matches.len(), MAX_RULE_MATCHES);
+        assert!(!exact.explanation.to_ascii_lowercase().contains("truncated"));
+    }
+
+    #[test]
+    fn metric_trend_truncates_oversized_span_with_explicit_note() {
+        let mut definition = rule(
+            "memory.growth",
+            1,
+            20,
+            RuleCondition::MetricTrend {
+                metric_type: "process_private_bytes".to_owned(),
+                minimum_samples: 1_100,
+                minimum_increase: 1.0,
+                window: Duration::from_secs(3_600),
+                process_instance_id: None,
+            },
+        );
+        definition.data_sources = vec![RuleDataSource::SystemMetrics];
+        let observations = (0..1_100_usize)
+            .map(|index| process_metric(index as u64, index as f64, index))
+            .collect::<Vec<_>>();
+        let result = evaluate_rule(&definition, &observations).unwrap();
+        assert_eq!(result.state, RuleExecutionState::Matched);
+        assert_eq!(result.matches.len(), 1);
+        let matched = &result.matches[0];
+        assert_eq!(
+            matched.evidence_count,
+            MAX_EVIDENCE_REFERENCES_PER_MATCH as u64
+        );
+        assert_eq!(
+            matched.evidence_references.len(),
+            MAX_EVIDENCE_REFERENCES_PER_MATCH
+        );
+        assert!(
+            matched
+                .explanation
+                .to_ascii_lowercase()
+                .contains("truncated to 1024 of 1100 by the per-match output limit")
+        );
+        assert!(
+            result
+                .explanation
+                .to_ascii_lowercase()
+                .contains("truncated")
+        );
+        let valid = observations
+            .iter()
+            .map(|observation| observation.evidence.clone())
+            .collect::<BTreeSet<_>>();
+        assert!(
+            matched
+                .evidence_references
+                .iter()
+                .all(|reference| valid.contains(reference))
+        );
+
+        let mut replayed = observations.clone();
+        replayed.reverse();
+        assert_eq!(evaluate_rule(&definition, &replayed).unwrap(), result);
+    }
+
+    #[test]
+    fn metric_trend_bounds_matches_and_rule_evidence_with_explicit_flags() {
+        let mut definition = rule(
+            "memory.growth",
+            1,
+            20,
+            RuleCondition::MetricTrend {
+                metric_type: "process_private_bytes".to_owned(),
+                minimum_samples: 1_024,
+                minimum_increase: 1.0,
+                window: Duration::from_secs(3_600),
+                process_instance_id: None,
+            },
+        );
+        definition.data_sources = vec![RuleDataSource::SystemMetrics];
+        let observations = (0..1_200_usize)
+            .map(|index| process_metric(index as u64, index as f64, index))
+            .collect::<Vec<_>>();
+        let result = evaluate_rule(&definition, &observations).unwrap();
+        assert_eq!(result.state, RuleExecutionState::Matched);
+        assert!(
+            result
+                .explanation
+                .to_ascii_lowercase()
+                .contains("truncated")
+        );
+        assert!(result.matches.len() <= MAX_RULE_MATCHES);
+        let total = result
+            .matches
+            .iter()
+            .map(|matched| matched.evidence_references.len())
+            .sum::<usize>();
+        assert_eq!(total, MAX_EVIDENCE_REFERENCES_PER_RULE);
+        assert_eq!(result.matches.len(), 8);
+        assert!(result.matches.iter().all(|matched| {
+            matched.evidence_references.len() == MAX_EVIDENCE_REFERENCES_PER_MATCH
+                && matched.evidence_count == MAX_EVIDENCE_REFERENCES_PER_MATCH as u64
+        }));
+        assert!(
+            !result.matches[0]
+                .explanation
+                .to_ascii_lowercase()
+                .contains("truncated")
+        );
+        assert!(result.matches[1..].iter().all(|matched| {
+            matched
+                .explanation
+                .to_ascii_lowercase()
+                .contains("truncated")
+        }));
+        let mut replayed = observations.clone();
+        replayed.reverse();
+        assert_eq!(evaluate_rule(&definition, &replayed).unwrap(), result);
+    }
+
+    #[test]
+    fn count_in_window_never_emits_segments_below_minimum_count() {
+        let window = Duration::from_secs(10);
+        // 1025 unique events with minimum 513/600/1024 cannot be split into
+        // cap-sized segments that all meet the minimum. Emit one merged match
+        // with explicitly truncated evidence instead of a sub-minimum tail.
+        for minimum_count in [513, 600, 1_024] {
+            let definition = file_burst_rule(minimum_count, window);
+            let observations = (0..1_025_i64)
+                .map(|index| file_event(index as u64, index + 1))
+                .collect::<Vec<_>>();
+            let result = evaluate_rule(&definition, &observations).unwrap();
+            assert_eq!(result.state, RuleExecutionState::Matched);
+            assert_eq!(result.matches.len(), 1);
+            let matched = &result.matches[0];
+            assert!(matched.evidence_count >= minimum_count as u64);
+            assert_eq!(
+                matched.evidence_references.len(),
+                MAX_EVIDENCE_REFERENCES_PER_MATCH
+            );
+            assert!(
+                matched
+                    .explanation
+                    .to_ascii_lowercase()
+                    .contains("truncated to 1024 of 1025")
+            );
+            assert!(
+                result
+                    .explanation
+                    .to_ascii_lowercase()
+                    .contains("truncated")
+            );
+            let span = matched
+                .time_range
+                .end
+                .duration_since(matched.time_range.start)
+                .unwrap();
+            assert!(span <= window);
+        }
+
+        // A minimum count above the per-match reference cap still represents
+        // the full qualifying window instead of emitting a sub-minimum match.
+        let definition = file_burst_rule(1_200, window);
+        let observations = (0..2_050_i64)
+            .map(|index| file_event(index as u64, index + 1))
+            .collect::<Vec<_>>();
+        let result = evaluate_rule(&definition, &observations).unwrap();
+        assert_eq!(result.state, RuleExecutionState::Matched);
+        assert_eq!(result.matches.len(), 1);
+        let matched = &result.matches[0];
+        assert_eq!(matched.evidence_count, 2_050);
+        assert_eq!(
+            matched.evidence_references.len(),
+            MAX_EVIDENCE_REFERENCES_PER_MATCH
+        );
+        assert!(
+            matched
+                .explanation
+                .to_ascii_lowercase()
+                .contains("truncated to 1024 of 2050")
+        );
+    }
+
+    #[test]
+    fn count_in_window_balanced_segments_meet_minimum_count_and_respect_rule_cap() {
+        let window = Duration::from_secs(10);
+        // 2050 events split into 684/683/683 balanced segments; a fixed
+        // ceil-sized target would have emitted a sub-minimum 682-event tail.
+        let definition = file_burst_rule(683, window);
+        let observations = (0..2_050_i64)
+            .map(|index| file_event(index as u64, index + 1))
+            .collect::<Vec<_>>();
+        let result = evaluate_rule(&definition, &observations).unwrap();
+        assert_eq!(result.state, RuleExecutionState::Matched);
+        assert_eq!(result.matches.len(), 3);
+        assert!(
+            !result
+                .explanation
+                .to_ascii_lowercase()
+                .contains("truncated")
+        );
+        assert!(
+            result
+                .matches
+                .iter()
+                .all(|matched| matched.evidence_count >= 683)
+        );
+        assert_eq!(
+            result
+                .matches
+                .iter()
+                .map(|matched| matched.evidence_references.len())
+                .sum::<usize>(),
+            2_050
+        );
+
+        // 9000 events with minimum 600: the per-rule evidence budget can hold
+        // eight complete segments. The remaining partial budget is below the
+        // minimum count, so the tail is omitted with an explicit flag.
+        let definition = file_burst_rule(600, window);
+        let observations = (0..9_000_i64)
+            .map(|index| file_event(index as u64, index + 1))
+            .collect::<Vec<_>>();
+        let result = evaluate_rule(&definition, &observations).unwrap();
+        assert_eq!(result.state, RuleExecutionState::Matched);
+        assert!(result.matches.len() <= MAX_RULE_MATCHES);
+        assert!(
+            result
+                .matches
+                .iter()
+                .all(|matched| matched.evidence_count >= 600)
+        );
+        let total = result
+            .matches
+            .iter()
+            .map(|matched| matched.evidence_references.len())
+            .sum::<usize>();
+        assert!(total <= MAX_EVIDENCE_REFERENCES_PER_RULE);
+        assert_eq!(result.matches.len(), 8);
+        assert!(
+            result
+                .explanation
+                .to_ascii_lowercase()
+                .contains("truncated")
+        );
+        assert!(result.matches.iter().any(|matched| {
+            matched
+                .explanation
+                .to_ascii_lowercase()
+                .contains("truncated")
+        }));
     }
 }

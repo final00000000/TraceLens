@@ -347,24 +347,58 @@ struct StartEvidence {
     event_id: i64,
     process_id: u32,
     timestamp: SystemTime,
+    /// Monotonic per-session arrival order used to extend an episode without
+    /// rescanning the entire rolling window.
+    sequence: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingBurstEpisode {
     events: Vec<StartEvidence>,
     event_ids: HashSet<i64>,
+    last_added_sequence: Option<u64>,
+    /// End of the most recent qualifying rolling window in this episode.
+    last_qualifying_end: SystemTime,
     peak_window_count: usize,
     qualifying_window_count: usize,
 }
 
 impl PendingBurstEpisode {
-    fn add_window(&mut self, events: &VecDeque<StartEvidence>) {
+    fn new(window_end: SystemTime) -> Self {
+        Self {
+            events: Vec::new(),
+            event_ids: HashSet::new(),
+            last_added_sequence: None,
+            last_qualifying_end: window_end,
+            peak_window_count: 0,
+            qualifying_window_count: 0,
+        }
+    }
+
+    fn add_window(&mut self, events: &VecDeque<StartEvidence>, window_end: SystemTime) {
         self.peak_window_count = self.peak_window_count.max(events.len());
         self.qualifying_window_count += 1;
-        for event in events {
+        self.last_qualifying_end = window_end;
+        // The rolling window only moves forward, so starts that are new to
+        // this episode form a suffix of `events`. Extending incrementally
+        // keeps total work linear in the number of starts instead of
+        // rescanning every qualifying window.
+        let new_events = events
+            .iter()
+            .rev()
+            .take_while(|event| {
+                self.last_added_sequence
+                    .is_none_or(|sequence| event.sequence > sequence)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        for event in new_events.into_iter().rev() {
             if self.event_ids.insert(event.event_id) {
-                self.events.push(event.clone());
+                self.events.push(event);
             }
+        }
+        if let Some(newest) = events.back() {
+            self.last_added_sequence = Some(newest.sequence);
         }
     }
 }
@@ -373,6 +407,7 @@ impl PendingBurstEpisode {
 struct BurstSessionState {
     recent_starts: VecDeque<StartEvidence>,
     active_episode: Option<PendingBurstEpisode>,
+    next_sequence: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -482,10 +517,13 @@ impl ProcessStartBurstDetector {
 
         let completed_episode = {
             let state = self.sessions.entry(record.session_id).or_default();
+            let sequence = state.next_sequence;
+            state.next_sequence = state.next_sequence.wrapping_add(1);
             state.recent_starts.push_back(StartEvidence {
                 event_id: record.event_id,
                 process_id: record.process_id,
                 timestamp: record.timestamp,
+                sequence,
             });
             while state.recent_starts.front().is_some_and(|start| {
                 record
@@ -497,20 +535,33 @@ impl ProcessStartBurstDetector {
                 state.recent_starts.pop_front();
             }
 
-            if state.recent_starts.len() >= self.config.minimum_starts {
-                let episode = state
-                    .active_episode
-                    .get_or_insert_with(|| PendingBurstEpisode {
-                        events: Vec::new(),
-                        event_ids: HashSet::new(),
-                        peak_window_count: 0,
-                        qualifying_window_count: 0,
-                    });
-                episode.add_window(&state.recent_starts);
-                None
-            } else {
-                state.active_episode.take()
+            let mut completed_episode = None;
+            // A later qualifying window can only overlap the active episode
+            // while it ends no more than one window after the episode's last
+            // qualifying window. Defer finalization until that is impossible,
+            // so overlapping/contiguous qualifying windows merge into one
+            // episode and no start event is emitted in two episodes.
+            if let Some(active) = state.active_episode.as_ref()
+                && record
+                    .timestamp
+                    .duration_since(active.last_qualifying_end)
+                    .unwrap_or_default()
+                    > self.config.window
+            {
+                completed_episode = state.active_episode.take();
             }
+
+            if state.recent_starts.len() >= self.config.minimum_starts {
+                let BurstSessionState {
+                    recent_starts,
+                    active_episode,
+                    ..
+                } = state;
+                let episode = active_episode
+                    .get_or_insert_with(|| PendingBurstEpisode::new(record.timestamp));
+                episode.add_window(recent_starts, record.timestamp);
+            }
+            completed_episode
         };
         if let Some(episode) = completed_episode {
             self.finish_episode(record.session_id, episode);
@@ -1418,5 +1469,123 @@ mod tests {
             detector.finish(),
             Err(BurstDetectorError::Correlation(CorrelationError::Cancelled))
         );
+    }
+
+    #[test]
+    fn burst_episodes_merge_across_a_temporary_drop_and_never_duplicate_starts() {
+        let config = ProcessStartBurstConfig {
+            window: std::time::Duration::from_millis(5_000),
+            minimum_starts: 3,
+            completeness: EvidenceCompleteness::Complete,
+        };
+        let bursts = detect_process_start_bursts(
+            &[
+                event_millis(1, 0, ProcessAction::Started, 10),
+                event_millis(2, 1_000, ProcessAction::Started, 11),
+                event_millis(3, 2_000, ProcessAction::Started, 12),
+                event_millis(4, 6_000, ProcessAction::Started, 13),
+                event_millis(5, 7_500, ProcessAction::Started, 14),
+                event_millis(6, 8_000, ProcessAction::Started, 15),
+            ],
+            config,
+        )
+        .unwrap();
+        assert_eq!(bursts.len(), 1);
+        let burst = &bursts[0];
+        assert_eq!(burst.source_event_ids, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(burst.observed_count, 6);
+        assert_eq!(burst.peak_window_count, 3);
+        assert_eq!(burst.qualifying_window_count, 3);
+        assert_eq!(
+            burst.start_timestamp,
+            UNIX_EPOCH + std::time::Duration::from_millis(0)
+        );
+        assert_eq!(
+            burst.end_timestamp,
+            UNIX_EPOCH + std::time::Duration::from_millis(8_000)
+        );
+        let mut unique = burst.source_event_ids.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique, burst.source_event_ids);
+        assert_eq!(burst.process_instance_ids.len(), unique.len());
+        assert_eq!(burst.process_ids, vec![10, 11, 12, 13, 14, 15]);
+    }
+
+    #[test]
+    fn burst_episodes_separated_by_more_than_the_window_do_not_share_starts() {
+        let config = ProcessStartBurstConfig {
+            window: std::time::Duration::from_millis(5_000),
+            minimum_starts: 3,
+            completeness: EvidenceCompleteness::Complete,
+        };
+        let bursts = detect_process_start_bursts(
+            &[
+                event_millis(1, 0, ProcessAction::Started, 10),
+                event_millis(2, 1_000, ProcessAction::Started, 11),
+                event_millis(3, 2_000, ProcessAction::Started, 12),
+                event_millis(4, 9_000, ProcessAction::Started, 13),
+                event_millis(5, 10_000, ProcessAction::Started, 14),
+                event_millis(6, 11_000, ProcessAction::Started, 15),
+            ],
+            config,
+        )
+        .unwrap();
+        assert_eq!(bursts.len(), 2);
+        assert_eq!(bursts[0].source_event_ids, vec![1, 2, 3]);
+        assert_eq!(bursts[1].source_event_ids, vec![4, 5, 6]);
+        assert_ne!(bursts[0].cluster_id, bursts[1].cluster_id);
+        let mut all_events = bursts
+            .iter()
+            .flat_map(|burst| burst.source_event_ids.iter().copied())
+            .collect::<Vec<_>>();
+        all_events.sort_unstable();
+        assert_eq!(all_events, vec![1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn minimum_threshold_one_keeps_disjoint_starts_in_separate_episodes() {
+        let config = ProcessStartBurstConfig {
+            window: std::time::Duration::from_millis(5_000),
+            minimum_starts: 1,
+            completeness: EvidenceCompleteness::Complete,
+        };
+        let bursts = detect_process_start_bursts(
+            &[
+                event_millis(1, 0, ProcessAction::Started, 10),
+                event_millis(2, 10_000, ProcessAction::Started, 11),
+            ],
+            config,
+        )
+        .unwrap();
+        assert_eq!(bursts.len(), 2);
+        assert_eq!(bursts[0].source_event_ids, vec![1]);
+        assert_eq!(bursts[1].source_event_ids, vec![2]);
+    }
+
+    #[test]
+    fn dense_in_window_burst_retains_each_start_once() {
+        let config = ProcessStartBurstConfig {
+            window: std::time::Duration::from_millis(5_000),
+            minimum_starts: 3,
+            completeness: EvidenceCompleteness::Complete,
+        };
+        let records = (1..=1_000_i64)
+            .map(|event_id| {
+                event_millis(
+                    event_id,
+                    u64::try_from(event_id - 1).unwrap(),
+                    ProcessAction::Started,
+                    u32::try_from(event_id).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let bursts = detect_process_start_bursts(&records, config).unwrap();
+        assert_eq!(bursts.len(), 1);
+        let burst = &bursts[0];
+        assert_eq!(burst.source_event_ids, (1..=1_000).collect::<Vec<_>>());
+        assert_eq!(burst.observed_count, 1_000);
+        assert_eq!(burst.peak_window_count, 1_000);
+        assert_eq!(burst.qualifying_window_count, 998);
     }
 }

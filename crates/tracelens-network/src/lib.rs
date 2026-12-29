@@ -870,6 +870,108 @@ fn append_count_anomalies(
     Ok(())
 }
 
+/// Maximum number of representative high-throughput episodes emitted by one
+/// network analysis. Qualifying windows that overlap merge into one episode.
+pub const MAX_THROUGHPUT_ANOMALIES: usize = 128;
+/// Maximum number of exact source event IDs retained in one high-throughput
+/// finding. Larger representative windows are explicitly truncated in the
+/// finding description.
+pub const MAX_THROUGHPUT_EVIDENCE_EVENT_IDS: usize = 10_000;
+
+#[derive(Debug, Clone)]
+struct ThroughputEpisode {
+    last_qualifying_at: SystemTime,
+    best_left: usize,
+    best_right: usize,
+    best_bytes: u128,
+    best_bytes_per_second: u64,
+}
+
+impl ThroughputEpisode {
+    fn new(
+        left: usize,
+        right: usize,
+        timestamp: SystemTime,
+        bytes: u128,
+        bytes_per_second: u64,
+    ) -> Self {
+        Self {
+            last_qualifying_at: timestamp,
+            best_left: left,
+            best_right: right,
+            best_bytes: bytes,
+            best_bytes_per_second: bytes_per_second,
+        }
+    }
+
+    fn extend(
+        &mut self,
+        left: usize,
+        right: usize,
+        timestamp: SystemTime,
+        bytes: u128,
+        bytes_per_second: u64,
+    ) {
+        self.last_qualifying_at = timestamp;
+        // Keep the qualifying window with the largest observed byte volume as
+        // the episode's representative. Ties retain the earliest window so the
+        // choice stays deterministic.
+        if bytes > self.best_bytes {
+            self.best_left = left;
+            self.best_right = right;
+            self.best_bytes = bytes;
+            self.best_bytes_per_second = bytes_per_second;
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct ThroughputOutputAccounting {
+    emitted: usize,
+    omitted: usize,
+    last_output_index: Option<usize>,
+}
+
+fn emit_throughput_episode(
+    matching: &[&NetworkEvent],
+    connections: &ConnectionTracker,
+    config: &NetworkAnalysisConfig,
+    episode: &ThroughputEpisode,
+    output: &mut Vec<NetworkAnomaly>,
+    accounting: &mut ThroughputOutputAccounting,
+) {
+    if accounting.emitted >= MAX_THROUGHPUT_ANOMALIES {
+        accounting.omitted += 1;
+        return;
+    }
+    let window = &matching[episode.best_left..=episode.best_right];
+    let mut anomaly = build_anomaly(
+        window,
+        connections,
+        config.window,
+        AnomalySpec {
+            kind: NetworkAnomalyKind::HighThroughput,
+            rule_id: "tracelens.network.high-throughput",
+            observed_value: episode.best_bytes_per_second,
+            threshold: config.throughput_bytes_per_second_threshold,
+            evidence_description: "provider-reported TCP/UDP transfer bytes across the observed connection events exceeded the bytes-per-second threshold over the event timestamp span",
+        },
+    );
+    let observed_evidence_count = anomaly.evidence_event_ids.len();
+    if observed_evidence_count > MAX_THROUGHPUT_EVIDENCE_EVENT_IDS {
+        anomaly
+            .evidence_event_ids
+            .truncate(MAX_THROUGHPUT_EVIDENCE_EVENT_IDS);
+        anomaly.evidence_description.push_str(&format!(
+            "; evidence_event_ids was truncated to the first {} of {} exact source events in this representative window by the per-finding evidence cap",
+            MAX_THROUGHPUT_EVIDENCE_EVENT_IDS, observed_evidence_count
+        ));
+    }
+    output.push(anomaly);
+    accounting.emitted += 1;
+    accounting.last_output_index = Some(output.len() - 1);
+}
+
 fn append_throughput_anomalies(
     events: &[&NetworkEvent],
     connections: &ConnectionTracker,
@@ -888,56 +990,102 @@ fn append_throughput_anomalies(
                 && event.source_event_id.is_some()
         })
         .collect::<Vec<_>>();
-    let mut left = 0;
+    let mut left = 0usize;
+    let mut window_bytes = 0_u128;
+    let mut active_episode: Option<ThroughputEpisode> = None;
+    let mut accounting = ThroughputOutputAccounting::default();
     for right in 0..matching.len() {
         if cancellation.is_cancelled() {
             return Err(NetworkAnalysisError::Cancelled);
         }
+        window_bytes =
+            window_bytes.saturating_add(u128::from(matching[right].bytes.unwrap_or_default()));
         while matching[right]
             .timestamp
             .duration_since(matching[left].timestamp)
             .unwrap_or_default()
             > config.window
         {
+            window_bytes =
+                window_bytes.saturating_sub(u128::from(matching[left].bytes.unwrap_or_default()));
             left += 1;
         }
-        let window = &matching[left..=right];
-        let bytes = window.iter().fold(0_u64, |sum, event| {
-            sum.saturating_add(event.bytes.unwrap_or_default())
-        });
-        let Some(observed_bytes_per_second) = bytes_per_second(
-            bytes,
-            window[0].timestamp,
-            window[window.len() - 1].timestamp,
-        ) else {
+        let timestamp = matching[right].timestamp;
+        // A future qualifying window can only overlap the active episode's
+        // last qualifying window when it ends within one window of it. Once
+        // that is impossible, finalize the episode so overlapping qualifying
+        // windows coalesce into one representative finding.
+        if active_episode.as_ref().is_some_and(|episode| {
+            timestamp
+                .duration_since(episode.last_qualifying_at)
+                .unwrap_or_default()
+                > config.window
+        }) {
+            let episode = active_episode.take().expect("checked active episode");
+            emit_throughput_episode(
+                &matching,
+                connections,
+                config,
+                &episode,
+                output,
+                &mut accounting,
+            );
+        }
+        let Some(observed_bytes_per_second) =
+            bytes_per_second(window_bytes, matching[left].timestamp, timestamp)
+        else {
             // A zero-width timestamp interval cannot establish a transfer rate.
             continue;
         };
         if observed_bytes_per_second < config.throughput_bytes_per_second_threshold {
             continue;
         }
-        output.push(build_anomaly(
-            window,
+        match active_episode.as_mut() {
+            Some(episode) => episode.extend(
+                left,
+                right,
+                timestamp,
+                window_bytes,
+                observed_bytes_per_second,
+            ),
+            None => {
+                active_episode = Some(ThroughputEpisode::new(
+                    left,
+                    right,
+                    timestamp,
+                    window_bytes,
+                    observed_bytes_per_second,
+                ));
+            }
+        }
+    }
+    if let Some(episode) = active_episode.take() {
+        emit_throughput_episode(
+            &matching,
             connections,
-            config.window,
-            AnomalySpec {
-                kind: NetworkAnomalyKind::HighThroughput,
-                rule_id: "tracelens.network.high-throughput",
-                observed_value: observed_bytes_per_second,
-                threshold: config.throughput_bytes_per_second_threshold,
-                evidence_description: "provider-reported TCP/UDP transfer bytes across the observed connection events exceeded the bytes-per-second threshold over the event timestamp span",
-            },
+            config,
+            &episode,
+            output,
+            &mut accounting,
+        );
+    }
+    if accounting.omitted > 0
+        && let Some(index) = accounting.last_output_index
+    {
+        output[index].evidence_description.push_str(&format!(
+            "; {} additional qualifying throughput episode(s) were truncated by the per-rule cap of {} findings",
+            accounting.omitted, MAX_THROUGHPUT_ANOMALIES
         ));
     }
     Ok(())
 }
 
-fn bytes_per_second(bytes: u64, start: SystemTime, end: SystemTime) -> Option<u64> {
+fn bytes_per_second(bytes: u128, start: SystemTime, end: SystemTime) -> Option<u64> {
     let elapsed_nanos = end.duration_since(start).ok()?.as_nanos();
     if elapsed_nanos == 0 {
         return None;
     }
-    let rate = u128::from(bytes).saturating_mul(1_000_000_000) / elapsed_nanos;
+    let rate = bytes.saturating_mul(1_000_000_000) / elapsed_nanos;
     Some(rate.min(u128::from(u64::MAX)) as u64)
 }
 
@@ -1440,5 +1588,199 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error, NetworkAnalysisError::Cancelled);
+    }
+
+    fn transmit_event(timestamp: SystemTime, source_event_id: u64, bytes: u64) -> NetworkEvent {
+        let mut event = NetworkEvent::new(
+            NetworkProvider::kernel_network(),
+            timestamp,
+            NetworkEventKind::Transmit,
+        );
+        event.source_event_id = Some(source_event_id);
+        event.bytes = Some(bytes);
+        event.direction = NetworkDirection::Transmit;
+        event.connection_source_key = Some(1);
+        event
+    }
+
+    fn throughput_config(
+        window: Duration,
+        throughput_bytes_per_second_threshold: u64,
+    ) -> NetworkAnalysisConfig {
+        NetworkAnalysisConfig {
+            window,
+            connection_burst_threshold: usize::MAX,
+            process_connection_burst_threshold: usize::MAX,
+            failure_burst_threshold: usize::MAX,
+            timeout_burst_threshold: usize::MAX,
+            reset_burst_threshold: usize::MAX,
+            throughput_bytes_per_second_threshold,
+        }
+    }
+
+    #[test]
+    fn dense_sustained_throughput_coalesces_overlapping_windows_into_one_finding() {
+        let bytes_per_event = 64 * 1024;
+        let events = (0..1_000_u64)
+            .map(|index| {
+                transmit_event(
+                    UNIX_EPOCH + Duration::from_millis(index * 5),
+                    index + 1,
+                    bytes_per_event,
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut tracker = ConnectionTracker::new("trace-1");
+        for network_event in &events {
+            tracker.observe(network_event);
+        }
+        let findings = analyze_network_events(
+            &events,
+            &tracker,
+            &throughput_config(Duration::from_secs(1), 1_000_000),
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        let throughput_findings = findings
+            .iter()
+            .filter(|finding| finding.kind == NetworkAnomalyKind::HighThroughput)
+            .collect::<Vec<_>>();
+        assert_eq!(throughput_findings.len(), 1);
+        let finding = throughput_findings[0];
+        assert_eq!(finding.threshold, 1_000_000);
+        // A one-second window holds 201 events spaced 5 ms apart. The
+        // representative window is the largest-volume qualifying window.
+        assert_eq!(finding.evidence_event_ids.len(), 201);
+        assert_eq!(finding.evidence_event_ids, (1..=201).collect::<Vec<_>>());
+        assert_eq!(finding.observed_value, 201 * bytes_per_event);
+        assert!(finding.observed_value >= finding.threshold);
+        assert_eq!(finding.start, UNIX_EPOCH + Duration::from_millis(0));
+        assert_eq!(finding.end, UNIX_EPOCH + Duration::from_millis(1_000));
+        assert_eq!(finding.connection_ids.len(), 1);
+        assert!(
+            finding
+                .evidence_description
+                .contains("bytes-per-second threshold")
+        );
+    }
+
+    #[test]
+    fn throughput_episodes_separated_by_more_than_the_window_keep_exact_evidence() {
+        let events = vec![
+            transmit_event(UNIX_EPOCH, 1, 0),
+            transmit_event(UNIX_EPOCH + Duration::from_secs(1), 2, 1_000),
+            transmit_event(UNIX_EPOCH + Duration::from_secs(10), 3, 0),
+            transmit_event(UNIX_EPOCH + Duration::from_secs(11), 4, 1_000),
+        ];
+        let mut tracker = ConnectionTracker::new("trace-1");
+        for network_event in &events {
+            tracker.observe(network_event);
+        }
+        let findings = analyze_network_events(
+            &events,
+            &tracker,
+            &throughput_config(Duration::from_secs(1), 100),
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        let throughput_findings = findings
+            .iter()
+            .filter(|finding| finding.kind == NetworkAnomalyKind::HighThroughput)
+            .collect::<Vec<_>>();
+        assert_eq!(throughput_findings.len(), 2);
+        assert_eq!(throughput_findings[0].evidence_event_ids, vec![1, 2]);
+        assert_eq!(throughput_findings[1].evidence_event_ids, vec![3, 4]);
+        assert_eq!(throughput_findings[0].observed_value, 1_000);
+        assert_eq!(throughput_findings[1].observed_value, 1_000);
+        assert!(throughput_findings[0].start < throughput_findings[1].start);
+    }
+
+    #[test]
+    fn throughput_findings_are_capped_with_explicit_truncation() {
+        let mut events = Vec::new();
+        for index in 0..130_u64 {
+            let base = index * 3_000;
+            events.push(transmit_event(
+                UNIX_EPOCH + Duration::from_millis(base),
+                base + 1,
+                0,
+            ));
+            events.push(transmit_event(
+                UNIX_EPOCH + Duration::from_millis(base + 1_000),
+                base + 2,
+                1_000,
+            ));
+        }
+        let mut tracker = ConnectionTracker::new("trace-1");
+        for network_event in &events {
+            tracker.observe(network_event);
+        }
+        let findings = analyze_network_events(
+            &events,
+            &tracker,
+            &throughput_config(Duration::from_millis(1_000), 100),
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        let throughput_findings = findings
+            .iter()
+            .filter(|finding| finding.kind == NetworkAnomalyKind::HighThroughput)
+            .collect::<Vec<_>>();
+        assert_eq!(throughput_findings.len(), MAX_THROUGHPUT_ANOMALIES);
+        let last = throughput_findings
+            .last()
+            .expect("capped findings are nonempty");
+        assert!(
+            last.evidence_description
+                .contains("2 additional qualifying throughput episode(s)")
+        );
+        assert!(
+            last.evidence_description
+                .contains("truncated by the per-rule cap")
+        );
+        assert!(last.evidence_description.contains("128 findings"));
+    }
+
+    #[test]
+    fn oversized_throughput_evidence_is_truncated_explicitly() {
+        let event_count = MAX_THROUGHPUT_EVIDENCE_EVENT_IDS as u64 + 1;
+        let events = (0..event_count)
+            .map(|index| {
+                transmit_event(
+                    UNIX_EPOCH + Duration::from_micros(index * 50),
+                    index + 1,
+                    1_024,
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut tracker = ConnectionTracker::new("trace-1");
+        for network_event in &events {
+            tracker.observe(network_event);
+        }
+        let findings = analyze_network_events(
+            &events,
+            &tracker,
+            &throughput_config(Duration::from_secs(1), 1),
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        let throughput_findings = findings
+            .iter()
+            .filter(|finding| finding.kind == NetworkAnomalyKind::HighThroughput)
+            .collect::<Vec<_>>();
+        assert_eq!(throughput_findings.len(), 1);
+        let finding = throughput_findings[0];
+        assert_eq!(
+            finding.evidence_event_ids.len(),
+            MAX_THROUGHPUT_EVIDENCE_EVENT_IDS
+        );
+        assert_eq!(finding.evidence_event_ids.first(), Some(&1));
+        assert_eq!(finding.evidence_event_ids.last(), Some(&10_000));
+        assert!(finding.observed_value >= finding.threshold);
+        assert!(
+            finding
+                .evidence_description
+                .contains("truncated to the first 10000 of 10001 exact source events")
+        );
     }
 }
