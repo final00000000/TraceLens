@@ -9,10 +9,33 @@ mod knowledge_comparison;
 mod plugin_repository;
 mod profiler;
 mod theme;
+mod ui_font;
 
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use app::{SharedStorage, StartupWorker, TraceLensApp};
+
+/// Give detached profiler/query workers time to stop ETW, flush final samples,
+/// and finalize their runs while StorageService is still reachable.
+const WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// `TraceLensApp` and its centers own clones of the shared storage handle. The
+/// profiler worker is the long-lived detached worker that keeps a clone while
+/// stopping ETW and finalizing its run; once every other clone is dropped and
+/// only main's handle remains, it is safe to shut StorageService down.
+fn wait_for_background_workers(service: &SharedStorage, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if Arc::strong_count(service) <= 1 {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
 
 fn main() -> eframe::Result {
     let service: SharedStorage = Arc::new(Mutex::new(None));
@@ -27,9 +50,12 @@ fn main() -> eframe::Result {
     let app_service = Arc::clone(&service);
     let app_startup_worker = Arc::clone(&startup_worker);
     let run_result = eframe::run_native(
-        "TraceLens",
+        "TraceLens 系统可观测性与诊断",
         options,
         Box::new(move |creation_context| {
+            if let Some(status) = ui_font::install_cjk_font(&creation_context.egui_ctx) {
+                eprintln!("{status}");
+            }
             Ok(Box::new(TraceLensApp::new(
                 creation_context,
                 app_service,
@@ -46,6 +72,12 @@ fn main() -> eframe::Result {
     {
         eprintln!("TraceLens storage startup worker panicked during shutdown");
     }
+    if !wait_for_background_workers(&service, WORKER_SHUTDOWN_TIMEOUT) {
+        eprintln!(
+            "TraceLens background workers did not finish within {}s; shutting storage down anyway",
+            WORKER_SHUTDOWN_TIMEOUT.as_secs()
+        );
+    }
     if let Some(storage) = service
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -56,4 +88,43 @@ fn main() -> eframe::Result {
     }
 
     run_result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SharedStorage, wait_for_background_workers};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn shutdown_wait_holds_storage_until_background_holder_exits() {
+        let service: SharedStorage = Arc::new(Mutex::new(None));
+        let holder = Arc::clone(&service);
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            drop(holder);
+        });
+        let started = Instant::now();
+        assert!(wait_for_background_workers(
+            &service,
+            Duration::from_secs(2)
+        ));
+        assert!(started.elapsed() >= Duration::from_millis(40));
+        handle.join().unwrap();
+        assert!(wait_for_background_workers(
+            &service,
+            Duration::from_millis(1)
+        ));
+    }
+
+    #[test]
+    fn shutdown_wait_times_out_when_a_worker_still_holds_storage() {
+        let service: SharedStorage = Arc::new(Mutex::new(None));
+        let _holder = Arc::clone(&service);
+        assert!(!wait_for_background_workers(
+            &service,
+            Duration::from_millis(20)
+        ));
+    }
 }

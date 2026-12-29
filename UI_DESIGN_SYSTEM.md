@@ -1,48 +1,31 @@
-# TraceLens UI Design System
+# TraceLens UI 设计系统
 
-## Principles
+## 原则
 
-TraceLens uses a restrained desktop-tool visual language. Information density is
-balanced with clear state, predictable navigation, and bounded data views. UI
-code presents collected data and never creates substitute trace records.
+TraceLens 采用克制、信息密集的桌面工具视觉语言，强调清晰状态、可预期导航与有界数据视图。界面只呈现采集到的数据，绝不生成替代追踪记录。
 
-## Visual tokens
+## 视觉令牌
 
-- **Themes**: Dark and Light are first-class modes and are persisted through
-  eframe storage.
-- **Accent**: Blue (`#52A4FF`) is the default. Teal, amber, and violet presets
-  are available in Settings. The accent is used for selection, links, and active
-  controls.
-- **Status colors**: green means active or healthy, amber means degraded or
-  pending, and red means an error. Permission denial is shown as its own state.
-- **Spacing**: use 8 px as the base unit. Page sections use 8–16 px gaps and
-  cards use consistent internal padding.
-- **Typography**: headings identify the current task, small uppercase labels
-  identify metadata groups, and body text carries evidence or state details.
-- **Cards and groups**: `ui.group` is used for bounded sections. Avoid decorative
-  panels that do not carry user-relevant information.
-- **Tables and charts**: large result sets use virtualized rows or bounded pages.
-  Charts use explicit time windows and display source or availability status.
+- **主题**：深色与浅色为同级模式，通过 eframe 持久化保存。
+- **强调色**：默认蓝色（#52A4FF），提供青色、琥珀色与紫色预设，可在“设置”中选择；强调色用于选中态、链接与活动控件。
+- **状态色**：绿色表示活动或健康，琥珀色表示降级或等待，红色表示错误；权限拒绝单独展示。
+- **间距**：以 8 px 为基准；页面区块使用 8–16 px 间距，卡片内部留白一致。
+- **排版**：标题说明当前任务；小号大写标签标识元数据分组；正文承载证据或状态详情。中文字体通过系统字体（优先 Microsoft YaHei）自动加载为 egui 回退字体。
+- **卡片与分组**：使用 `ui.group` 承载有界区块，避免无信息价值的装饰面板。
+- **表格与图表**：大数据集使用虚拟化行或有界分页；图表显式标注时间窗口与数据源/可用性状态。
 
-## Interaction states
+## 交互状态
 
-Every data page should expose loading, empty, unavailable, error, and ready
-states. Error messages use the shared message row and include the failing
-operation. Empty states explain whether no data was collected or a filter has
-excluded all results.
+每个数据页面都应呈现加载、空、不可用、错误与就绪状态。错误消息使用统一消息区域并包含失败操作；空状态说明是未采集数据还是筛选排除了全部结果。
 
-## Global interaction
+## 全局交互
 
-- `Ctrl+K` opens the page command palette.
-- The Recent row provides fast access to the last five pages.
-- Navigation is grouped into Overview, Explore, Diagnostics, Automation,
-  Intelligence, and System.
-- Page changes use one navigation path so page-specific background queries are
-  not recreated by rendering.
+- `Ctrl+K` 打开页面命令面板。
+- Recent 行提供最近五个页面的快速入口。
+- 导航分为：概览、探索、诊断、自动化、智能、系统六组。
+- 所有页面切换使用统一导航入口，避免渲染时重复创建页面后台查询。
+- 全部界面文案使用简体中文；技术缩写（ETW、USN、CPU、GPU、PID、QPC、SQLite、WASM、JSON 等）与产品名 TraceLens 保留原样。
 
-## Accessibility and performance
+## 无障碍与性能
 
-Controls have text labels in addition to icons. The minimum window size keeps
-the main navigation and content usable on compact displays. Long text wraps in
-bounded regions. Historical event and session lists remain keyset-paged and
-virtualized, and SQLite or ETW operations stay off the UI thread.
+控件同时文本标签与图标；最小窗口尺寸保持导航与内容可用。长文本在有界区域内换行；历史事件与会话列表保持 keyset 分页与虚拟化；ETW 与 SQLite 操作不阻塞 UI 线程。固定行高虚拟化列表的估算高度在中文换行场景下仍可能偏低，后续可改为可变行高或更保守估算。

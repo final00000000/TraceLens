@@ -21,7 +21,6 @@ use tracelens_analysis::scenarios::{
 use tracelens_metrics::{MetricSource, SamplingSchedule};
 use tracelens_model::{ProcessAction, TraceEventKind};
 use tracelens_network::NetworkEventKind;
-use tracelens_profiles::{PluginCapability, PluginStatus};
 use tracelens_storage::{
     DiagnosticTaskState, DiagnosticTaskUpdate, EventOrder, EventQuery, FileActivityQuery,
     MetricOrder, MetricQuery, NetworkEventQuery, ProcessInstanceQuery, StorageError,
@@ -29,11 +28,11 @@ use tracelens_storage::{
 };
 
 use crate::app::SharedStorage;
-use crate::diagnostic_plugins::{PluginCommand, PluginWorker};
 
 const HISTORY_LIMIT: usize = 50;
 const REPLAY_ROW_LIMIT: usize = 10_000;
-const PLUGIN_STATUS_LIMIT: usize = 128;
+const OBSERVATION_WAIT_SLICE: Duration = Duration::from_millis(25);
+const ROOT_ANALYSIS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 type TaskReply = Receiver<Result<StoredDiagnosticTask, StorageError>>;
 type RulesReply = Receiver<Result<Vec<RuleDefinition>, String>>;
@@ -61,6 +60,7 @@ struct WorkflowWorker {
 
 struct RootAnalysisWorker {
     task_id: i64,
+    cancellation: Arc<AtomicBool>,
     reply: Receiver<Result<RootCauseReport, String>>,
     handle: JoinHandle<()>,
 }
@@ -88,24 +88,13 @@ pub(crate) struct DiagnosticsCenter {
     rules_seeded: bool,
     edited_rule: Option<RuleDefinition>,
     edited_rule_json: String,
-    plugin_worker: Option<PluginWorker>,
-    plugin_busy: bool,
-    plugin_manifest_path: String,
-    plugin_module_path: String,
-    plugin_statuses: Vec<PluginStatus>,
-    plugin_error: Option<String>,
-    plugin_input: String,
-    plugin_output: Option<String>,
+    error: Option<String>,
     initialized: bool,
     status: String,
 }
 
 impl DiagnosticsCenter {
     pub(crate) fn new(shared_storage: SharedStorage) -> Self {
-        let (plugin_worker, plugin_error) = match PluginWorker::start() {
-            Ok(worker) => (Some(worker), None),
-            Err(error) => (None, Some(error)),
-        };
         Self {
             shared_storage,
             selected_scenario: BUILTIN_SCENARIOS[0].scenario_id.to_owned(),
@@ -128,16 +117,9 @@ impl DiagnosticsCenter {
             rules_seeded: false,
             edited_rule: None,
             edited_rule_json: String::new(),
-            plugin_worker,
-            plugin_busy: false,
-            plugin_manifest_path: String::new(),
-            plugin_module_path: String::new(),
-            plugin_statuses: Vec::new(),
-            plugin_error,
-            plugin_input: "{}".to_owned(),
-            plugin_output: None,
+            error: None,
             initialized: false,
-            status: "Waiting for local storage".to_owned(),
+            status: "正在等待本地存储".to_owned(),
         }
     }
 
@@ -146,7 +128,7 @@ impl DiagnosticsCenter {
         for handle in self.completed_workers.drain(..) {
             if handle.is_finished() {
                 if handle.join().is_err() {
-                    self.plugin_error = Some("a diagnostic setup worker panicked".to_owned());
+                    self.error = Some("诊断设置工作线程崩溃".to_owned());
                 }
             } else {
                 unfinished_workers.push(handle);
@@ -158,25 +140,7 @@ impl DiagnosticsCenter {
                 Ok(result) => self.preflight = Some(result),
                 Err(mpsc::TryRecvError::Empty) => self.preflight_reply = Some(reply),
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.preflight =
-                        Some(Err("Permission preflight worker disconnected.".to_owned()))
-                }
-            }
-        }
-        if self.plugin_busy
-            && let Some(worker) = &self.plugin_worker
-        {
-            match worker.poll() {
-                Ok(Some(update)) => {
-                    self.plugin_statuses = update.statuses;
-                    self.plugin_output = update.output;
-                    self.plugin_error = update.error;
-                    self.plugin_busy = false;
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    self.plugin_error = Some(error);
-                    self.plugin_busy = false;
+                    self.preflight = Some(Err("权限预检工作线程已断开。".to_owned()))
                 }
             }
         }
@@ -191,30 +155,30 @@ impl DiagnosticsCenter {
                     self.rules = rules;
                     self.rules_seeded = true;
                 }
-                Ok(Err(error)) => self.plugin_error = Some(error),
+                Ok(Err(error)) => self.error = Some(error),
                 Err(mpsc::TryRecvError::Empty) => self.rules_reply = Some(reply),
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.plugin_error = Some("rule-list worker disconnected".to_owned())
+                    self.error = Some("规则列表工作线程已断开".to_owned())
                 }
             }
         }
         if let Some(reply) = self.history_reply.take() {
             match reply.try_recv() {
                 Ok(Ok(history)) => self.history = history,
-                Ok(Err(error)) => self.plugin_error = Some(error.to_string()),
+                Ok(Err(error)) => self.error = Some(error.to_string()),
                 Err(mpsc::TryRecvError::Empty) => self.history_reply = Some(reply),
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.plugin_error = Some("diagnostic history worker disconnected".to_owned())
+                    self.error = Some("诊断历史工作线程已断开".to_owned())
                 }
             }
         }
         if let Some((mode, reply)) = self.create_reply.take() {
             match reply.try_recv() {
                 Ok(Ok(task)) => self.launch_worker(task, mode),
-                Ok(Err(error)) => self.plugin_error = Some(error.to_string()),
+                Ok(Err(error)) => self.error = Some(error.to_string()),
                 Err(mpsc::TryRecvError::Empty) => self.create_reply = Some((mode, reply)),
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.plugin_error = Some("diagnostic task creation disconnected".to_owned())
+                    self.error = Some("诊断任务创建连接已断开".to_owned())
                 }
             }
         }
@@ -224,30 +188,30 @@ impl DiagnosticsCenter {
                     self.completed_workers.push(worker.handle);
                     self.selected_task_id = Some(task.task_id);
                     self.selected_task = Some(task);
-                    self.status = "Diagnostic task completed".to_owned();
+                    self.status = "诊断任务已完成".to_owned();
                     self.load_executions();
                     self.refresh_history();
                 }
                 Ok(Err(error)) => {
                     self.completed_workers.push(worker.handle);
-                    self.status = format!("Diagnostic task failed · {error}");
-                    self.plugin_error = Some(error);
+                    self.status = format!("诊断任务失败 · {error}");
+                    self.error = Some(error);
                     self.refresh_history();
                 }
                 Err(mpsc::TryRecvError::Empty) => self.worker = Some(worker),
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.completed_workers.push(worker.handle);
-                    self.status = "Diagnostic worker disconnected".to_owned();
+                    self.status = "诊断工作线程已断开".to_owned();
                 }
             }
         }
         if let Some((task_id, reply)) = self.executions_reply.take() {
             match reply.try_recv() {
                 Ok(Ok(executions)) => self.executions = executions,
-                Ok(Err(error)) => self.plugin_error = Some(error.to_string()),
+                Ok(Err(error)) => self.error = Some(error.to_string()),
                 Err(mpsc::TryRecvError::Empty) => self.executions_reply = Some((task_id, reply)),
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.plugin_error = Some("rule execution history disconnected".to_owned())
+                    self.error = Some("规则执行历史连接已断开".to_owned())
                 }
             }
         }
@@ -263,10 +227,8 @@ impl DiagnosticsCenter {
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.completed_workers.push(worker.handle);
                     if self.selected_task_id == Some(worker.task_id) {
-                        self.root_report = Some((
-                            worker.task_id,
-                            Err("root-cause analysis worker disconnected".to_owned()),
-                        ));
+                        self.root_report =
+                            Some((worker.task_id, Err("根因分析工作线程已断开".to_owned())));
                     }
                 }
             }
@@ -279,40 +241,40 @@ impl DiagnosticsCenter {
         ui: &mut egui::Ui,
     ) -> Option<crate::assistant::AssistantNavigation> {
         self.poll();
-        ui.heading("Diagnostics & Extensions");
-        ui.label("Local rule-driven diagnostics with bounded, user-requested collection.");
+        ui.heading("诊断与扩展");
+        ui.label("本地规则驱动的诊断，采用有界、由用户发起的采集。");
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.selectable_value(
                 &mut self.selected_scenario,
                 "system-stall".to_owned(),
-                "System stall",
+                "系统卡顿",
             );
             ui.selectable_value(&mut self.selected_scenario, "cpu-anomaly".to_owned(), "CPU");
             ui.selectable_value(
                 &mut self.selected_scenario,
                 "memory-growth".to_owned(),
-                "Memory",
+                "内存",
             );
             ui.selectable_value(
                 &mut self.selected_scenario,
                 "disk-io-anomaly".to_owned(),
-                "Disk I/O",
+                "磁盘 I/O",
             );
             ui.selectable_value(
                 &mut self.selected_scenario,
                 "slow-application-start".to_owned(),
-                "Startup",
+                "启动",
             );
             ui.selectable_value(
                 &mut self.selected_scenario,
                 "network-anomaly".to_owned(),
-                "Network",
+                "网络",
             );
             ui.selectable_value(
                 &mut self.selected_scenario,
                 "frequent-file-access".to_owned(),
-                "File activity",
+                "文件活动",
             );
         });
 
@@ -321,27 +283,24 @@ impl DiagnosticsCenter {
         }
         ui.add_space(12.0);
         ui.group(|ui| {
-            ui.label(egui::RichText::new("AUTOMATED TASK").strong());
+            ui.label(egui::RichText::new("自动化任务").strong());
             ui.label(&self.status);
             if self.worker.is_some() {
-                if ui.button("Stop diagnostic task").clicked() {
+                if ui.button("停止诊断任务").clicked() {
                     if let Some(worker) = &self.worker {
                         worker.cancellation.store(true, Ordering::Release);
                     }
-                    self.status = "Cancellation requested. Collectors will be stopped.".to_owned();
+                    self.status = "已请求取消，采集器将被停止。".to_owned();
                 }
             } else if self.create_reply.is_none() && self.worker.is_none() {
                 if ui
-                    .add_enabled(
-                        self.rules_seeded,
-                        egui::Button::new("Review collection and continue…"),
-                    )
+                    .add_enabled(self.rules_seeded, egui::Button::new("查看采集配置并继续…"))
                     .clicked()
                 {
                     self.review_collection();
                 }
                 if !self.rules_seeded {
-                    ui.small("The local rule catalog is loading or unavailable. Collection cannot start yet.");
+                    ui.small("本地规则目录正在加载或不可用，暂无法开始采集。");
                 }
             }
         });
@@ -350,9 +309,8 @@ impl DiagnosticsCenter {
         }
         let navigation = self.render_task_detail(ui);
         self.render_rule_manager(ui);
-        self.render_plugin_manager(ui);
         self.render_history(ui);
-        if let Some(error) = &self.plugin_error {
+        if let Some(error) = &self.error {
             ui.colored_label(egui::Color32::LIGHT_RED, error);
         }
         navigation
@@ -378,10 +336,7 @@ impl DiagnosticsCenter {
             return;
         }
         let Some(report) = task.report else {
-            self.root_report = Some((
-                task.task_id,
-                Err("This task has no saved rule report.".to_owned()),
-            ));
+            self.root_report = Some((task.task_id, Err("此任务没有已保存的规则报告。".to_owned())));
             return;
         };
         self.root_report = None;
@@ -389,81 +344,97 @@ impl DiagnosticsCenter {
         let session_id = task.session_id;
         let monitor_run_id = task.monitor_run_id;
         let shared_storage = Arc::clone(&self.shared_storage);
+        let cancellation = Arc::new(AtomicBool::new(false));
+        let worker_cancellation = Arc::clone(&cancellation);
         let (sender, reply) = mpsc::sync_channel(1);
         match thread::Builder::new()
             .name(format!("tracelens-root-analysis-{task_id}"))
             .spawn(move || {
-                let requested_sources = [
-                    RuleDataSource::ProcessEvents,
-                    RuleDataSource::SystemMetrics,
-                    RuleDataSource::FileEvents,
-                    RuleDataSource::NetworkEvents,
-                ];
-                let (observations, observed_coverage, query_notes) = load_observations(
-                    &shared_storage,
-                    session_id,
-                    monitor_run_id,
-                    &requested_sources,
-                    &report.interval,
-                );
-                let mut report = report;
-                report.notes.extend(query_notes);
-                let result = tracelens_analysis::root_cause::analyze_rule_report_with_observations(
-                    &report,
-                    session_id,
-                    monitor_run_id,
-                    &observations,
-                    &observed_coverage,
-                )
-                .map_err(|error| error.to_string());
+                let result = if worker_cancellation.load(Ordering::Acquire) {
+                    Err("根因分析已取消".to_owned())
+                } else {
+                    let requested_sources = [
+                        RuleDataSource::ProcessEvents,
+                        RuleDataSource::SystemMetrics,
+                        RuleDataSource::FileEvents,
+                        RuleDataSource::NetworkEvents,
+                    ];
+                    let (observations, observed_coverage, query_notes) = load_observations(
+                        &shared_storage,
+                        session_id,
+                        monitor_run_id,
+                        &requested_sources,
+                        &report.interval,
+                        Some(&worker_cancellation),
+                    );
+                    if worker_cancellation.load(Ordering::Acquire) {
+                        Err("根因分析已取消".to_owned())
+                    } else {
+                        let mut report = report;
+                        report.notes.extend(query_notes);
+                        let result =
+                            tracelens_analysis::root_cause::analyze_rule_report_with_observations(
+                                &report,
+                                session_id,
+                                monitor_run_id,
+                                &observations,
+                                &observed_coverage,
+                            )
+                            .map_err(|error| error.to_string());
+                        if worker_cancellation.load(Ordering::Acquire) {
+                            Err("根因分析已取消".to_owned())
+                        } else {
+                            result
+                        }
+                    }
+                };
                 let _ = sender.send(result);
             }) {
             Ok(handle) => {
                 self.root_analysis_worker = Some(RootAnalysisWorker {
                     task_id,
+                    cancellation,
                     reply,
                     handle,
                 });
             }
             Err(error) => {
-                self.root_report = Some((
-                    task_id,
-                    Err(format!("start root-cause analysis worker: {error}")),
-                ));
+                self.root_report =
+                    Some((task_id, Err(format!("启动根因分析工作线程失败：{error}"))));
             }
         }
     }
 
     fn render_scenario(&mut self, ui: &mut egui::Ui, scenario: &DiagnosticScenarioTemplate) {
         ui.group(|ui| {
-            ui.label(egui::RichText::new(scenario.name).strong());
-            ui.label(scenario.description);
+            ui.label(egui::RichText::new(scenario_display_name(scenario)).strong());
+            ui.label(scenario_display_description(scenario));
             ui.label(format!(
-                "Recommended collection · {} seconds",
+                "建议采集时长 · {} 秒",
                 scenario.recommended_duration.as_secs()
             ));
             ui.label(format!(
-                "Providers · {}",
+                "提供程序 · {}",
                 scenario.required_providers.join(", ")
             ));
             ui.label(format!(
-                "Metrics · {}",
+                "指标 · {}",
                 if scenario.required_metrics.is_empty() {
-                    "none".to_owned()
+                    "无".to_owned()
                 } else {
                     scenario.required_metrics.join(", ")
                 }
             ));
             ui.label(format!(
-                "Rules · {}",
+                "规则 · {}",
                 if scenario.rule_ids.is_empty() {
-                    "none for this measurement boundary".to_owned()
+                    "此测量边界无需规则".to_owned()
                 } else {
                     scenario.rule_ids.join(", ")
                 }
             ));
-            for limitation in scenario.measurement_limitations {
-                ui.small(format!("Boundary · {limitation}"));
+            for limitation in scenario_limitations(scenario) {
+                ui.small(format!("边界 · {limitation}"));
             }
         });
     }
@@ -476,32 +447,32 @@ impl DiagnosticsCenter {
         let mut open = self.consent_open;
         let mut start_collection = false;
         let mut close_window = false;
-        egui::Window::new("Confirm diagnostic collection")
+        egui::Window::new("确认诊断采集")
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
             .show(context, |ui| {
-                ui.label(format!("TraceLens will collect locally for up to {} seconds.", scenario.recommended_duration.as_secs()));
-                ui.label("Current collection starts the existing process, file, and network ETW session together. Scenario-specific provider selection is not available in this build.");
-                ui.label("System metrics will run in a separate local monitor. No packet payloads are collected or uploaded.");
-                ui.label("ETW providers can require an elevated process token. Actual provider startup is checked and any failure is recorded.");
+                ui.label(format!("TraceLens 将在本地采集，最长 {} 秒。", scenario.recommended_duration.as_secs()));
+                ui.label("当前采集会同时启动现有的进程、文件与网络 ETW 会话。此版本不支持按场景选择提供程序。");
+                ui.label("系统指标将在独立的本地监控中运行。不会采集或上传数据包负载。");
+                ui.label("ETW 提供程序可能需要提升的进程令牌。实际提供程序启动情况会被检查，任何失败都会被记录。");
                 match &self.preflight {
                     Some(Ok(message)) => { ui.label(message); }
                     Some(Err(message)) => { ui.colored_label(egui::Color32::LIGHT_RED, message); }
-                    None => { ui.spinner(); ui.label("Checking platform and token permissions before collection…"); }
+                    None => { ui.spinner(); ui.label("正在采集前检查平台与令牌权限…"); }
                 }
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(self.preflight.as_ref().is_some_and(Result::is_ok), egui::Button::new("Start this one-time task")).clicked() {
-                        self.begin_task(scenario);
+                    if ui.add_enabled(self.preflight.as_ref().is_some_and(Result::is_ok), egui::Button::new("开始此一次性任务")).clicked() {
                         start_collection = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button("取消").clicked() {
                         close_window = true;
                     }
                 });
             });
         self.consent_open = open;
         if start_collection {
+            // Create and launch exactly one durable task per consent confirmation.
             self.begin_task(scenario);
             self.consent_open = false;
         } else if close_window {
@@ -522,9 +493,7 @@ impl DiagnosticsCenter {
                 self.completed_workers.push(handle);
                 self.preflight_reply = Some(reply);
             }
-            Err(error) => {
-                self.preflight = Some(Err(format!("Start permission preflight: {error}")))
-            }
+            Err(error) => self.preflight = Some(Err(format!("启动权限预检失败：{error}"))),
         }
     }
 
@@ -535,15 +504,15 @@ impl DiagnosticsCenter {
                 scenario.recommended_duration + Duration::from_secs(120),
             )
         }) else {
-            self.plugin_error = Some("local storage is not ready".to_owned());
+            self.error = Some("本地存储尚未就绪".to_owned());
             return;
         };
         match reply {
             Ok(reply) => {
-                self.status = format!("Creating {} task…", scenario.name);
+                self.status = format!("正在创建 {} 任务…", scenario_display_name(scenario));
                 self.create_reply = Some((WorkflowMode::Collect, reply));
             }
-            Err(error) => self.plugin_error = Some(error.to_string()),
+            Err(error) => self.error = Some(error.to_string()),
         }
     }
 
@@ -562,7 +531,7 @@ impl DiagnosticsCenter {
             });
         match spawn {
             Ok(handle) => {
-                self.status = "Running one-time collection and diagnostic replay".to_owned();
+                self.status = "正在运行一次性采集与诊断重放".to_owned();
                 self.worker = Some(WorkflowWorker {
                     cancellation,
                     reply,
@@ -570,9 +539,9 @@ impl DiagnosticsCenter {
                 });
             }
             Err(error) => {
-                let message = format!("start diagnostic worker: {error}");
-                self.status = format!("Diagnostic task failed · {message}");
-                self.plugin_error = Some(message.clone());
+                let message = format!("启动诊断工作线程失败：{error}");
+                self.status = format!("诊断任务失败 · {message}");
+                self.error = Some(message.clone());
                 let _ = call_storage(&self.shared_storage, |service| {
                     service.update_diagnostic_task(DiagnosticTaskUpdate {
                         task_id,
@@ -595,24 +564,24 @@ impl DiagnosticsCenter {
         let mut navigation = None;
         if let Some(task) = &self.selected_task {
             ui.group(|ui| {
-                ui.label(egui::RichText::new("LATEST REPORT").strong());
+                ui.label(egui::RichText::new("最新报告").strong());
                 ui.label(format!(
-                    "Task {} · {} · {:?}",
+                    "任务 {} · {} · {:?}",
                     task.task_id, task.scenario_id, task.state
                 ));
                 if let Some(report) = &task.report {
                     ui.label(format!(
-                        "Interval · {:?} to {:?}",
+                        "时间区间 · {:?} 至 {:?}",
                         report.interval.start, report.interval.end
                     ));
                     for coverage in &report.source_coverage {
                         ui.label(format!(
-                            "{:?} · {:?} · {} records · loss {} · limit reached {} · {}",
+                            "{:?} · {:?} · {} 条记录 · 丢失 {} · 达到上限 {} · {}",
                             coverage.source,
                             coverage.state,
                             coverage.observed_records,
                             coverage.losses_reported,
-                            coverage.query_limit_reached,
+                            yes_no(coverage.query_limit_reached),
                             coverage.explanation
                         ));
                     }
@@ -631,50 +600,53 @@ impl DiagnosticsCenter {
                     ));
                     for matched in &execution.matches {
                         ui.small(format!(
-                            "{} · {} evidence references · {:?}",
+                            "{} · {} 条证据引用 · {:?}",
                             matched.explanation, matched.evidence_count, matched.time_range
                         ));
                         for reference in &matched.evidence_references {
-                            ui.small(format!("Evidence · {reference:?}"));
+                            ui.small(format!("证据 · {reference:?}"));
                         }
                     }
                 }
             });
             ui.group(|ui| {
-                ui.label(egui::RichText::new("P15 SYSTEM ISSUE ANALYSIS").strong());
+                ui.label(egui::RichText::new("P15 系统问题分析").strong());
                 match self.root_report.as_ref() {
                     Some((task_id, Ok(report))) if *task_id == task.task_id => {
-                        if ui.button("Save to Knowledge Base").clicked() {
-                            navigation = Some(crate::assistant::AssistantNavigation::SaveDiagnostic {
-                                task_id: *task_id,
-                                report: Box::new(report.clone()),
-                            });
+                        if ui.button("保存到知识库").clicked() {
+                            navigation =
+                                Some(crate::assistant::AssistantNavigation::SaveDiagnostic {
+                                    task_id: *task_id,
+                                    report: Box::new(report.clone()),
+                                });
                         }
                         ui.label(format!(
-                            "{} finding(s) · {} candidate(s) · confidence {:?}",
+                            "{} 条发现 · {} 个候选原因 · 置信度 {:?}",
                             report.cases.first().map_or(0, |case| case.findings.len()),
-                            report.cases.first().map_or(0, |case| case.candidate_causes.len()),
-                            report.cases.first().map_or(
-                                tracelens_analysis::ConfidenceLevel::Low,
-                                |case| case.confidence
-                            )
+                            report
+                                .cases
+                                .first()
+                                .map_or(0, |case| case.candidate_causes.len()),
+                            report
+                                .cases
+                                .first()
+                                .map_or(tracelens_analysis::ConfidenceLevel::Low, |case| case
+                                    .confidence)
                         ));
-                        ui.small(
-                            "Evidence support is ranked ordinally. Time overlap is correlation and does not establish causation.",
-                        );
+                        ui.small("证据支持度按序数排序。时间重叠属于相关性，并不确立因果关系。");
                         if let Some(case) = report.cases.first() {
                             ui.label(format!(
-                                "Case · {:?} · {:?} to {:?}",
+                                "案例 · {:?} · {:?} 至 {:?}",
                                 case.case_type, case.start_time, case.end_time
                             ));
                             ui.label(format!(
-                                "Process instances · {} · related metrics · {} · events · {} · relations · {}",
+                                "进程实例 · {} · 相关指标 · {} · 事件 · {} · 关联关系 · {}",
                                 case.affected_processes.len(),
                                 case.related_metrics.len(),
                                 case.related_events.len(),
                                 case.related_relations.len()
                             ));
-                            ui.collapsing("Issue timeline", |ui| {
+                            ui.collapsing("问题时间线", |ui| {
                                 for entry in report.timeline.entries.iter().take(100) {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(format!(
@@ -682,7 +654,13 @@ impl DiagnosticsCenter {
                                             entry.timestamp, entry.title
                                         ));
                                         for reference in entry.evidence_references.iter().take(4) {
-                                            if ui.small_button(format!("Open {}", evidence_label(reference))).clicked() {
+                                            if ui
+                                                .small_button(format!(
+                                                    "打开{}",
+                                                    evidence_label(reference)
+                                                ))
+                                                .clicked()
+                                            {
                                                 navigation = root_evidence_navigation(reference);
                                             }
                                         }
@@ -690,52 +668,63 @@ impl DiagnosticsCenter {
                                 }
                                 if report.timeline.entries.len() > 100 {
                                     ui.small(format!(
-                                        "Showing 100 of {} timeline entries.",
+                                        "显示 {} 条时间线条目中的前 100 条。",
                                         report.timeline.entries.len()
                                     ));
                                 }
                                 if report.timeline.entries.is_empty() {
-                                    ui.label("No rule-match timeline entries were available for this task.");
+                                    ui.label("此任务没有可用的规则匹配时间线条目。");
                                 }
                             });
                             for candidate in case.candidate_causes.iter().take(20) {
                                 ui.collapsing(
                                     format!(
-                                        "{} · {:?} · support {} / 100",
+                                        "{} · {:?} · 支持度 {} / 100",
                                         candidate.description,
                                         candidate.evidence_level,
                                         candidate.support_score
                                     ),
                                     |ui| {
                                         ui.label(format!(
-                                            "Window · {:?} to {:?}",
-                                            candidate.time_range.start,
-                                            candidate.time_range.end
+                                            "时间窗口 · {:?} 至 {:?}",
+                                            candidate.time_range.start, candidate.time_range.end
                                         ));
                                         if let Some(process) = &candidate.process {
                                             ui.label(format!(
-                                                "Process instance · PID {} · {}",
+                                                "进程实例 · PID {} · {}",
                                                 process.pid, process.process_instance_id
                                             ));
                                         } else {
-                                            ui.small("No process-instance identity was retained for this finding.");
+                                            ui.small("此发现未保留进程实例标识。");
                                         }
                                         for reason in &candidate.ranking_reasons {
                                             ui.small(reason);
                                         }
                                         for counter in &candidate.counter_evidence {
-                                            ui.colored_label(egui::Color32::LIGHT_BLUE, format!("Counter-evidence · {counter}"));
+                                            ui.colored_label(
+                                                egui::Color32::LIGHT_BLUE,
+                                                format!("反证 · {counter}"),
+                                            );
                                         }
                                         ui.horizontal_wrapped(|ui| {
-                                            for reference in candidate.evidence_references.iter().take(12) {
-                                                if ui.small_button(format!("Open {}", evidence_label(reference))).clicked() {
-                                                    navigation = root_evidence_navigation(reference);
+                                            for reference in
+                                                candidate.evidence_references.iter().take(12)
+                                            {
+                                                if ui
+                                                    .small_button(format!(
+                                                        "打开{}",
+                                                        evidence_label(reference)
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    navigation =
+                                                        root_evidence_navigation(reference);
                                                 }
                                             }
                                         });
                                         if candidate.evidence_references.len() > 12 {
                                             ui.small(format!(
-                                                "Showing 12 of {} evidence references.",
+                                                "显示 {} 条证据引用中的前 12 条。",
                                                 candidate.evidence_references.len()
                                             ));
                                         }
@@ -744,27 +733,27 @@ impl DiagnosticsCenter {
                             }
                             if case.candidate_causes.len() > 20 {
                                 ui.small(format!(
-                                    "Showing the top 20 of {} ranked candidates.",
+                                    "显示 {} 个排序候选中排名前 20 的候选。",
                                     case.candidate_causes.len()
                                 ));
                             }
-                            ui.collapsing("Data limits and recommendations", |ui| {
+                            ui.collapsing("数据限制与建议", |ui| {
                                 for coverage in &case.source_coverage {
                                     ui.small(format!(
-                                        "Query {:?} · {:?} · {} rows · loss {} · limit reached {} · {}",
+                                        "查询 {:?} · {:?} · {} 行 · 丢失 {} · 达到上限 {} · {}",
                                         coverage.source,
                                         coverage.state,
                                         coverage.observed_records,
                                         coverage.losses_reported,
-                                        coverage.query_limit_reached,
+                                        yes_no(coverage.query_limit_reached),
                                         coverage.explanation
                                     ));
                                 }
                                 for limitation in &case.limitations {
-                                    ui.small(format!("Limit · {limitation}"));
+                                    ui.small(format!("限制 · {limitation}"));
                                 }
                                 for recommendation in &case.recommendations {
-                                    ui.small(format!("Next · {recommendation}"));
+                                    ui.small(format!("后续建议 · {recommendation}"));
                                 }
                             });
                         }
@@ -774,7 +763,7 @@ impl DiagnosticsCenter {
                     }
                     _ => {
                         ui.spinner();
-                        ui.label("Building the bounded case and evidence ranking in the background…");
+                        ui.label("正在后台构建有界案例与证据排序…");
                     }
                 }
             });
@@ -783,9 +772,9 @@ impl DiagnosticsCenter {
     }
 
     fn render_rule_manager(&mut self, ui: &mut egui::Ui) {
-        ui.collapsing("Diagnostic rules", |ui| {
+        ui.collapsing("诊断规则", |ui| {
             if !self.rules_seeded {
-                ui.label("Loading versioned rules…");
+                ui.label("正在加载带版本的规则…");
             }
             let mut toggle_version = None;
             let mut selected_rule = None;
@@ -800,7 +789,11 @@ impl DiagnosticsCenter {
                                 "{} v{} · {}",
                                 rule.name,
                                 rule.version,
-                                if rule.enabled { "enabled" } else { "disabled" }
+                                if rule.enabled {
+                                    "已启用"
+                                } else {
+                                    "已禁用"
+                                }
                             ),
                         )
                         .clicked()
@@ -808,7 +801,7 @@ impl DiagnosticsCenter {
                         selected_rule = Some(rule.clone());
                     }
                     if ui
-                        .button(if rule.enabled { "Disable" } else { "Enable" })
+                        .button(if rule.enabled { "禁用" } else { "启用" })
                         .clicked()
                     {
                         toggle_version = Some((rule.rule_id.clone(), rule.version));
@@ -825,117 +818,44 @@ impl DiagnosticsCenter {
             if let Some(original) = self.edited_rule.clone() {
                 ui.separator();
                 ui.label(format!(
-                    "Edit {} · current version {}",
+                    "编辑 {} · 当前版本 {}",
                     original.rule_id, original.version
                 ));
-                ui.label("Edit versioned JSON to change conditions, sources, priority, severity, and descriptions.");
+                ui.label("编辑带版本的 JSON 以更改条件、数据源、优先级、严重级别和描述。");
                 ui.add(egui::TextEdit::multiline(&mut self.edited_rule_json).desired_rows(12));
-                if ui.button("Validate and save as a new rule version").clicked() {
+                if ui.button("校验并保存为新规则版本").clicked() {
                     match serde_json::from_str::<RuleDefinition>(&self.edited_rule_json) {
                         Ok(mut next) if next.rule_id == original.rule_id => {
-                            let Some(version) = self.rules.iter()
+                            let Some(version) = self
+                                .rules
+                                .iter()
                                 .filter(|rule| rule.rule_id == original.rule_id)
                                 .map(|rule| rule.version)
                                 .max()
                                 .unwrap_or(original.version)
-                                .checked_add(1) else {
-                                    self.plugin_error = Some("Rule version has reached the supported maximum.".to_owned());
-                                    return;
-                                };
+                                .checked_add(1)
+                            else {
+                                self.error = Some("规则版本已达到支持的最大值。".to_owned());
+                                return;
+                            };
                             next.version = version;
                             next.enabled = true;
                             match tracelens_analysis::rules::validate_rule(&next) {
                                 Ok(()) => self.save_rule(next),
-                                Err(error) => self.plugin_error = Some(error.to_string()),
+                                Err(error) => self.error = Some(error.to_string()),
                             }
                         }
-                        Ok(_) => {
-                            self.plugin_error = Some(
-                                "A rule edit must keep its rule_id stable.".to_owned(),
-                            )
-                        }
-                        Err(error) => {
-                            self.plugin_error = Some(format!("Invalid rule JSON: {error}"))
-                        }
+                        Ok(_) => self.error = Some("规则编辑必须保持 rule_id 不变。".to_owned()),
+                        Err(error) => self.error = Some(format!("无效的规则 JSON：{error}")),
                     }
                 }
             }
         });
     }
 
-    fn render_plugin_manager(&mut self, ui: &mut egui::Ui) {
-        ui.collapsing("WASM plugin manager", |ui| {
-            ui.label("Core WASM modules run without WASI or host imports. Extensions start disabled.");
-            ui.small("Plugins process only the JSON you submit here. Registration and enablement last until the app closes. Automatic collection does not share data with plugins.");
-            let available = !self.plugin_busy && self.plugin_worker.is_some();
-            ui.horizontal(|ui| {
-                ui.label("Manifest");
-                ui.text_edit_singleline(&mut self.plugin_manifest_path);
-            });
-            ui.horizontal(|ui| {
-                ui.label("WASM module");
-                ui.text_edit_singleline(&mut self.plugin_module_path);
-            });
-            if ui.add_enabled(available, egui::Button::new("Register selected package")).clicked() {
-                self.submit_plugin(PluginCommand::Register {
-                    manifest: self.plugin_manifest_path.clone(),
-                    module: self.plugin_module_path.clone(),
-                });
-            }
-            ui.label("Explicit plugin test input");
-            ui.add(egui::TextEdit::multiline(&mut self.plugin_input).desired_rows(4).char_limit(1024 * 1024));
-            let mut command = None;
-            for status in self.plugin_statuses.iter().take(PLUGIN_STATUS_LIMIT) {
-                ui.collapsing(format!("{} · {}.{}.{}", status.manifest.name, status.manifest.version.major, status.manifest.version.minor, status.manifest.version.patch), |ui| {
-                    ui.label(&status.manifest.description);
-                    ui.small(format!("{} · ABI {}.{} · {:?}", status.manifest.plugin_id, status.manifest.abi_version.major, status.manifest.abi_version.minor, status.manifest.capabilities));
-                    if ui.add_enabled(available, egui::Button::new(if status.enabled { "Disable" } else { "Enable" })).clicked() {
-                        command = Some(PluginCommand::Enable { plugin_id: status.manifest.plugin_id.clone(), enabled: !status.enabled });
-                    }
-                    if status.manifest.capabilities.contains(&PluginCapability::RuleExtension)
-                        && ui.add_enabled(available && status.enabled, egui::Button::new("Run rule on this JSON")).clicked()
-                    {
-                        command = Some(PluginCommand::Rule { plugin_id: status.manifest.plugin_id.clone(), input: self.plugin_input.clone() });
-                    }
-                    if status.manifest.capabilities.contains(&PluginCapability::DataParser)
-                        && ui.add_enabled(available && status.enabled, egui::Button::new("Parse this JSON")).clicked()
-                    {
-                        command = Some(PluginCommand::Parse { plugin_id: status.manifest.plugin_id.clone(), input: self.plugin_input.clone() });
-                    }
-                });
-            }
-            if let Some(command) = command {
-                self.submit_plugin(command);
-            }
-            if self.plugin_busy {
-                ui.spinner();
-                ui.label("Plugin operation is running in the background.");
-            }
-            if let Some(output) = &self.plugin_output {
-                egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| { ui.code(output); });
-            }
-            ui.small(format!("Registry limit · {PLUGIN_STATUS_LIMIT}. Plugin files are loaded only from paths explicitly entered by the user."));
-        });
-    }
-
-    fn submit_plugin(&mut self, command: PluginCommand) {
-        if self.plugin_busy {
-            return;
-        }
-        let result = self
-            .plugin_worker
-            .as_ref()
-            .ok_or_else(|| "plugin host is unavailable".to_owned())
-            .and_then(|worker| worker.submit(command));
-        match result {
-            Ok(()) => self.plugin_busy = true,
-            Err(error) => self.plugin_error = Some(error),
-        }
-    }
-
     fn render_history(&mut self, ui: &mut egui::Ui) {
-        ui.collapsing("Diagnostic history", |ui| {
-            if ui.button("Refresh task history").clicked() {
+        ui.collapsing("诊断历史", |ui| {
+            if ui.button("刷新任务历史").clicked() {
                 self.refresh_history();
             }
             let mut selected = None;
@@ -960,11 +880,11 @@ impl DiagnosticsCenter {
                 && self.worker.is_none()
                 && self.create_reply.is_none()
                 && self.selected_task.as_ref().is_some_and(|task| task.report.is_some());
-            ui.small("Replay reads the selected task's persisted time window and starts no collectors. It records a new diagnostic task.");
-            if ui.add_enabled(can_replay, egui::Button::new("Replay selected history with enabled rules")).clicked() {
+            ui.small("重放读取所选任务已持久化的时间窗口，不会启动任何采集器，并会记录一个新的诊断任务。");
+            if ui.add_enabled(can_replay, egui::Button::new("使用已启用规则重放所选历史")).clicked() {
                 self.begin_replay(None);
             }
-            if ui.add_enabled(can_replay && self.edited_rule.is_some(), egui::Button::new("Test edited rule against selected history")).clicked() {
+            if ui.add_enabled(can_replay && self.edited_rule.is_some(), egui::Button::new("用已编辑规则测试所选历史")).clicked() {
                 let parsed = serde_json::from_str::<RuleDefinition>(&self.edited_rule_json);
                 match (self.edited_rule.as_ref(), parsed) {
                     (Some(original), Ok(mut rule)) if rule.rule_id == original.rule_id => {
@@ -972,17 +892,17 @@ impl DiagnosticsCenter {
                         match rule.version.checked_add(1) {
                             Some(version) => rule.version = version,
                             None => {
-                                self.plugin_error = Some("Rule version has reached the supported maximum.".to_owned());
+                                self.error = Some("规则版本已达到支持的最大值。".to_owned());
                                 return;
                             }
                         }
                         match tracelens_analysis::rules::validate_rule(&rule) {
                             Ok(()) => self.begin_replay(Some(rule)),
-                            Err(error) => self.plugin_error = Some(error.to_string()),
+                            Err(error) => self.error = Some(error.to_string()),
                         }
                     }
-                    (_, Ok(_)) => self.plugin_error = Some("A rule test must keep its rule_id stable.".to_owned()),
-                    (_, Err(error)) => self.plugin_error = Some(format!("Invalid edited rule JSON: {error}")),
+                    (_, Ok(_)) => self.error = Some("规则测试必须保持 rule_id 不变。".to_owned()),
+                    (_, Err(error)) => self.error = Some(format!("无效的已编辑规则 JSON：{error}")),
                 }
             }
         });
@@ -1007,10 +927,10 @@ impl DiagnosticsCenter {
         }) {
             Some(Ok(reply)) => {
                 self.create_reply = Some((mode, reply));
-                self.status = "Creating historical replay task…".to_owned();
+                self.status = "正在创建历史重放任务…".to_owned();
             }
-            Some(Err(error)) => self.plugin_error = Some(error.to_string()),
-            None => self.plugin_error = Some("local storage is not ready".to_owned()),
+            Some(Err(error)) => self.error = Some(error.to_string()),
+            None => self.error = Some("本地存储尚未就绪".to_owned()),
         }
     }
 
@@ -1022,7 +942,7 @@ impl DiagnosticsCenter {
             return;
         };
         let Ok(list_reply) = list_reply else {
-            self.plugin_error = Some("could not request rule definitions".to_owned());
+            self.error = Some("无法请求规则定义".to_owned());
             return;
         };
         let shared = Arc::clone(&self.shared_storage);
@@ -1058,7 +978,7 @@ impl DiagnosticsCenter {
             });
         match spawn {
             Ok(_) => self.rules_reply = Some(reply),
-            Err(error) => self.plugin_error = Some(format!("start rule seed worker: {error}")),
+            Err(error) => self.error = Some(format!("启动规则种子工作线程失败：{error}")),
         }
     }
 
@@ -1090,13 +1010,13 @@ impl DiagnosticsCenter {
                         let _ = sender.send(result);
                     });
                 if let Err(error) = spawned {
-                    self.plugin_error = Some(format!("start rule save worker: {error}"));
+                    self.error = Some(format!("启动规则保存工作线程失败：{error}"));
                 } else {
                     self.rules_reply = Some(rules_reply);
                 }
-                self.status = "Saving rule version…".to_owned();
+                self.status = "正在保存规则版本…".to_owned();
             }
-            Err(error) => self.plugin_error = Some(error.to_string()),
+            Err(error) => self.error = Some(error.to_string()),
         }
     }
 
@@ -1155,12 +1075,73 @@ impl Drop for DiagnosticsCenter {
         if let Some(worker) = &self.worker {
             worker.cancellation.store(true, Ordering::Release);
         }
+        if let Some(worker) = &self.root_analysis_worker {
+            worker.cancellation.store(true, Ordering::Release);
+        }
         if let Some(worker) = self.worker.take() {
             let _ = worker.handle.join();
+        }
+        if let Some(worker) = self.root_analysis_worker.take() {
+            let deadline = std::time::Instant::now() + ROOT_ANALYSIS_SHUTDOWN_TIMEOUT;
+            while !worker.handle.is_finished() && std::time::Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if worker.handle.is_finished() {
+                let _ = worker.handle.join();
+            }
+            // If the worker is still winding down, its cancellation token is
+            // set and it is detached rather than blocking UI shutdown.
         }
         for handle in self.completed_workers.drain(..) {
             let _ = handle.join();
         }
+    }
+}
+
+fn scenario_display_name(scenario: &DiagnosticScenarioTemplate) -> &'static str {
+    match scenario.scenario_id {
+        "system-stall" => "系统卡顿排查",
+        "cpu-anomaly" => "CPU 利用率异常",
+        "memory-growth" => "进程内存持续增长",
+        "disk-io-anomaly" => "磁盘 I/O 异常",
+        "slow-application-start" => "应用启动审查",
+        "network-anomaly" => "网络连接异常",
+        "frequent-file-access" => "频繁文件活动",
+        _ => scenario.name,
+    }
+}
+
+fn scenario_display_description(scenario: &DiagnosticScenarioTemplate) -> &'static str {
+    match scenario.scenario_id {
+        "system-stall" => {
+            "采集一段短时的本地跟踪，涵盖进程、文件、网络与系统资源活动，供用户请求的审查使用。"
+        }
+        "cpu-anomaly" => "结合进程生命周期证据，审查真实的系统与进程 CPU 样本。",
+        "memory-growth" => "在真实指标样本中查找进程专用字节的持续增长。",
+        "disk-io-anomaly" => "审查采样的磁盘吞吐量、操作速率与进程 I/O 计数器。",
+        "slow-application-start" => "记录所选应用的进程创建与首次观测到的活动。",
+        "network-anomaly" => {
+            "在不采集数据包负载的情况下，审查提供程序报告的 TCP 连接尝试与接口指标。"
+        }
+        "frequent-file-access" => "审查真实的内核 FileIo 观测及其受支持的进程归属。",
+        _ => scenario.description,
+    }
+}
+
+fn scenario_limitations(scenario: &DiagnosticScenarioTemplate) -> &'static [&'static str] {
+    match scenario.scenario_id {
+        "system-stall" => &["同时发生的 CPU 与磁盘活动属于时间证据，并不确立因果关系。"],
+        "cpu-anomaly" => &["CPU 观测无法说明进程为何使用 CPU。"],
+        "memory-growth" => &["测得的增长并非内存泄漏的证据。"],
+        "disk-io-anomaly" => &["进程 I/O 计数器是进程级总量，无法识别具体的物理磁盘请求。"],
+        "slow-application-start" => {
+            &["TraceLens 不观测应用内部就绪状态，因此无法获得端到端启动时长。"]
+        }
+        "network-anomaly" => &["接口级吞吐量不会归属到进程。TCP 证据并不确立应用层行为。"],
+        "frequent-file-access" => {
+            &["内核 FileIo 观测无法确立文件内容变更，且当采集报告丢失时可能不完整。"]
+        }
+        _ => scenario.measurement_limitations,
     }
 }
 
@@ -1231,8 +1212,7 @@ fn run_diagnostic_task_inner(
     cancellation: Arc<AtomicBool>,
     mode: WorkflowMode,
 ) -> Result<StoredDiagnosticTask, String> {
-    let scenario =
-        scenario(scenario_id).ok_or_else(|| format!("unknown scenario {scenario_id}"))?;
+    let scenario = scenario(scenario_id).ok_or_else(|| format!("未知场景 {scenario_id}"))?;
     let task_id = task.task_id;
     update_task(
         &shared,
@@ -1246,7 +1226,9 @@ fn run_diagnostic_task_inner(
     check_task_control(&shared, &task, &cancellation, None, None)?;
     let catalog = query(&shared, |service| service.list_rule_definitions(true, 512))?;
     if catalog.len() == 512 {
-        return Err("The enabled rule catalog reached the 512-row replay limit. Disable unused rules before replay.".to_owned());
+        return Err(
+            "已启用规则目录达到了 512 行的重放上限。请在重放前禁用未使用的规则。".to_owned(),
+        );
     }
     let mut enabled_rules = select_scenario_rules(catalog, scenario);
     if let WorkflowMode::Replay {
@@ -1265,7 +1247,7 @@ fn run_diagnostic_task_inner(
         .rule_ids
         .iter()
         .filter(|rule_id| !enabled_ids.contains(**rule_id))
-        .map(|rule_id| format!("Scenario rule {rule_id} is disabled or unavailable."))
+        .map(|rule_id| format!("场景规则 {rule_id} 已禁用或不可用。"))
         .collect::<Vec<_>>();
     let mut required_sources = vec![RuleDataSource::ProcessEvents];
     for source in enabled_rules
@@ -1290,7 +1272,9 @@ fn run_diagnostic_task_inner(
         ..
     } = mode
     {
-        rule_notes.push(format!("Historical replay of task {source_task_id} using current selected rule versions. No collection was started."));
+        rule_notes.push(format!(
+            "基于当前所选规则版本对任务 {source_task_id} 进行历史重放。未启动任何采集。"
+        ));
         return analyze_task(
             &shared,
             &task,
@@ -1309,7 +1293,7 @@ fn run_diagnostic_task_inner(
     let mut session_id = None;
     let mut monitor_run_id = None;
     let mut startup_errors = Vec::new();
-    let metric_name = format!("P11 {} {}", scenario.name, task_id);
+    let metric_name = format!("P11 {} {}", scenario_display_name(scenario), task_id);
     if required_sources.contains(&RuleDataSource::SystemMetrics) {
         match call_storage(&shared, |service| {
             service.start_metric_run(
@@ -1320,22 +1304,24 @@ fn run_diagnostic_task_inner(
         }) {
             Ok(Ok(reply)) => match reply.recv() {
                 Ok(Ok(run)) => monitor_run_id = Some(run.run_id),
-                Ok(Err(error)) => {
-                    startup_errors.push(format!("metric monitor startup failed: {error}"))
-                }
-                Err(error) => startup_errors.push(format!("metric monitor reply failed: {error}")),
+                Ok(Err(error)) => startup_errors.push(format!("指标监控启动失败：{error}")),
+                Err(error) => startup_errors.push(format!("指标监控响应失败：{error}")),
             },
             Ok(Err(error)) => startup_errors.push(error.to_string()),
             Err(error) => startup_errors.push(error),
         }
     }
     match call_storage(&shared, |service| {
-        service.start_live_session(format!("P11 {} {}", scenario.name, task_id))
+        service.start_live_session(format!(
+            "P11 {} {}",
+            scenario_display_name(scenario),
+            task_id
+        ))
     }) {
         Ok(Ok(reply)) => match reply.recv() {
             Ok(Ok(session)) => session_id = Some(session.session_id),
-            Ok(Err(error)) => startup_errors.push(format!("ETW session startup failed: {error}")),
-            Err(error) => startup_errors.push(format!("ETW session reply failed: {error}")),
+            Ok(Err(error)) => startup_errors.push(format!("ETW 会话启动失败：{error}")),
+            Err(error) => startup_errors.push(format!("ETW 会话响应失败：{error}")),
         },
         Ok(Err(error)) => startup_errors.push(error.to_string()),
         Err(error) => startup_errors.push(error),
@@ -1364,19 +1350,19 @@ fn run_diagnostic_task_inner(
         if let Some(id) = session_id
             && let Err(cleanup) = stop_live(&shared, id)
         {
-            cleanup_errors.push(format!("ETW cleanup failed: {cleanup}"));
+            cleanup_errors.push(format!("ETW 清理失败：{cleanup}"));
         }
         if let Some(id) = monitor_run_id
             && let Err(cleanup) = stop_metrics(&shared, id)
         {
-            cleanup_errors.push(format!("metric cleanup failed: {cleanup}"));
+            cleanup_errors.push(format!("指标清理失败：{cleanup}"));
         }
         let cleanup = if cleanup_errors.is_empty() {
             String::new()
         } else {
             format!("; {}", cleanup_errors.join("; "))
         };
-        return Err(format!("persist collecting state: {error}{cleanup}"));
+        return Err(format!("持久化采集中状态失败：{error}{cleanup}"));
     }
 
     let deadline = std::time::Instant::now() + scenario.recommended_duration;
@@ -1395,12 +1381,12 @@ fn run_diagnostic_task_inner(
     if let Some(id) = session_id
         && let Err(error) = stop_live(&shared, id)
     {
-        stop_errors.push(format!("stop ETW session {id}: {error}"));
+        stop_errors.push(format!("停止 ETW 会话 {id} 失败：{error}"));
     }
     if let Some(id) = monitor_run_id
         && let Err(error) = stop_metrics(&shared, id)
     {
-        stop_errors.push(format!("stop metric run {id}: {error}"));
+        stop_errors.push(format!("停止指标运行 {id} 失败：{error}"));
     }
     if !stop_errors.is_empty() {
         let message = stop_errors.join("; ");
@@ -1421,9 +1407,9 @@ fn run_diagnostic_task_inner(
             DiagnosticTaskState::Cancelled,
             session_id,
             monitor_run_id,
-            Some("stopped by user".to_owned()),
+            Some("用户已停止".to_owned()),
         )?;
-        return Err("diagnostic task cancelled by user".to_owned());
+        return Err("诊断任务已被用户取消".to_owned());
     }
     if timed_out {
         update_task(
@@ -1432,9 +1418,9 @@ fn run_diagnostic_task_inner(
             DiagnosticTaskState::TimedOut,
             session_id,
             monitor_run_id,
-            Some("diagnostic task exceeded its durable timeout".to_owned()),
+            Some("诊断任务超过了持久化超时时间".to_owned()),
         )?;
-        return Err("diagnostic task timed out".to_owned());
+        return Err("诊断任务已超时".to_owned());
     }
 
     let interval = tracelens_analysis::TimeRange {
@@ -1473,14 +1459,11 @@ fn check_task_control(
     monitor_run_id: Option<i64>,
 ) -> Result<(), String> {
     let (state, message) = if cancellation.load(Ordering::Acquire) {
-        (
-            DiagnosticTaskState::Cancelled,
-            "Diagnostic task cancelled by user",
-        )
+        (DiagnosticTaskState::Cancelled, "诊断任务已被用户取消")
     } else if SystemTime::now() >= task.timeout_at {
         (
             DiagnosticTaskState::TimedOut,
-            "Diagnostic task exceeded its durable timeout",
+            "诊断任务超过了持久化超时时间",
         )
     } else {
         return Ok(());
@@ -1499,7 +1482,7 @@ fn check_task_control(
 fn analyze_task(
     shared: &SharedStorage,
     task: &StoredDiagnosticTask,
-    cancellation: &AtomicBool,
+    cancellation: &Arc<AtomicBool>,
     plan: ReplayPlan,
 ) -> Result<StoredDiagnosticTask, String> {
     let ReplayPlan {
@@ -1525,6 +1508,7 @@ fn analyze_task(
         monitor_run_id,
         &requested_sources,
         &interval,
+        Some(cancellation),
     );
     check_task_control(shared, task, cancellation, session_id, monitor_run_id)?;
     let evaluated = evaluate_rules(&rules, &observations, cancellation);
@@ -1565,6 +1549,7 @@ fn load_observations(
     monitor_run_id: Option<i64>,
     requested_sources: &[RuleDataSource],
     interval: &tracelens_analysis::TimeRange,
+    cancellation: Option<&Arc<AtomicBool>>,
 ) -> (
     Vec<RuleObservation>,
     Vec<DiagnosticSourceCoverage>,
@@ -1573,10 +1558,14 @@ fn load_observations(
     let mut observations = Vec::new();
     let mut coverage = Vec::new();
     let mut notes = Vec::new();
+    if cancellation_requested(cancellation) {
+        notes.push("在开始数据源查询前，观测加载已被取消。".to_owned());
+        return (observations, coverage, notes);
+    }
     if requested_sources.contains(&RuleDataSource::ProcessEvents) {
         let Some(id) = session_id else {
             coverage.push(unavailable_coverage(RuleDataSource::ProcessEvents));
-            notes.push("Process event collection did not start for this task.".to_owned());
+            notes.push("此任务未启动进程事件采集。".to_owned());
             for source in [RuleDataSource::FileEvents, RuleDataSource::NetworkEvents] {
                 if requested_sources.contains(&source) {
                     coverage.push(unavailable_coverage(source));
@@ -1587,12 +1576,13 @@ fn load_observations(
                 monitor_run_id,
                 requested_sources,
                 interval,
+                cancellation,
                 observations,
                 coverage,
                 notes,
             );
         };
-        match query(shared, |service| {
+        match query_cancellable(shared, cancellation, |service| {
             service.query_events(EventQuery {
                 session_id: id,
                 after: None,
@@ -1605,17 +1595,14 @@ fn load_observations(
         }) {
             Ok(rows) => {
                 let limit_reached = rows.len() == REPLAY_ROW_LIMIT;
-                let loss = query(shared, |service| service.get_session(id))
-                    .ok()
-                    .map_or(0, |session| {
-                        session.etw_events_lost
-                            + session.etw_log_buffers_lost
-                            + session.etw_realtime_buffers_lost
-                            + session.collector_queue_drops
-                            + session.storage_queue_drops
-                            + session.decode_errors
-                            + session.callback_panics
-                    });
+                let loss =
+                    query_cancellable(shared, cancellation, |service| service.get_session(id))
+                        .ok()
+                        .map_or(0, |session| session_loss_total(&session));
+                if cancellation_requested(cancellation) {
+                    notes.push("在加载进程事件期间，观测加载已被取消。".to_owned());
+                    return (observations, coverage, notes);
+                }
                 for row in &rows {
                     let TraceEventKind::Process(event) = &row.event.kind;
                     observations.push(RuleObservation {
@@ -1645,12 +1632,20 @@ fn load_observations(
                 ));
             }
             Err(error) => {
-                notes.push(format!("process-event query failed: {error}"));
+                if cancellation_requested(cancellation) {
+                    notes.push("在加载进程事件期间，观测加载已被取消。".to_owned());
+                    return (observations, coverage, notes);
+                }
+                notes.push(format!("进程事件查询失败：{error}"));
                 coverage.push(unavailable_coverage(RuleDataSource::ProcessEvents));
             }
         }
+        if cancellation_requested(cancellation) {
+            notes.push("在加载进程事件之后，观测加载已被取消。".to_owned());
+            return (observations, coverage, notes);
+        }
         if requested_sources.contains(&RuleDataSource::FileEvents) {
-            match query(shared, |service| {
+            match query_cancellable(shared, cancellation, |service| {
                 service.query_file_activity(FileActivityQuery {
                     session_id: Some(id),
                     after: None,
@@ -1667,6 +1662,10 @@ fn load_observations(
             }) {
                 Ok(rows) => {
                     let limit_reached = rows.len() == REPLAY_ROW_LIMIT;
+                    if cancellation_requested(cancellation) {
+                        notes.push("在加载文件事件期间，观测加载已被取消。".to_owned());
+                        return (observations, coverage, notes);
+                    }
                     for row in &rows {
                         if let Some(timestamp) = row.event.timestamp {
                             observations.push(RuleObservation {
@@ -1687,25 +1686,58 @@ fn load_observations(
                             });
                         }
                     }
+                    let session_loss =
+                        query_cancellable(shared, cancellation, |service| service.get_session(id));
+                    if cancellation_requested(cancellation) {
+                        notes.push("在加载文件事件期间，观测加载已被取消。".to_owned());
+                        return (observations, coverage, notes);
+                    }
                     coverage.push(source_coverage(
                         RuleDataSource::FileEvents,
                         rows.len(),
                         limit_reached,
-                        0,
+                        session_loss.as_ref().map_or(0, session_loss_total),
                     ));
+                    if let Some(status) = coverage.last_mut() {
+                        if session_loss.is_err() {
+                            status
+                                .explanation
+                                .push_str(" 无法为 FileIo 查询加载会话级丢失计数器。");
+                        } else {
+                            status.explanation.push_str(
+                                " 丢失计数器为 Process/FileIo 会话级合并值；FileIo 专属计数器未单独保留。",
+                            );
+                        }
+                    }
                 }
                 Err(error) => {
-                    notes.push(format!("file-event query failed: {error}"));
+                    if cancellation_requested(cancellation) {
+                        notes.push("在加载文件事件期间，观测加载已被取消。".to_owned());
+                        return (observations, coverage, notes);
+                    }
+                    notes.push(format!("文件事件查询失败：{error}"));
                     coverage.push(unavailable_coverage(RuleDataSource::FileEvents));
                 }
             }
+        }
+        if cancellation_requested(cancellation) {
+            notes.push("在加载文件事件之后，观测加载已被取消。".to_owned());
+            return (observations, coverage, notes);
         }
         if requested_sources.contains(&RuleDataSource::NetworkEvents) {
             // Historical rows remain queryable after the live collector has
             // stopped. Do not use the current in-memory collector status as a
             // gate for persisted session data.
-            let session_loss = query(shared, |service| service.get_session(id));
-            match query(shared, |service| {
+            let network_statistics = query_cancellable(shared, cancellation, |service| {
+                service.network_collection_statistics(id)
+            });
+            let session_loss =
+                query_cancellable(shared, cancellation, |service| service.get_session(id));
+            if cancellation_requested(cancellation) {
+                notes.push("在加载网络事件期间，观测加载已被取消。".to_owned());
+                return (observations, coverage, notes);
+            }
+            match query_cancellable(shared, cancellation, |service| {
                 service.query_network_events(NetworkEventQuery {
                     session_id: Some(id),
                     after: None,
@@ -1720,6 +1752,10 @@ fn load_observations(
             }) {
                 Ok(rows) => {
                     let limit_reached = rows.len() == REPLAY_ROW_LIMIT;
+                    if cancellation_requested(cancellation) {
+                        notes.push("在加载网络事件期间，观测加载已被取消。".to_owned());
+                        return (observations, coverage, notes);
+                    }
                     for row in &rows {
                         observations.push(RuleObservation {
                             timestamp: row.event.timestamp,
@@ -1736,37 +1772,78 @@ fn load_observations(
                             },
                         });
                     }
+                    let mut network_error = false;
+                    let (loss, explanation) = match &network_statistics {
+                        Ok(Some(statistics)) => {
+                            let loss = network_statistics_loss(statistics);
+                            let mut explanation = format!(
+                                " 网络丢失计数器来自持久化的按会话网络统计（总计 {loss}）。"
+                            );
+                            if let Some(error) = statistics.last_decode_error.as_deref() {
+                                network_error = true;
+                                explanation.push_str(&format!(
+                                    " 网络采集器报告错误：{error}。"
+                                ));
+                            }
+                            if let Some(error) = statistics.last_storage_error.as_deref() {
+                                network_error = true;
+                                explanation.push_str(&format!(
+                                    " 网络存储报告错误：{error}。"
+                                ));
+                            }
+                            (loss, explanation)
+                        }
+                        Ok(None) => match &session_loss {
+                            Ok(session) => (
+                                session_loss_total(session),
+                                " 此会话未持久化网络专属丢失计数器；作为回退，报告会话级 Process/FileIo 丢失总数。".to_owned(),
+                            ),
+                            Err(error) => {
+                                network_error = true;
+                                (
+                                    0,
+                                    format!(
+                                        " 无法加载网络专属和会话级丢失计数器：{error}。"
+                                    ),
+                                )
+                            }
+                        },
+                        Err(error) => {
+                            network_error = true;
+                            (
+                                session_loss.as_ref().map_or(0, session_loss_total),
+                                format!(
+                                    " 无法加载持久化的网络丢失计数器（{error}）；作为回退，报告会话级丢失计数器。"
+                                ),
+                            )
+                        }
+                    };
                     coverage.push(source_coverage(
                         RuleDataSource::NetworkEvents,
                         rows.len(),
                         limit_reached,
-                        session_loss.as_ref().map_or(0, |session| {
-                            session.etw_events_lost
-                                + session.etw_log_buffers_lost
-                                + session.etw_realtime_buffers_lost
-                                + session.collector_queue_drops
-                                + session.storage_queue_drops
-                                + session.decode_errors
-                                + session.callback_panics
-                        }),
+                        loss,
                     ));
-                    if session_loss.is_err() {
-                        if let Some(status) = coverage.last_mut() {
-                            status.explanation.push_str(
-                                " Session-wide loss counters could not be loaded for the historical network query.",
-                            );
+                    if let Some(status) = coverage.last_mut() {
+                        status.explanation.push_str(&explanation);
+                        if network_error && status.state == DiagnosticSourceState::Available {
+                            status.state = DiagnosticSourceState::Partial;
                         }
-                    } else if let Some(status) = coverage.last_mut() {
-                        status.explanation.push_str(
-                            " Loss counters are session-wide because historical network-specific counters are not retained.",
-                        );
                     }
                 }
                 Err(error) => {
-                    notes.push(format!("network-event query failed: {error}"));
+                    if cancellation_requested(cancellation) {
+                        notes.push("在加载网络事件期间，观测加载已被取消。".to_owned());
+                        return (observations, coverage, notes);
+                    }
+                    notes.push(format!("网络事件查询失败：{error}"));
                     coverage.push(unavailable_coverage(RuleDataSource::NetworkEvents));
                 }
             }
+        }
+        if cancellation_requested(cancellation) {
+            notes.push("在加载网络事件之后，观测加载已被取消。".to_owned());
+            return (observations, coverage, notes);
         }
     } else {
         if requested_sources.contains(&RuleDataSource::FileEvents) {
@@ -1781,15 +1858,30 @@ fn load_observations(
         monitor_run_id,
         requested_sources,
         interval,
+        cancellation,
         observations,
         coverage,
         notes,
     );
+    if cancellation_requested(cancellation) {
+        if notes.last().is_none_or(|note| !note.contains("取消")) {
+            notes.push("在进程实例关联之前，观测加载已被取消。".to_owned());
+        }
+        return (observations, coverage, notes);
+    }
     if let Some(id) = session_id {
+        if ensure_process_analysis(shared, id, &mut coverage, &mut notes, cancellation) {
+            return (observations, coverage, notes);
+        }
+        if cancellation_requested(cancellation) {
+            notes.push("在解析进程实例之前，观测加载已被取消。".to_owned());
+            return (observations, coverage, notes);
+        }
         resolve_process_instances(
             shared,
             id,
             interval,
+            cancellation,
             &mut observations,
             &mut coverage,
             &mut notes,
@@ -1805,15 +1897,201 @@ struct ProcessInstanceIntervals<'a> {
     prefix_has_open_end: Vec<bool>,
 }
 
+/// Mark process-owning sources as partial whenever P7 attribution is not
+/// available. Never upgrades an unavailable source into a more confident state.
+fn downgrade_process_attribution_coverage(
+    coverage: &mut [DiagnosticSourceCoverage],
+    explanation: &str,
+) {
+    for item in coverage.iter_mut().filter(|item| {
+        matches!(
+            item.source,
+            RuleDataSource::ProcessEvents
+                | RuleDataSource::FileEvents
+                | RuleDataSource::NetworkEvents
+                | RuleDataSource::SystemMetrics
+        )
+    }) {
+        match item.state {
+            DiagnosticSourceState::Available => {
+                item.state = DiagnosticSourceState::Partial;
+                item.explanation.push_str(explanation);
+            }
+            DiagnosticSourceState::Partial => item.explanation.push_str(explanation),
+            DiagnosticSourceState::Unavailable | DiagnosticSourceState::NotRequested => {}
+        }
+    }
+}
+
+/// Host-supplied metric identities are not P7 lifecycle identifiers; clear them
+/// so unresolved observations stay unknown instead of leaking collector debug IDs.
+fn clear_host_process_instance_ids(observations: &mut [RuleObservation]) {
+    for observation in observations {
+        match &mut observation.kind {
+            ObservationKind::Event {
+                process_instance_id: resolved,
+                ..
+            }
+            | ObservationKind::Metric {
+                process_instance_id: resolved,
+                ..
+            } => {
+                *resolved = None;
+            }
+        }
+    }
+}
+
+/// Derive P7 process-instance lifecycle rows when none have been persisted for
+/// this session. Live diagnostic tasks stop their collectors and go straight to
+/// P15 analysis; without this step the lifecycle query returns an empty table
+/// and every attribution/startup-delay signal stays inert.
+///
+/// Returns `true` when the task's cancellation token stopped the derivation.
+/// The token is shared with the storage analysis worker so cancel/close does
+/// not wait for a full uncancellable scan.
+fn ensure_process_analysis(
+    shared: &SharedStorage,
+    session_id: i64,
+    coverage: &mut [DiagnosticSourceCoverage],
+    notes: &mut Vec<String>,
+    cancellation: Option<&Arc<AtomicBool>>,
+) -> bool {
+    if cancellation_requested(cancellation) {
+        note_process_analysis_cancelled(coverage, notes, "开始前");
+        return true;
+    }
+    let probe = query_cancellable(shared, cancellation, |service| {
+        service.query_process_instances(ProcessInstanceQuery {
+            session_id,
+            after: None,
+            from: None,
+            through: None,
+            process_id: None,
+            algorithm_version: None,
+            limit: 1,
+        })
+    });
+    if cancellation_requested(cancellation) {
+        note_process_analysis_cancelled(coverage, notes, "探测已有生命周期行时");
+        return true;
+    }
+    let probe_error = match probe {
+        Ok(rows) if !rows.is_empty() => return false,
+        Ok(_) => None,
+        Err(error) => Some(error),
+    };
+    let analysis_cancellation = match cancellation {
+        Some(token) => Arc::clone(token),
+        None => Arc::new(AtomicBool::new(false)),
+    };
+    let receiver = match call_storage(shared, |service| {
+        service.analyze_process_session(session_id, analysis_cancellation)
+    }) {
+        Ok(Ok(receiver)) => receiver,
+        Ok(Err(error)) => {
+            let message = error.to_string();
+            note_process_analysis_failure(coverage, notes, probe_error, &message);
+            return false;
+        }
+        Err(error) => {
+            note_process_analysis_failure(coverage, notes, probe_error, &error);
+            return false;
+        }
+    };
+    let analysis_result = await_storage_cancellable(receiver, cancellation);
+    if cancellation_requested(cancellation) {
+        note_process_analysis_cancelled(coverage, notes, "完成前");
+        return true;
+    }
+    match analysis_result {
+        Ok(summary) => {
+            if summary.process_instance_count == 0 {
+                notes.push(
+                    "此会话的进程实例关联未产生任何生命周期行；进程归属仍未解析。".to_owned(),
+                );
+            } else if let Some(error) = probe_error {
+                notes.push(format!(
+                    "进程实例生命周期探测失败，但关联仍生成了 {} 行：{error}",
+                    summary.process_instance_count
+                ));
+            }
+            false
+        }
+        Err(error) => {
+            note_process_analysis_failure(coverage, notes, probe_error, &error);
+            false
+        }
+    }
+}
+
+fn note_process_analysis_cancelled(
+    coverage: &mut [DiagnosticSourceCoverage],
+    notes: &mut Vec<String>,
+    stage: &str,
+) {
+    notes.push(format!("进程实例关联在{stage}被取消；进程归属仍未解析。"));
+    downgrade_process_attribution_coverage(coverage, " 进程实例关联已取消，因此进程归属不完整。");
+}
+
+fn note_process_analysis_failure(
+    coverage: &mut [DiagnosticSourceCoverage],
+    notes: &mut Vec<String>,
+    probe_error: Option<String>,
+    error: &str,
+) {
+    let detail = match probe_error {
+        Some(probe) => format!("{error}（生命周期探测也失败：{probe}）"),
+        None => error.to_owned(),
+    };
+    notes.push(format!(
+        "无法为此会话推导进程实例关联；PID 仍保持未关联：{detail}"
+    ));
+    downgrade_process_attribution_coverage(coverage, " 无法推导进程实例关联，因此进程归属不完整。");
+}
+
 fn resolve_process_instances(
     shared: &SharedStorage,
     session_id: i64,
     interval: &tracelens_analysis::TimeRange,
+    cancellation: Option<&Arc<AtomicBool>>,
     observations: &mut [RuleObservation],
     coverage: &mut [DiagnosticSourceCoverage],
     notes: &mut Vec<String>,
 ) {
-    let instances = query(shared, |service| {
+    resolve_process_instances_bounded(
+        shared,
+        session_id,
+        interval,
+        REPLAY_ROW_LIMIT,
+        cancellation,
+        observations,
+        coverage,
+        notes,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_process_instances_bounded(
+    shared: &SharedStorage,
+    session_id: i64,
+    interval: &tracelens_analysis::TimeRange,
+    row_limit: usize,
+    cancellation: Option<&Arc<AtomicBool>>,
+    observations: &mut [RuleObservation],
+    coverage: &mut [DiagnosticSourceCoverage],
+    notes: &mut Vec<String>,
+) {
+    if cancellation_requested(cancellation) {
+        notes.push("在生命周期查询开始前，进程实例解析已被取消。".to_owned());
+        downgrade_process_attribution_coverage(
+            coverage,
+            " 进程实例关联已取消，因此进程归属不完整。",
+        );
+        clear_host_process_instance_ids(observations);
+        return;
+    }
+    let instances = query_cancellable(shared, cancellation, |service| {
         service.query_process_instances(ProcessInstanceQuery {
             session_id,
             after: None,
@@ -1821,30 +2099,54 @@ fn resolve_process_instances(
             through: Some(interval.end),
             process_id: None,
             algorithm_version: None,
-            limit: REPLAY_ROW_LIMIT,
+            limit: row_limit,
         })
     });
+    if cancellation_requested(cancellation) {
+        notes.push("在查询生命周期行期间，进程实例解析已被取消。".to_owned());
+        downgrade_process_attribution_coverage(
+            coverage,
+            " 进程实例关联已取消，因此进程归属不完整。",
+        );
+        clear_host_process_instance_ids(observations);
+        return;
+    }
     let instances = match instances {
         Ok(instances) => instances,
         Err(error) => {
-            notes.push(format!(
-                "Process-instance correlation query failed; PIDs remain unjoined: {error}"
-            ));
-            if let Some(process_coverage) = coverage
-                .iter_mut()
-                .find(|item| item.source == RuleDataSource::ProcessEvents)
-            {
-                if process_coverage.state == DiagnosticSourceState::Available {
-                    process_coverage.state = DiagnosticSourceState::Partial;
-                }
-                process_coverage.explanation.push_str(
-                    " Process-instance correlation could not be queried, so process ownership is incomplete.",
-                );
-            }
+            notes.push(format!("进程实例关联查询失败；PID 仍保持未关联：{error}"));
+            downgrade_process_attribution_coverage(
+                coverage,
+                " 无法查询进程实例关联，因此进程归属不完整。",
+            );
+            clear_host_process_instance_ids(observations);
             return;
         }
     };
-    let process_query_limited = instances.len() == REPLAY_ROW_LIMIT;
+    if instances.is_empty() {
+        let has_process_observations = observations.iter().any(|observation| {
+            matches!(
+                &observation.kind,
+                ObservationKind::Event {
+                    process_id: Some(_),
+                    ..
+                } | ObservationKind::Metric {
+                    process_id: Some(_),
+                    ..
+                }
+            )
+        });
+        if has_process_observations {
+            notes.push("此会话没有可用的进程实例生命周期行；进程归属仍未解析。".to_owned());
+            downgrade_process_attribution_coverage(
+                coverage,
+                " 没有可用的进程实例生命周期行，因此进程归属未解析。",
+            );
+        }
+        clear_host_process_instance_ids(observations);
+        return;
+    }
+    let process_query_limited = instances.len() == row_limit;
     let mut instances_by_pid: std::collections::BTreeMap<u32, ProcessInstanceIntervals<'_>> =
         std::collections::BTreeMap::new();
     for instance in &instances {
@@ -1905,12 +2207,17 @@ fn resolve_process_instances(
                 }
             }
         }
-        let process_instance_id = if let [instance] = matches.as_slice() {
+        if matches.len() > 1 {
+            ambiguous = ambiguous.saturating_add(1);
+        }
+        // When the lifecycle page was truncated we cannot know whether an
+        // omitted instance also covers this PID/time, so even a single visible
+        // match stays unknown.
+        let process_instance_id = if process_query_limited {
+            None
+        } else if let [instance] = matches.as_slice() {
             Some(instance.id.to_string())
         } else {
-            if matches.len() > 1 {
-                ambiguous = ambiguous.saturating_add(1);
-            }
             None
         };
         match &mut observation.kind {
@@ -1922,42 +2229,55 @@ fn resolve_process_instances(
                 process_instance_id: resolved,
                 ..
             } => {
-                if process_instance_id.is_some() {
-                    *resolved = process_instance_id;
-                }
+                // Only a unique P7 lifecycle match may populate this field;
+                // ambiguous or unresolved observations stay unknown.
+                *resolved = process_instance_id;
             }
         }
     }
     if process_query_limited || ambiguous > 0 {
-        if let Some(process_coverage) = coverage
-            .iter_mut()
-            .find(|item| item.source == RuleDataSource::ProcessEvents)
-        {
-            process_coverage.state = DiagnosticSourceState::Partial;
-            process_coverage.query_limit_reached |= process_query_limited;
-            process_coverage.explanation.push_str(&format!(
-                " Process-instance correlation considered {} lifecycle rows and left {ambiguous} PID/time matches ambiguous.",
-                instances.len()
-            ));
-        }
         if process_query_limited {
             notes.push(format!(
-                "Process-instance correlation reached its {REPLAY_ROW_LIMIT}-row limit."
+                "进程实例关联达到 {row_limit} 行上限；PID/时间匹配已保持未关联。"
             ));
         }
         if ambiguous > 0 {
             notes.push(format!(
-                "{ambiguous} observation(s) matched multiple process instances and were left unassociated."
+                "{ambiguous} 个观测匹配了多个进程实例，已保持未关联。"
             ));
         }
+        if let Some(process_coverage) = coverage
+            .iter_mut()
+            .find(|item| item.source == RuleDataSource::ProcessEvents)
+            && matches!(
+                process_coverage.state,
+                DiagnosticSourceState::Available | DiagnosticSourceState::Partial
+            )
+        {
+            process_coverage.query_limit_reached |= process_query_limited;
+        }
+        downgrade_process_attribution_coverage(
+            coverage,
+            &format!(
+                " 进程实例关联检查了 {} 条生命周期行，并将 {ambiguous} 个 PID/时间匹配保持为不明确{}。",
+                instances.len(),
+                if process_query_limited {
+                    "（生命周期查询被截断）"
+                } else {
+                    ""
+                }
+            ),
+        );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_remaining_sources(
     shared: &SharedStorage,
     monitor_run_id: Option<i64>,
     requested_sources: &[RuleDataSource],
     interval: &tracelens_analysis::TimeRange,
+    cancellation: Option<&Arc<AtomicBool>>,
     mut observations: Vec<RuleObservation>,
     mut coverage: Vec<DiagnosticSourceCoverage>,
     mut notes: Vec<String>,
@@ -1966,9 +2286,13 @@ fn load_remaining_sources(
     Vec<DiagnosticSourceCoverage>,
     Vec<String>,
 ) {
+    if cancellation_requested(cancellation) {
+        notes.push("在加载指标之前，观测加载已被取消。".to_owned());
+        return (observations, coverage, notes);
+    }
     if requested_sources.contains(&RuleDataSource::SystemMetrics) {
         if let Some(run_id) = monitor_run_id {
-            match query(shared, |service| {
+            match query_cancellable(shared, cancellation, |service| {
                 service.query_metrics(MetricQuery {
                     run_id,
                     after: None,
@@ -1982,6 +2306,10 @@ fn load_remaining_sources(
                 })
             }) {
                 Ok(rows) => {
+                    if cancellation_requested(cancellation) {
+                        notes.push("在加载指标期间，观测加载已被取消。".to_owned());
+                        return (observations, coverage, notes);
+                    }
                     let limit_reached = rows.len() == REPLAY_ROW_LIMIT;
                     let unavailable = rows
                         .iter()
@@ -2008,18 +2336,23 @@ fn load_remaining_sources(
                                         .sample
                                         .process_instance_id
                                         .map(|id| id.process_id),
-                                    process_instance_id: row
-                                        .sample
-                                        .process_instance_id
-                                        .as_ref()
-                                        .map(|id| format!("{id:?}")),
+                                    // The metric collector identity is not a P7
+                                    // lifecycle id. Resolution attaches one only
+                                    // for a unique lifecycle match.
+                                    process_instance_id: None,
                                 },
                             });
                         }
                     }
-                    let dropped_samples = query(shared, |service| service.get_monitor_run(run_id))
-                        .ok()
-                        .map_or(0, |run| run.dropped_samples);
+                    let dropped_samples = query_cancellable(shared, cancellation, |service| {
+                        service.get_monitor_run(run_id)
+                    })
+                    .ok()
+                    .map_or(0, |run| run.dropped_samples);
+                    if cancellation_requested(cancellation) {
+                        notes.push("在加载指标期间，观测加载已被取消。".to_owned());
+                        return (observations, coverage, notes);
+                    }
                     coverage.push(metric_source_coverage(
                         rows.len(),
                         unavailable,
@@ -2028,16 +2361,42 @@ fn load_remaining_sources(
                     ));
                 }
                 Err(error) => {
-                    notes.push(format!("metric query failed: {error}"));
+                    if cancellation_requested(cancellation) {
+                        notes.push("在加载指标期间，观测加载已被取消。".to_owned());
+                        return (observations, coverage, notes);
+                    }
+                    notes.push(format!("指标查询失败：{error}"));
                     coverage.push(unavailable_coverage(RuleDataSource::SystemMetrics));
                 }
             }
         } else {
             coverage.push(unavailable_coverage(RuleDataSource::SystemMetrics));
-            notes.push("Metric collection did not start for this task.".to_owned());
+            notes.push("此任务未启动指标采集。".to_owned());
         }
     }
     (observations, coverage, notes)
+}
+
+fn session_loss_total(session: &tracelens_storage::StoredSession) -> u64 {
+    session.etw_events_lost
+        + session.etw_log_buffers_lost
+        + session.etw_realtime_buffers_lost
+        + session.collector_queue_drops
+        + session.storage_queue_drops
+        + session.decode_errors
+        + session.callback_panics
+}
+
+fn network_statistics_loss(statistics: &tracelens_storage::NetworkCollectionStatistics) -> u64 {
+    statistics.etw_events_lost
+        + statistics.etw_log_buffers_lost
+        + statistics.etw_realtime_buffers_lost
+        + statistics.queue_dropped_events
+        + statistics.consumer_disconnected_drops
+        + statistics.decode_errors
+        + statistics.callback_panics
+        + statistics.storage_queue_drops
+        + statistics.storage_write_failed_events
 }
 
 fn network_event_name(kind: NetworkEventKind) -> &'static str {
@@ -2058,13 +2417,13 @@ fn network_event_name(kind: NetworkEventKind) -> &'static str {
 
 fn evidence_label(reference: &RootEvidenceReference) -> &'static str {
     match reference {
-        RootEvidenceReference::StoredEvent { .. } => "process event",
-        RootEvidenceReference::StoredMetric { .. } => "metric",
-        RootEvidenceReference::StoredFileActivity { .. } => "file activity",
-        RootEvidenceReference::StoredNetworkEvent { .. } => "network event",
-        RootEvidenceReference::ProcessInstance { .. } => "process instance",
-        RootEvidenceReference::Relation { .. } => "relation",
-        RootEvidenceReference::RuleExecution { .. } => "rule",
+        RootEvidenceReference::StoredEvent { .. } => "进程事件",
+        RootEvidenceReference::StoredMetric { .. } => "指标",
+        RootEvidenceReference::StoredFileActivity { .. } => "文件活动",
+        RootEvidenceReference::StoredNetworkEvent { .. } => "网络事件",
+        RootEvidenceReference::ProcessInstance { .. } => "进程实例",
+        RootEvidenceReference::Relation { .. } => "关联关系",
+        RootEvidenceReference::RuleExecution { .. } => "规则",
     }
 }
 
@@ -2176,6 +2535,10 @@ fn normalized_metric_name(metric: tracelens_metrics::MetricType) -> &'static str
     }
 }
 
+fn yes_no(value: bool) -> &'static str {
+    if value { "是" } else { "否" }
+}
+
 fn source_coverage(
     source: RuleDataSource,
     rows: usize,
@@ -2193,7 +2556,8 @@ fn source_coverage(
             DiagnosticSourceState::Available
         },
         explanation: format!(
-            "Loaded {rows} stored records. Reported losses: {loss}. Query limit reached: {limited}."
+            "已加载 {rows} 条存储记录。报告丢失：{loss}。是否达到查询上限：{}。",
+            yes_no(limited)
         ),
     }
 }
@@ -2217,7 +2581,7 @@ fn metric_source_coverage(
             DiagnosticSourceState::Available
         },
         explanation: format!(
-            "Loaded {rows} real SQLite metric samples. {unavailable} rows reported a non-available collection status. {dropped_samples} samples were dropped by ingestion. Query limit is {REPLAY_ROW_LIMIT}."
+            "已加载 {rows} 条真实 SQLite 指标样本。其中 {unavailable} 行的采集状态为非可用。摄入过程丢弃了 {dropped_samples} 个样本。查询上限为 {REPLAY_ROW_LIMIT}。"
         ),
     }
 }
@@ -2229,7 +2593,7 @@ fn unavailable_coverage(source: RuleDataSource) -> DiagnosticSourceCoverage {
         query_limit_reached: false,
         losses_reported: 0,
         state: DiagnosticSourceState::Unavailable,
-        explanation: "The source could not be loaded for this task.".to_owned(),
+        explanation: "此任务无法加载该数据源。".to_owned(),
     }
 }
 
@@ -2285,14 +2649,53 @@ fn call_storage<T>(
     guard
         .as_ref()
         .map(operation)
-        .ok_or_else(|| "local storage is unavailable".to_owned())
+        .ok_or_else(|| "本地存储不可用".to_owned())
 }
 
 fn await_storage<T>(receiver: Receiver<Result<T, StorageError>>) -> Result<T, String> {
     receiver
         .recv()
-        .map_err(|error| format!("storage worker stopped: {error}"))
+        .map_err(|error| format!("存储工作线程已停止：{error}"))
         .and_then(|result| result.map_err(|error| error.to_string()))
+}
+
+fn cancellation_requested(cancellation: Option<&Arc<AtomicBool>>) -> bool {
+    cancellation.is_some_and(|token| token.load(Ordering::Acquire))
+}
+
+/// Await a storage reply while observing cooperative cancellation. Without a
+/// token this behaves exactly like [`await_storage`].
+fn await_storage_cancellable<T>(
+    receiver: Receiver<Result<T, StorageError>>,
+    cancellation: Option<&Arc<AtomicBool>>,
+) -> Result<T, String> {
+    let Some(token) = cancellation else {
+        return await_storage(receiver);
+    };
+    loop {
+        if token.load(Ordering::Acquire) {
+            return Err("已取消等待存储".to_owned());
+        }
+        match receiver.recv_timeout(OBSERVATION_WAIT_SLICE) {
+            Ok(result) => return result.map_err(|error| error.to_string()),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("存储工作线程在回复前已停止".to_owned());
+            }
+        }
+    }
+}
+
+fn query_cancellable<T>(
+    shared: &SharedStorage,
+    cancellation: Option<&Arc<AtomicBool>>,
+    operation: impl FnOnce(&StorageService) -> Result<Receiver<Result<T, StorageError>>, StorageError>,
+) -> Result<T, String> {
+    if cancellation_requested(cancellation) {
+        return Err("已取消等待存储".to_owned());
+    }
+    let receiver = call_storage(shared, operation)?.map_err(|error| error.to_string())?;
+    await_storage_cancellable(receiver, cancellation)
 }
 
 fn create_metric_source() -> Result<Box<dyn MetricSource>, String> {
@@ -2305,7 +2708,7 @@ fn create_metric_source() -> Result<Box<dyn MetricSource>, String> {
     }
     #[cfg(not(windows))]
     {
-        Err("real Windows system metrics are only available on Windows".to_owned())
+        Err("真实 Windows 系统指标仅在 Windows 上可用".to_owned())
     }
 }
 
@@ -2313,21 +2716,20 @@ fn collection_preflight() -> Result<String, String> {
     #[cfg(windows)]
     {
         let elevated = tracelens_platform_windows::current_process_token_is_elevated()
-            .map_err(|error| format!("Query current Windows token permissions: {error}"))?;
+            .map_err(|error| format!("查询当前 Windows 令牌权限失败：{error}"))?;
         Ok(format!(
-            "Windows metric and ETW adapters are installed in this build. Current token elevated · {elevated}. This token check is advisory. Individual providers can still be unavailable or reject startup. Partial collection is reported in source coverage."
+            "此版本已安装 Windows 指标与 ETW 适配器。当前令牌提升状态：{}。此令牌检查仅供参考。个别提供程序仍可能不可用或拒绝启动。部分采集会在数据源覆盖中报告。",
+            yes_no(elevated)
         ))
     }
     #[cfg(not(windows))]
     {
-        Err(
-            "Live diagnostics require Windows. Historical rule replay remains available."
-                .to_owned(),
-        )
+        Err("实时诊断需要 Windows。历史规则重放仍然可用。".to_owned())
     }
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
@@ -2400,6 +2802,74 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn start_test_service(directory: &DiagnosticTestDirectory, name: &str) -> SharedStorage {
+        let service = StorageService::start(StorageServiceOptions::new(
+            directory.0.join(format!("{name}.sqlite3")),
+            directory.0.join("etl"),
+        ))
+        .expect("start diagnostic test storage");
+        Arc::new(std::sync::Mutex::new(Some(service)))
+    }
+
+    fn stop_test_service(shared: &SharedStorage) {
+        if let Some(service) = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            service
+                .shutdown()
+                .expect("shutdown diagnostic test storage");
+        }
+    }
+
+    fn create_process_fixture_session(
+        shared: &SharedStorage,
+        start: SystemTime,
+        events: &[(u64, ProcessAction, u32)],
+    ) -> i64 {
+        let session = call_storage(shared, |service| {
+            service.create_session("P15 lifecycle fixture session")
+        })
+        .unwrap()
+        .unwrap()
+        .recv()
+        .unwrap()
+        .unwrap();
+        for (offset_seconds, action, process_id) in events {
+            call_storage(shared, |service| {
+                service.try_submit(
+                    session.session_id,
+                    TraceEvent {
+                        timestamp: start + Duration::from_secs(*offset_seconds),
+                        kind: TraceEventKind::Process(ProcessEvent {
+                            action: *action,
+                            process_id: *process_id,
+                            parent_process_id: None,
+                            image_name: Some("P15_FIXTURE.exe".to_owned()),
+                            command_line: None,
+                        }),
+                    },
+                )
+            })
+            .unwrap()
+            .unwrap();
+        }
+        call_storage(shared, |service| {
+            service.finish_session(
+                session.session_id,
+                SessionState::Completed,
+                SessionStatistics::default(),
+            )
+        })
+        .unwrap()
+        .unwrap()
+        .recv()
+        .unwrap()
+        .unwrap();
+        session.session_id
     }
 
     fn builtin_rule(rule_id: &str) -> RuleDefinition {
@@ -2638,9 +3108,11 @@ mod tests {
             assert_eq!(coverage.query_limit_reached, limited);
             assert_eq!(coverage.losses_reported, dropped);
             assert_eq!(coverage.state, state);
-            assert!(coverage.explanation.contains(&format!(
-                "{unavailable} rows reported a non-available collection status"
-            )));
+            assert!(
+                coverage
+                    .explanation
+                    .contains(&format!("{unavailable} 行的采集状态为非可用"))
+            );
         }
     }
 
@@ -2870,7 +3342,7 @@ mod tests {
             report
                 .notes
                 .iter()
-                .any(|note| note.contains("No collection was started"))
+                .any(|note| note.contains("未启动任何采集"))
         );
         let cpu = report
             .executions
@@ -2893,6 +3365,7 @@ mod tests {
                 RuleDataSource::NetworkEvents,
             ],
             &report.interval,
+            None,
         );
         let process_observation = observations
             .iter()
@@ -2980,6 +3453,415 @@ mod tests {
     }
 
     #[test]
+    fn p15_analysis_derives_p7_lifecycle_rows_before_resolving_process_instances() {
+        let directory = DiagnosticTestDirectory::new();
+        let shared = start_test_service(&directory, "P15_AUTO_LIFECYCLE");
+        let window_start = SystemTime::now();
+        let session_id = create_process_fixture_session(
+            &shared,
+            window_start,
+            &[
+                (1, ProcessAction::Started, 31415),
+                (5, ProcessAction::Exited, 31415),
+            ],
+        );
+        let interval = tracelens_analysis::TimeRange {
+            start: window_start,
+            end: window_start + Duration::from_secs(10),
+        };
+        // Deliberately do not call analyze_process_session: the P15 load path
+        // must derive and persist P7 lifecycle rows for the live session.
+        let (observations, coverage, notes) = load_observations(
+            &shared,
+            Some(session_id),
+            None,
+            &[RuleDataSource::ProcessEvents],
+            &interval,
+            None,
+        );
+        let lifecycle_rows = query(&shared, |service| {
+            service.query_process_instances(ProcessInstanceQuery {
+                session_id,
+                after: None,
+                from: None,
+                through: None,
+                process_id: None,
+                algorithm_version: None,
+                limit: 10,
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            lifecycle_rows.len(),
+            1,
+            "P15 analysis must persist P7 lifecycle rows for the session"
+        );
+        let resolved = observations
+            .iter()
+            .filter_map(|observation| match &observation.kind {
+                ObservationKind::Event {
+                    process_id: Some(31415),
+                    process_instance_id,
+                    ..
+                } => Some(process_instance_id.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(!resolved.is_empty());
+        let expected_instance_id = lifecycle_rows[0].id.to_string();
+        assert!(
+            resolved
+                .iter()
+                .all(|instance_id| instance_id.as_deref() == Some(expected_instance_id.as_str())),
+            "unique PID/time matches must resolve to the persisted lifecycle id: {notes:?}"
+        );
+        let process_coverage = coverage
+            .iter()
+            .find(|item| item.source == RuleDataSource::ProcessEvents)
+            .unwrap();
+        assert_eq!(process_coverage.state, DiagnosticSourceState::Available);
+        stop_test_service(&shared);
+    }
+
+    #[test]
+    fn ambiguous_pid_lifecycle_and_host_metric_identity_stay_unknown() {
+        let directory = DiagnosticTestDirectory::new();
+        let shared = start_test_service(&directory, "P15_AMBIGUOUS_LIFECYCLE");
+        let window_start = SystemTime::now();
+        // Two starts for the same PID without an observed exit produce two open
+        // overlapping lifecycle intervals.
+        let session_id = create_process_fixture_session(
+            &shared,
+            window_start,
+            &[
+                (1, ProcessAction::Started, 5150),
+                (2, ProcessAction::Started, 5150),
+            ],
+        );
+        let monitor = call_storage(&shared, |service| {
+            service.create_monitor_run("P15 ambiguous metric fixture")
+        })
+        .unwrap()
+        .unwrap()
+        .recv()
+        .unwrap()
+        .unwrap();
+        call_storage(&shared, |service| {
+            service.try_submit_metrics(
+                monitor.run_id,
+                vec![tracelens_metrics::MetricSample::available(
+                    window_start + Duration::from_secs(3),
+                    MetricType::ProcessCpuUtilizationPercent,
+                    50.0,
+                    "P15 ambiguous fixture",
+                    Some("fixture-process".to_owned()),
+                    Some(tracelens_metrics::ProcessInstanceId {
+                        process_id: 5150,
+                        creation_time_100ns: 1,
+                    }),
+                )],
+            )
+        })
+        .unwrap()
+        .unwrap();
+        call_storage(&shared, |service| {
+            service.finish_monitor_run(monitor.run_id, MonitorRunState::Completed, None)
+        })
+        .unwrap()
+        .unwrap()
+        .recv()
+        .unwrap()
+        .unwrap();
+        let interval = tracelens_analysis::TimeRange {
+            start: window_start,
+            end: window_start + Duration::from_secs(10),
+        };
+        let (observations, coverage, notes) = load_observations(
+            &shared,
+            Some(session_id),
+            Some(monitor.run_id),
+            &[RuleDataSource::ProcessEvents, RuleDataSource::SystemMetrics],
+            &interval,
+            None,
+        );
+        let second_start = observations
+            .iter()
+            .find(|observation| {
+                observation.timestamp == window_start + Duration::from_secs(2)
+                    && matches!(
+                        &observation.kind,
+                        ObservationKind::Event {
+                            process_id: Some(5150),
+                            ..
+                        }
+                    )
+            })
+            .unwrap();
+        assert!(
+            matches!(
+                &second_start.kind,
+                ObservationKind::Event {
+                    process_instance_id: None,
+                    ..
+                }
+            ),
+            "an ambiguous PID/time observation must remain unknown"
+        );
+        let metric = observations
+            .iter()
+            .find(|observation| {
+                matches!(
+                    &observation.kind,
+                    ObservationKind::Metric {
+                        metric_type,
+                        process_id: Some(5150),
+                        ..
+                    } if metric_type == "process_cpu_utilization_percent"
+                )
+            })
+            .unwrap();
+        assert!(
+            matches!(
+                &metric.kind,
+                ObservationKind::Metric {
+                    process_instance_id: None,
+                    ..
+                }
+            ),
+            "the metric collector debug identity must not survive no/ambiguous lifecycle resolution"
+        );
+        assert!(notes.iter().any(|note| note.contains("匹配了多个进程实例")));
+        let process_coverage = coverage
+            .iter()
+            .find(|item| item.source == RuleDataSource::ProcessEvents)
+            .unwrap();
+        assert_eq!(process_coverage.state, DiagnosticSourceState::Partial);
+        stop_test_service(&shared);
+    }
+
+    #[test]
+    fn truncated_lifecycle_query_leaves_even_unique_matches_unknown() {
+        let directory = DiagnosticTestDirectory::new();
+        let shared = start_test_service(&directory, "P15_TRUNCATED_LIFECYCLE");
+        let window_start = SystemTime::now();
+        // Three distinct PID instances with non-overlapping start times.
+        let session_id = create_process_fixture_session(
+            &shared,
+            window_start,
+            &[
+                (1, ProcessAction::Started, 1001),
+                (2, ProcessAction::Started, 1002),
+                (3, ProcessAction::Started, 1003),
+                (11, ProcessAction::Exited, 1001),
+                (12, ProcessAction::Exited, 1002),
+                (13, ProcessAction::Exited, 1003),
+            ],
+        );
+        let interval = tracelens_analysis::TimeRange {
+            start: window_start,
+            end: window_start + Duration::from_secs(20),
+        };
+        query(&shared, |service| {
+            service.analyze_process_session(session_id, Arc::new(AtomicBool::new(false)))
+        })
+        .unwrap();
+        let observations_for = |instance: Option<String>| {
+            vec![RuleObservation {
+                timestamp: window_start + Duration::from_secs(1),
+                source: RuleDataSource::ProcessEvents,
+                evidence: EvidenceReference::StoredEvent {
+                    session_id,
+                    event_id: 1,
+                },
+                kind: ObservationKind::Event {
+                    event_type: "process.start".to_owned(),
+                    provider: Some("NT Kernel Process".to_owned()),
+                    process_id: Some(1001),
+                    process_instance_id: instance,
+                },
+            }]
+        };
+
+        // Without truncation the unique PID/time match resolves.
+        let mut complete = observations_for(None);
+        let mut coverage = vec![source_coverage(RuleDataSource::ProcessEvents, 1, false, 0)];
+        let mut notes = Vec::new();
+        resolve_process_instances_bounded(
+            &shared,
+            session_id,
+            &interval,
+            4,
+            None,
+            &mut complete,
+            &mut coverage,
+            &mut notes,
+        );
+        assert!(matches!(
+            &complete[0].kind,
+            ObservationKind::Event {
+                process_instance_id: Some(_),
+                ..
+            }
+        ));
+        assert!(notes.is_empty());
+
+        // With a two-row lifecycle page the same match must stay unknown.
+        let mut truncated = observations_for(None);
+        let mut coverage = vec![source_coverage(RuleDataSource::ProcessEvents, 1, false, 0)];
+        let mut notes = Vec::new();
+        resolve_process_instances_bounded(
+            &shared,
+            session_id,
+            &interval,
+            2,
+            None,
+            &mut truncated,
+            &mut coverage,
+            &mut notes,
+        );
+        assert!(
+            matches!(
+                &truncated[0].kind,
+                ObservationKind::Event {
+                    process_instance_id: None,
+                    ..
+                }
+            ),
+            "a truncated lifecycle page cannot prove a unique process instance"
+        );
+        assert_eq!(coverage[0].state, DiagnosticSourceState::Partial);
+        assert!(coverage[0].query_limit_reached);
+        assert!(notes.iter().any(|note| note.contains("达到 2 行上限")));
+        stop_test_service(&shared);
+    }
+
+    #[test]
+    fn network_coverage_reports_persisted_network_losses_and_startup_errors() {
+        let directory = DiagnosticTestDirectory::new();
+        let shared = start_test_service(&directory, "P15_NETWORK_LOSS");
+        let window_start = SystemTime::now();
+        let session = call_storage(&shared, |service| {
+            service.create_session("P15 network loss fixture")
+        })
+        .unwrap()
+        .unwrap()
+        .recv()
+        .unwrap()
+        .unwrap();
+        let mut statistics = tracelens_storage::NetworkCollectionStatistics::default();
+        statistics.etw_events_lost = 2;
+        statistics.queue_dropped_events = 3;
+        statistics.storage_write_failed_events = 5;
+        statistics.last_decode_error = Some("network ETW provider failed to start".to_owned());
+        query(&shared, |service| {
+            service.record_network_collection_statistics(session.session_id, statistics)
+        })
+        .unwrap();
+        call_storage(&shared, |service| {
+            service.finish_session(
+                session.session_id,
+                SessionState::Completed,
+                SessionStatistics::default(),
+            )
+        })
+        .unwrap()
+        .unwrap()
+        .recv()
+        .unwrap()
+        .unwrap();
+        let interval = tracelens_analysis::TimeRange {
+            start: window_start,
+            end: window_start + Duration::from_secs(10),
+        };
+        let (_, coverage, _) = load_observations(
+            &shared,
+            Some(session.session_id),
+            None,
+            &[RuleDataSource::ProcessEvents, RuleDataSource::NetworkEvents],
+            &interval,
+            None,
+        );
+        let network = coverage
+            .iter()
+            .find(|item| item.source == RuleDataSource::NetworkEvents)
+            .unwrap();
+        assert_eq!(network.losses_reported, 10);
+        assert_eq!(network.state, DiagnosticSourceState::Partial);
+        assert!(network.explanation.contains("持久化的按会话网络统计"));
+        assert!(network.explanation.contains("failed to start"));
+        stop_test_service(&shared);
+    }
+
+    #[test]
+    fn file_events_coverage_reports_combined_session_losses() {
+        let directory = DiagnosticTestDirectory::new();
+        let shared = start_test_service(&directory, "P15_FILE_LOSS");
+        let window_start = SystemTime::now();
+        let session = call_storage(&shared, |service| {
+            service.create_session("P15 file loss fixture")
+        })
+        .unwrap()
+        .unwrap()
+        .recv()
+        .unwrap()
+        .unwrap();
+        call_storage(&shared, |service| {
+            service.finish_session(
+                session.session_id,
+                SessionState::Completed,
+                SessionStatistics {
+                    etw_events_lost: 4,
+                    ..SessionStatistics::default()
+                },
+            )
+        })
+        .unwrap()
+        .unwrap()
+        .recv()
+        .unwrap()
+        .unwrap();
+        let interval = tracelens_analysis::TimeRange {
+            start: window_start,
+            end: window_start + Duration::from_secs(10),
+        };
+        let (_, coverage, _) = load_observations(
+            &shared,
+            Some(session.session_id),
+            None,
+            &[RuleDataSource::ProcessEvents, RuleDataSource::FileEvents],
+            &interval,
+            None,
+        );
+        let file = coverage
+            .iter()
+            .find(|item| item.source == RuleDataSource::FileEvents)
+            .unwrap();
+        assert_eq!(file.losses_reported, 4);
+        assert_eq!(file.state, DiagnosticSourceState::Partial);
+        assert!(file.explanation.contains("Process/FileIo 会话级合并"));
+        stop_test_service(&shared);
+    }
+
+    #[test]
+    fn one_consent_confirmation_creates_exactly_one_durable_task() {
+        let directory = DiagnosticTestDirectory::new();
+        let shared = start_test_service(&directory, "P15_CONSENT_TASK");
+        let mut center = DiagnosticsCenter::new(Arc::clone(&shared));
+        let scenario = scenario("cpu-anomaly").unwrap();
+        center.begin_task(scenario);
+        let tasks = query(&shared, |service| service.list_diagnostic_tasks(None, 10)).unwrap();
+        assert_eq!(
+            tasks.len(),
+            1,
+            "a single consent confirmation must create one pending task"
+        );
+        assert_eq!(tasks[0].state, DiagnosticTaskState::Pending);
+        assert_eq!(tasks[0].scenario_id, "cpu-anomaly");
+        drop(center);
+        stop_test_service(&shared);
+    }
+
+    #[test]
     fn all_templates_resolve_to_known_scenarios() {
         for item in BUILTIN_SCENARIOS {
             assert_eq!(
@@ -2987,5 +3869,126 @@ mod tests {
                 Some(item.name)
             );
         }
+    }
+
+    #[test]
+    fn await_storage_cancellable_stops_waiting_when_token_is_set() {
+        let token = Arc::new(AtomicBool::new(false));
+        let setter = Arc::clone(&token);
+        let canceller = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            setter.store(true, Ordering::Release);
+        });
+        let (_sender, receiver) = mpsc::sync_channel::<Result<u8, StorageError>>(1);
+        let started = std::time::Instant::now();
+        let error = await_storage_cancellable(receiver, Some(&token)).unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "a cancelled wait must not block on an unresolved storage reply"
+        );
+        assert!(error.contains("取消"), "unexpected error: {error}");
+        canceller.join().unwrap();
+    }
+
+    #[test]
+    fn cancelled_p15_load_and_lifecycle_derivation_do_not_start_storage_analysis() {
+        let directory = DiagnosticTestDirectory::new();
+        let shared = start_test_service(&directory, "P15_CANCELLED_LIFECYCLE");
+        let window_start = SystemTime::now();
+        let session_id = create_process_fixture_session(
+            &shared,
+            window_start,
+            &[
+                (1, ProcessAction::Started, 27182),
+                (5, ProcessAction::Exited, 27182),
+            ],
+        );
+        let interval = tracelens_analysis::TimeRange {
+            start: window_start,
+            end: window_start + Duration::from_secs(10),
+        };
+        let cancellation = Arc::new(AtomicBool::new(true));
+
+        let (observations, coverage, notes) = load_observations(
+            &shared,
+            Some(session_id),
+            None,
+            &[RuleDataSource::ProcessEvents, RuleDataSource::FileEvents],
+            &interval,
+            Some(&cancellation),
+        );
+        assert!(observations.is_empty());
+        assert!(coverage.is_empty());
+        assert!(notes.iter().any(|note| note.contains("取消")));
+
+        let lifecycle_rows = |shared: &SharedStorage| {
+            query(shared, |service| {
+                service.query_process_instances(ProcessInstanceQuery {
+                    session_id,
+                    after: None,
+                    from: None,
+                    through: None,
+                    process_id: None,
+                    algorithm_version: None,
+                    limit: 10,
+                })
+            })
+            .unwrap()
+        };
+        assert!(
+            lifecycle_rows(&shared).is_empty(),
+            "cancelled task loading must not run and persist P7 lifecycle derivation"
+        );
+
+        let mut coverage = vec![source_coverage(RuleDataSource::ProcessEvents, 2, false, 0)];
+        let mut notes = Vec::new();
+        let cancelled = ensure_process_analysis(
+            &shared,
+            session_id,
+            &mut coverage,
+            &mut notes,
+            Some(&cancellation),
+        );
+        assert!(cancelled);
+        assert_eq!(coverage[0].state, DiagnosticSourceState::Partial);
+        assert!(notes.iter().any(|note| note.contains("取消")));
+        assert!(
+            lifecycle_rows(&shared).is_empty(),
+            "ensure_process_analysis must honor the task cancellation token instead of starting a fresh uncancellable scan"
+        );
+        stop_test_service(&shared);
+    }
+
+    #[test]
+    fn diagnostics_drop_signals_and_joins_cancelled_root_analysis_worker() {
+        let directory = DiagnosticTestDirectory::new();
+        let shared = start_test_service(&directory, "P15_ROOT_CANCEL");
+        let cancellation = Arc::new(AtomicBool::new(false));
+        let observed_cancellation = Arc::clone(&cancellation);
+        let finished = Arc::new(AtomicBool::new(false));
+        let observed_finished = Arc::clone(&finished);
+        let (sender, reply) = mpsc::sync_channel(1);
+        let handle = thread::spawn(move || {
+            while !observed_cancellation.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            observed_finished.store(true, Ordering::Release);
+            let _ = sender.send(Err("根因分析已取消".to_owned()));
+        });
+        let mut center = DiagnosticsCenter::new(Arc::clone(&shared));
+        center.root_analysis_worker = Some(RootAnalysisWorker {
+            task_id: 7,
+            cancellation,
+            reply,
+            handle,
+        });
+        let started = std::time::Instant::now();
+        drop(center);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "drop must not block on a cancelled root-analysis worker"
+        );
+        assert!(finished.load(Ordering::Acquire));
+        stop_test_service(&shared);
     }
 }

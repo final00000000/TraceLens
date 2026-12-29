@@ -1,64 +1,52 @@
-# TraceLens UI Information Architecture
+# TraceLens UI 信息架构
 
-## Navigation map
+## 导航地图
 
-### Overview
+### 概览
 
-- Dashboard
-- System Monitor
+- 仪表盘
+- 系统监控
 
-### Explore
+### 探索
 
-- Timeline
-- Event Explorer
-- Process Explorer
-- File System
-- Network Lab
-- Sessions
+- 时间线
+- 事件浏览器
+- 进程浏览器
+- 文件系统
+- 网络实验台
+- 会话
 
-### Diagnostics
+### 诊断
 
-- Diagnostics
-- Performance Lab
-- Advanced Profiler
-- Advanced Analysis
+- 诊断
+- 性能实验室
+- 高级剖析器
+- 高级分析
 
-### Automation
+### 自动化
 
-- Plugin Manager
+- 插件管理器
 
-### Intelligence
+### 智能
 
-- AI Assistant
-- Knowledge Base
+- AI 助手
+- 知识库
 
-### System
+### 系统
 
-- Data Sources
-- Settings
+- 数据源
+- 设置
 
-## Workspace behavior
+## 工作区行为
 
-The left navigation is grouped but preserves all existing pages. The header keeps
-live capture status and the main content area shows a bounded Recent row. Recent
-pages are de-duplicated and limited to five entries. `Ctrl+K` opens a searchable
-command palette for direct page navigation.
+左侧导航采用分组但保留全部 17 个既有页面。顶部保持实时采集状态，主内容区显示有界 Recent 行；最近页面去重并限制为五项。`Ctrl+K` 打开可搜索的命令面板，直接跳转页面。
 
-Theme mode, accent color, current page, and recent page order are stored in the
-eframe application storage. Collection data, event history, and credentials are
-not stored by this preference layer.
+主题模式、强调色、当前页面与最近页面顺序通过 eframe 应用存储持久化。该偏好层不存储采集数据、历史事件与凭据。
 
-## Data boundaries
+## 数据边界
 
-Page transitions may schedule existing asynchronous queries for the destination
-page. They do not synchronously query SQLite or start a second collector. Event,
-session, file, network, metric, and profiler views retain their existing bounded
-pages and time-window filters. The global navigation controls do not claim to be
-filters over every data source unless the destination page implements that
-filter.
+页面切换可为目标页调度既有异步查询，不会同步查询 SQLite 或启动第二个采集器。事件、会话、文件、网络、指标与剖析视图保留各自的有界分页与时间窗口筛选。全局导航控件不宣称是对所有数据源的过滤器，除非目标页面实现了该过滤。
 
-## Future extension point
+## 当前扩展边界
 
-The workspace model can later host saved query tabs or side-by-side sessions.
-P19 keeps a reliable single-workspace and recent-page model because the current
-egui shell does not need a complex native multi-window abstraction.
+P19 保持可靠的单一工作区与最近页面模型；egui 壳层暂不引入复杂多窗口抽象。知识库、插件管理与高级剖析器已接入各自持久化/存储接口；高级剖析器的调用树与火焰图仍等待真实 StackWalk 帧顺序验证后再启用。旧版 Diagnostics 中的 WASM 插件测试入口已移除，由插件管理器统一提供显式 JSON 输入与规则/解析器执行入口。

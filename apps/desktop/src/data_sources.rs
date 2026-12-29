@@ -5,7 +5,8 @@ use std::time::{Duration, Instant, SystemTime};
 use eframe::egui;
 use tracelens_collector::{
     BoundedRateWindow, CapabilityState, CollectionPreset, CollectorCapability, CollectorConfig,
-    CollectorId, CollectorManager, CollectorMetrics, CollectorStatus, source_catalog,
+    CollectorId, CollectorManager, CollectorMetrics, CollectorStatus, RecoveryStatus,
+    source_catalog,
 };
 #[cfg(windows)]
 use tracelens_metrics::{CollectionStatus, MetricGroup, MetricSource};
@@ -27,6 +28,27 @@ struct CapabilityProbeReport {
     environment: String,
 }
 
+/// Concrete collector ownership recorded when a preset starts a source group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresetTarget {
+    /// The start request was issued this frame; the concrete ID arrives in its reply.
+    PendingStart,
+    Session(i64),
+    MonitorRun(i64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PresetExpiry {
+    pub etw: Option<PresetTarget>,
+    pub metrics: Option<PresetTarget>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PresetOwnership {
+    target: PresetTarget,
+    deadline: Option<Instant>,
+}
+
 pub struct DataSourcesCenter {
     manager: CollectorManager,
     probe_reply: Option<Receiver<CapabilityProbeReport>>,
@@ -34,9 +56,8 @@ pub struct DataSourcesCenter {
     last_probe_at: Option<SystemTime>,
     environment: Option<String>,
     selected_preset: CollectionPreset,
-    deadline: Option<Instant>,
-    deadline_stop_etw: bool,
-    deadline_stop_metrics: bool,
+    etw_ownership: Option<PresetOwnership>,
+    metrics_ownership: Option<PresetOwnership>,
     last_action: Option<String>,
     next_task_id: u64,
     network_rate_window: Option<BoundedRateWindow>,
@@ -65,9 +86,9 @@ impl DataSourcesCenter {
                 },
                 checked_at: None,
                 detail: if descriptor.id == CollectorId::ThreadEtw {
-                    "No Thread ETW collector is implemented in the current workspace.".to_owned()
+                    "当前工作区尚未实现线程 ETW 采集器。".to_owned()
                 } else {
-                    "Capability probe has not completed.".to_owned()
+                    "能力探测尚未完成。".to_owned()
                 },
                 administrator_required: None,
             };
@@ -80,9 +101,8 @@ impl DataSourcesCenter {
             last_probe_at: None,
             environment: None,
             selected_preset: CollectionPreset::Standard,
-            deadline: None,
-            deadline_stop_etw: false,
-            deadline_stop_metrics: false,
+            etw_ownership: None,
+            metrics_ownership: None,
             last_action: None,
             next_task_id: 1,
             network_rate_window: BoundedRateWindow::new(60).ok(),
@@ -98,24 +118,185 @@ impl DataSourcesCenter {
         self.selected_preset.config()
     }
 
-    pub fn arm_duration(&mut self, duration: Option<Duration>, stop_etw: bool, stop_metrics: bool) {
-        self.deadline = duration.and_then(|value| Instant::now().checked_add(value));
-        self.deadline_stop_etw = stop_etw;
-        self.deadline_stop_metrics = stop_metrics;
+    #[cfg(test)]
+    pub fn set_selected_preset(&mut self, preset: CollectionPreset) {
+        self.selected_preset = preset;
     }
 
-    pub fn take_duration_expired(&mut self) -> Option<(bool, bool)> {
-        if self
-            .deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
-        {
-            self.deadline = None;
-            let stop_sources = (self.deadline_stop_etw, self.deadline_stop_metrics);
-            self.deadline_stop_etw = false;
-            self.deadline_stop_metrics = false;
-            return Some(stop_sources);
+    /// Record that a preset-issued ETW start is pending and owns the optional duration.
+    pub fn arm_preset_etw(&mut self, duration: Option<Duration>) {
+        self.etw_ownership = Some(PresetOwnership {
+            target: PresetTarget::PendingStart,
+            deadline: duration.and_then(|value| Instant::now().checked_add(value)),
+        });
+    }
+
+    /// Record that a preset-issued metric start is pending and owns the optional duration.
+    pub fn arm_preset_metrics(&mut self, duration: Option<Duration>) {
+        self.metrics_ownership = Some(PresetOwnership {
+            target: PresetTarget::PendingStart,
+            deadline: duration.and_then(|value| Instant::now().checked_add(value)),
+        });
+    }
+
+    /// Bind a successful preset ETW start reply to its concrete session ID.
+    pub fn bind_preset_etw_session(&mut self, session_id: i64) -> bool {
+        let Some(owner) = self.etw_ownership.as_mut() else {
+            return false;
+        };
+        if owner.target != PresetTarget::PendingStart {
+            return false;
         }
-        None
+        owner.target = PresetTarget::Session(session_id);
+        true
+    }
+
+    /// Bind a successful preset metric start reply to its concrete monitor run ID.
+    pub fn bind_preset_metrics_run(&mut self, run_id: i64) -> bool {
+        let Some(owner) = self.metrics_ownership.as_mut() else {
+            return false;
+        };
+        if owner.target != PresetTarget::PendingStart {
+            return false;
+        }
+        owner.target = PresetTarget::MonitorRun(run_id);
+        true
+    }
+
+    pub fn cancel_pending_preset_etw(&mut self) {
+        if matches!(
+            self.etw_ownership,
+            Some(PresetOwnership {
+                target: PresetTarget::PendingStart,
+                ..
+            })
+        ) {
+            self.etw_ownership = None;
+        }
+    }
+
+    pub fn cancel_pending_preset_metrics(&mut self) {
+        if matches!(
+            self.metrics_ownership,
+            Some(PresetOwnership {
+                target: PresetTarget::PendingStart,
+                ..
+            })
+        ) {
+            self.metrics_ownership = None;
+        }
+    }
+
+    pub fn owned_preset_etw_session_id(&self) -> Option<i64> {
+        match self.etw_ownership {
+            Some(PresetOwnership {
+                target: PresetTarget::Session(session_id),
+                ..
+            }) => Some(session_id),
+            _ => None,
+        }
+    }
+
+    pub fn owned_preset_metrics_run_id(&self) -> Option<i64> {
+        match self.metrics_ownership {
+            Some(PresetOwnership {
+                target: PresetTarget::MonitorRun(run_id),
+                ..
+            }) => Some(run_id),
+            _ => None,
+        }
+    }
+
+    /// Clear ETW ownership once its owned session stops, or a pending start is cancelled.
+    pub fn clear_preset_etw_if_owned(&mut self, session_id: i64) -> bool {
+        let matches = matches!(
+            self.etw_ownership,
+            Some(PresetOwnership {
+                target: PresetTarget::Session(owned),
+                ..
+            }) if owned == session_id
+        ) || matches!(
+            self.etw_ownership,
+            Some(PresetOwnership {
+                target: PresetTarget::PendingStart,
+                ..
+            })
+        );
+        if matches {
+            self.etw_ownership = None;
+        }
+        matches
+    }
+
+    /// Clear metric ownership once its owned run stops, or a pending start is cancelled.
+    pub fn clear_preset_metrics_if_owned(&mut self, run_id: i64) -> bool {
+        let matches = matches!(
+            self.metrics_ownership,
+            Some(PresetOwnership {
+                target: PresetTarget::MonitorRun(owned),
+                ..
+            }) if owned == run_id
+        ) || matches!(
+            self.metrics_ownership,
+            Some(PresetOwnership {
+                target: PresetTarget::PendingStart,
+                ..
+            })
+        );
+        if matches {
+            self.metrics_ownership = None;
+        }
+        matches
+    }
+
+    /// Take expired owned groups so the app can stop only the collector IDs the preset owns.
+    pub fn take_expired_preset_sources(&mut self) -> Option<PresetExpiry> {
+        let now = Instant::now();
+        let etw = if self
+            .etw_ownership
+            .is_some_and(|owner| owner.deadline.is_some_and(|deadline| now >= deadline))
+        {
+            self.etw_ownership.take().map(|owner| owner.target)
+        } else {
+            None
+        };
+        let metrics = if self
+            .metrics_ownership
+            .is_some_and(|owner| owner.deadline.is_some_and(|deadline| now >= deadline))
+        {
+            self.metrics_ownership.take().map(|owner| owner.target)
+        } else {
+            None
+        };
+        (etw.is_some() || metrics.is_some()).then_some(PresetExpiry { etw, metrics })
+    }
+
+    pub fn action_message(&self) -> Option<&str> {
+        self.last_action.as_deref()
+    }
+
+    #[cfg(test)]
+    pub fn preset_etw_deadline(&self) -> Option<Instant> {
+        self.etw_ownership.and_then(|owner| owner.deadline)
+    }
+
+    #[cfg(test)]
+    pub fn preset_metrics_deadline(&self) -> Option<Instant> {
+        self.metrics_ownership.and_then(|owner| owner.deadline)
+    }
+
+    #[cfg(test)]
+    pub fn expire_preset_etw_for_test(&mut self) {
+        if let Some(owner) = self.etw_ownership.as_mut() {
+            owner.deadline = Some(Instant::now() - Duration::from_millis(1));
+        }
+    }
+
+    #[cfg(test)]
+    pub fn expire_preset_metrics_for_test(&mut self) {
+        if let Some(owner) = self.metrics_ownership.as_mut() {
+            owner.deadline = Some(Instant::now() - Duration::from_millis(1));
+        }
     }
 
     pub fn set_action_message(&mut self, message: impl Into<String>) {
@@ -314,8 +495,7 @@ impl DataSourcesCenter {
             }
             Err(TryRecvError::Empty) => self.probe_reply = Some(reply),
             Err(TryRecvError::Disconnected) => {
-                self.probe_error =
-                    Some("Capability probe worker stopped without a result.".to_owned());
+                self.probe_error = Some("能力探测工作线程已停止且未返回结果。".to_owned());
             }
         }
     }
@@ -332,7 +512,7 @@ impl DataSourcesCenter {
             });
         match worker {
             Ok(_) => self.probe_reply = Some(receiver),
-            Err(error) => self.probe_error = Some(format!("start capability probe: {error}")),
+            Err(error) => self.probe_error = Some(format!("启动能力探测失败：{error}")),
         }
     }
 
@@ -352,27 +532,28 @@ impl DataSourcesCenter {
             metrics_active,
         );
         let mut action = None;
-        ui.heading("Data Sources");
-        ui.label("Collector health and measured data-quality counters. Capability state and lifecycle state are separate.");
+        ui.heading("数据源");
+        ui.label("采集器健康状态与实测数据质量计数器。能力状态与生命周期状态相互独立。");
         if let Some(environment) = &self.environment {
-            ui.label(format!("Host environment · {environment}"));
+            ui.label(format!("主机环境 · {environment}"));
         }
         ui.add_space(8.0);
 
         ui.horizontal(|ui| {
-            ui.label("Collection preset");
+            ui.label("采集预设");
             egui::ComboBox::from_id_salt("data_source_preset")
-                .selected_text(self.selected_preset.label())
+                .selected_text(preset_label(self.selected_preset))
                 .show_ui(ui, |ui| {
                     for preset in CollectionPreset::ALL {
-                        ui.selectable_value(&mut self.selected_preset, preset, preset.label());
+                        ui.selectable_value(
+                            &mut self.selected_preset,
+                            preset,
+                            preset_label(preset),
+                        );
                     }
                 });
             if ui
-                .add_enabled(
-                    self.probe_reply.is_none(),
-                    egui::Button::new("Probe capabilities"),
-                )
+                .add_enabled(self.probe_reply.is_none(), egui::Button::new("探测能力"))
                 .clicked()
             {
                 self.request_capability_probe();
@@ -394,7 +575,7 @@ impl DataSourcesCenter {
             })
             .count();
         ui.label(format!(
-            "Preset includes {} data sources · queue capacity {} · metric intervals CPU {}s / memory {}s / disk {}s / network {}s / GPU {}s · duration {} (starts from this page) · metric retention {}",
+            "预设包含 {} 个数据源 · 队列容量 {} · 指标间隔 CPU {}s / 内存 {}s / 磁盘 {}s / 网络 {}s / GPU {}s · 时长 {}（从此页面开始） · 指标保留 {}",
             config.enabled_sources.len(),
             config.queue_capacity,
             config.sampling.cpu.as_secs(),
@@ -402,31 +583,33 @@ impl DataSourcesCenter {
             config.sampling.disk.as_secs(),
             config.sampling.network.as_secs(),
             config.sampling.gpu.as_secs(),
-            config.duration.map_or_else(|| "unlimited".to_owned(), |value| format!("{} min", value.as_secs() / 60)),
-            config.history_retention.map_or_else(|| "unchanged".to_owned(), |value| format!("{} days", value.as_secs() / 86_400)),
+            config.duration.map_or_else(|| "不限".to_owned(), |value| format!("{} 分钟", value.as_secs() / 60)),
+            config.history_retention.map_or_else(|| "保持不变".to_owned(), |value| format!("{} 天", value.as_secs() / 86_400)),
         ));
         ui.label(format!(
-            "Configured sources: {}",
+            "已配置的数据源：{}",
             config
                 .enabled_sources
                 .iter()
-                .map(|id| id.label())
+                .map(|id| collector_label(*id))
                 .collect::<Vec<_>>()
                 .join(" · ")
         ));
         if config.enabled_sources.contains(&CollectorId::UsnJournal) {
-            ui.label("USN Journal is read-only and on-demand. Selecting or starting a preset does not read, continuously poll, create, or modify the journal.");
+            ui.label(
+                "USN 日志为只读且按需访问。选择或启动预设不会读取、持续轮询、创建或修改该日志。",
+            );
         }
         ui.horizontal(|ui| {
-            if ui.button("Start selected preset").clicked() {
+            if ui.button("开始所选预设").clicked() {
                 action = Some(DataSourcesAction::StartPreset);
             }
-            if ui.button("Stop active collectors").clicked() {
+            if ui.button("停止活动采集器").clicked() {
                 action = Some(DataSourcesAction::StopPreset);
             }
         });
         if provider_count > 0 {
-            ui.label("Current runtime starts Process, Kernel FileIo, and Network ETW as one live capture. Individual ETW providers cannot yet be enabled from a preset. The selected bounded collector queue capacity is used for this session.");
+            ui.label("当前运行时将进程、内核 FileIo 与网络 ETW 作为一个实时采集整体启动。目前尚无法从预设中单独启用各个 ETW 提供程序。本次会话使用所选的有界采集器队列容量。");
         }
         if config.enabled_sources.iter().any(|id| {
             matches!(
@@ -438,12 +621,12 @@ impl DataSourcesCenter {
                     | CollectorId::GpuMetrics
             )
         }) {
-            ui.label("Current metric runtime starts the shared CPU, memory, disk, network-interface, and GPU sampling schedule together. Specialized presets change sampling intervals, but cannot yet enable only one metric group.");
+            ui.label("当前指标运行时统一启动共享的 CPU、内存、磁盘、网络接口与 GPU 采样计划。专用预设可调整采样间隔，但目前尚无法只启用单个指标组。");
         }
         if metrics_active || active_session.is_some() {
             ui.colored_label(
                 egui::Color32::from_rgb(84, 204, 137),
-                "Collection remains active while navigating between pages.",
+                "在页面间导航时采集仍保持活动。",
             );
         }
         if let Some(message) = &self.last_action {
@@ -453,45 +636,45 @@ impl DataSourcesCenter {
             ui.colored_label(egui::Color32::from_rgb(230, 95, 95), error);
         }
         if let Some(checked) = self.last_probe_at {
-            ui.label(format!(
-                "Capability probe completed at {}",
-                format_time(checked)
-            ));
+            ui.label(format!("能力探测完成于 {}", format_time(checked)));
         }
         ui.add_space(10.0);
 
         ui.group(|ui| {
-            ui.heading("Collector status");
+            ui.heading("采集器状态");
             egui::Grid::new("data_source_rows")
                 .num_columns(4)
                 .striped(true)
                 .show(ui, |ui| {
-                    ui.strong("Source");
-                    ui.strong("Capability");
-                    ui.strong("Status");
-                    ui.strong("Source and detail");
+                    ui.strong("来源");
+                    ui.strong("能力");
+                    ui.strong("状态");
+                    ui.strong("来源与详情");
                     ui.end_row();
                     for id in CollectorId::ALL {
-                        let Some(descriptor) = self.manager.descriptor(id) else {
+                        if self.manager.descriptor(id).is_none() {
                             continue;
-                        };
+                        }
                         let capability = self.manager.capability(id);
                         let health = self.manager.health(id);
-                        ui.label(id.label());
+                        ui.label(collector_label(id));
                         if let Some(capability) = capability {
                             ui.colored_label(
                                 capability_color(capability.state),
-                                capability.state.as_str(),
+                                capability_state_label(capability.state),
                             );
                         } else {
-                            ui.label("NOT_CHECKED");
+                            ui.label("未检查");
                         }
-                        ui.label(health.map_or("Not checked", |value| value.status.as_str()));
+                        ui.label(
+                            health
+                                .map_or("未检查", |value| collector_status_label(value.status)),
+                        );
                         let details = capability
                             .map(|value| value.detail.as_str())
-                            .unwrap_or("Capability information is unavailable.");
+                            .unwrap_or("能力信息不可用。");
                         ui.vertical(|ui| {
-                            ui.label(&descriptor.source_description);
+                            ui.label(source_description_label(id));
                             ui.label(egui::RichText::new(details).small());
                             if let Some(error) =
                                 health.and_then(|value| value.last_error.as_deref())
@@ -500,8 +683,8 @@ impl DataSourcesCenter {
                             }
                             if let Some(health) = health {
                                 ui.label(format!(
-                                    "Automatic recovery · {}",
-                                    health.automatic_recovery.as_str()
+                                    "自动恢复 · {}",
+                                    recovery_label(health.automatic_recovery)
                                 ));
                             }
                         });
@@ -512,10 +695,10 @@ impl DataSourcesCenter {
 
         ui.add_space(10.0);
         ui.group(|ui| {
-            ui.heading("Data quality");
+            ui.heading("数据质量");
             if let Some(storage) = storage {
                 ui.label(format!(
-                    "Event storage · submitted {} · persisted {} · dropped {} · write failures {} · write errors {}",
+                    "事件存储 · 已提交 {} · 已持久化 {} · 已丢弃 {} · 写入失败 {} · 写入错误 {}",
                     storage.submitted_events,
                     storage.persisted_events,
                     storage.dropped_events,
@@ -523,12 +706,12 @@ impl DataSourcesCenter {
                     storage.write_errors,
                 ));
                 if let Some(error) = &storage.last_error {
-                    ui.colored_label(egui::Color32::from_rgb(230, 95, 95), format!("Latest storage error · {error}"));
+                    ui.colored_label(egui::Color32::from_rgb(230, 95, 95), format!("最新存储错误 · {error}"));
                 }
             }
             if let Some(metrics) = metric_storage {
                 ui.label(format!(
-                    "Metric storage · submitted {} · persisted {} · dropped {} · write failures {} · write errors {}",
+                    "指标存储 · 已提交 {} · 已持久化 {} · 已丢弃 {} · 写入失败 {} · 写入错误 {}",
                     metrics.submitted_samples,
                     metrics.persisted_samples,
                     metrics.dropped_samples,
@@ -536,14 +719,14 @@ impl DataSourcesCenter {
                     metrics.write_errors,
                 ));
                 if let Some(error) = &metrics.last_error {
-                    ui.colored_label(egui::Color32::from_rgb(230, 95, 95), format!("Latest metric storage error · {error}"));
+                    ui.colored_label(egui::Color32::from_rgb(230, 95, 95), format!("最新指标存储错误 · {error}"));
                 }
             }
             if let Some(network) = network {
                 ui.label(format!(
-                    "Network ETW · available {} · running {} · ETW lost {} · callback queue dropped {} · decode failures {}",
-                    network.available,
-                    network.running,
+                    "网络 ETW · 可用：{} · 运行中：{} · ETW 丢失 {} · 回调队列丢弃 {} · 解码失败 {}",
+                    bool_label(network.available),
+                    bool_label(network.running),
                     network.collector.etw_events_lost,
                     network.collector.queue_dropped_events,
                     network.collector.decode_errors,
@@ -555,12 +738,12 @@ impl DataSourcesCenter {
                 .and_then(|health| health.metrics.event_rate_per_second)
             {
                 ui.label(format!(
-                    "Network ETW callback rate · {rate:.1} events/s (observed while this page is rendered)"
+                    "网络 ETW 回调速率 · {rate:.1} 事件/s（仅在此页面渲染时观测）"
                 ));
             }
             if let Some(session) = active_session {
                 ui.label(format!(
-                    "Active Process/FileIo ETW session {} · process events persisted {} · ETW lost {} · ETW log buffers lost {} · real-time buffers lost {} · collector queue drops {} · storage queue drops {} · parse failures {} · callback panics {}",
+                    "活动 Process/FileIo ETW 会话 {} · 已持久化进程事件 {} · ETW 丢失 {} · ETW 日志缓冲区丢失 {} · 实时缓冲区丢失 {} · 采集器队列丢弃 {} · 存储队列丢弃 {} · 解析失败 {} · 回调 panic {}",
                     session.session_id,
                     session.event_count,
                     session.etw_events_lost,
@@ -574,26 +757,106 @@ impl DataSourcesCenter {
                 if let Some(error) = &session.last_error {
                     ui.colored_label(
                         egui::Color32::from_rgb(230, 95, 95),
-                        format!("Process/FileIo ETW session error · {error}"),
+                        format!("Process/FileIo ETW 会话错误 · {error}"),
                     );
                 }
             }
-            ui.label("No composite quality score is calculated.");
-            ui.label("Process/FileIo session loss and failure counters are aggregate values and cannot be separated by provider. Per-metric freshness/failure, last successful metric collection time, and current queue depth, end-to-end latency, timestamp anomalies, duplicates, association failures, and complete coverage gaps are not instrumented. They are not inferred from other counters.");
+            ui.label("不计算综合质量分数。");
+            ui.label("Process/FileIo 会话的丢失与失败计数器为汇总值，无法按提供程序拆分。按指标的新鲜度/失败情况、最近一次成功指标采集时间，以及当前队列深度、端到端延迟、时间戳异常、重复、关联失败和完整覆盖缺口均未插桩，也不会从其他计数器推断。");
         });
 
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            if ui.button("Open System Monitor").clicked() {
+            if ui.button("打开系统监控").clicked() {
                 action = Some(DataSourcesAction::OpenSystemMonitor);
             }
-            if ui.button("Open File System").clicked() {
+            if ui.button("打开文件系统").clicked() {
                 action = Some(DataSourcesAction::OpenFileSystem);
             }
-        ui.label("Thread ETW remains unsupported. Metric rows indicate the shared sampler task state, not per-group freshness or successful values. GPU and device-specific counters are verified only by actual metric samples.");
+        ui.label("线程 ETW 仍不受支持。指标行表示共享采样任务的状态，而非各组的新鲜度或成功值。GPU 与设备专属计数器仅通过实际指标样本验证。");
         });
         action
     }
+}
+
+fn collector_label(id: CollectorId) -> &'static str {
+    match id {
+        CollectorId::ProcessEtw => "进程 ETW",
+        CollectorId::ThreadEtw => "线程 ETW",
+        CollectorId::FileIoEtw => "内核 FileIo",
+        CollectorId::NetworkEtw => "网络 ETW（Kernel Network + TCPIP）",
+        CollectorId::CpuMetrics => "CPU 指标",
+        CollectorId::MemoryMetrics => "内存指标",
+        CollectorId::DiskMetrics => "磁盘指标",
+        CollectorId::NetworkInterfaceMetrics => "网络接口指标",
+        CollectorId::GpuMetrics => "GPU 指标",
+        CollectorId::UsnJournal => "NTFS USN 日志",
+    }
+}
+
+fn source_description_label(id: CollectorId) -> &'static str {
+    match id {
+        CollectorId::ProcessEtw => "内核进程提供程序",
+        CollectorId::ThreadEtw => "线程提供程序尚无已实现的采集器",
+        CollectorId::FileIoEtw => "内核 FileIo 与 DiskIo 提供程序",
+        CollectorId::NetworkEtw => "Microsoft-Windows-Kernel-Network 与 Microsoft-Windows-TCPIP",
+        CollectorId::CpuMetrics => "GetSystemTimes 与 PDH 处理器计数器",
+        CollectorId::MemoryMetrics => "GetPerformanceInfo 与进程内存 API",
+        CollectorId::DiskMetrics => "PDH PhysicalDisk 与 LogicalDisk 计数器",
+        CollectorId::NetworkInterfaceMetrics => "IP Helper 接口计数器",
+        CollectorId::GpuMetrics => "驱动程序公开时的 PDH GPU 计数器",
+        CollectorId::UsnJournal => "有界只读 NTFS USN 查询",
+    }
+}
+
+fn preset_label(preset: CollectionPreset) -> &'static str {
+    match preset {
+        CollectionPreset::Lightweight => "轻量监控",
+        CollectionPreset::Standard => "标准监控",
+        CollectionPreset::DeepDiagnostics => "深度诊断",
+        CollectionPreset::CpuAnalysis => "CPU 分析",
+        CollectionPreset::DiskAnalysis => "磁盘分析",
+        CollectionPreset::NetworkAnalysis => "网络分析",
+        CollectionPreset::FileSystemAnalysis => "文件系统分析",
+    }
+}
+
+fn capability_state_label(state: CapabilityState) -> &'static str {
+    match state {
+        CapabilityState::Available => "可用",
+        CapabilityState::Unavailable => "不可用",
+        CapabilityState::Unsupported => "不支持",
+        CapabilityState::PermissionDenied => "权限被拒绝",
+        CapabilityState::Degraded => "降级",
+        CapabilityState::Error => "错误",
+    }
+}
+
+fn collector_status_label(status: CollectorStatus) -> &'static str {
+    match status {
+        CollectorStatus::NotChecked => "未检查",
+        CollectorStatus::Stopped => "已停止",
+        CollectorStatus::Starting => "启动中",
+        CollectorStatus::Running => "运行中",
+        CollectorStatus::Stopping => "停止中",
+        CollectorStatus::Degraded => "降级",
+        CollectorStatus::PermissionDenied => "权限被拒绝",
+        CollectorStatus::Failed => "失败",
+    }
+}
+
+fn recovery_label(status: RecoveryStatus) -> &'static str {
+    match status {
+        RecoveryStatus::NotConfigured => "未配置",
+        RecoveryStatus::Idle => "空闲",
+        RecoveryStatus::Recovering => "恢复中",
+        RecoveryStatus::Recovered => "已恢复",
+        RecoveryStatus::Failed => "失败",
+    }
+}
+
+fn bool_label(value: bool) -> &'static str {
+    if value { "是" } else { "否" }
 }
 
 fn capability_color(state: CapabilityState) -> egui::Color32 {
@@ -612,7 +875,7 @@ fn format_time(timestamp: SystemTime) -> String {
     timestamp
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|duration| format!("{}.{:03} UTC", duration.as_secs(), duration.subsec_millis()))
-        .unwrap_or_else(|_| "time unavailable".to_owned())
+        .unwrap_or_else(|_| "时间不可用".to_owned())
 }
 
 fn probe_capabilities() -> CapabilityProbeReport {
@@ -638,7 +901,7 @@ fn probe_capabilities() -> CapabilityProbeReport {
     let environment = tracelens_platform_windows::windows_environment_info()
         .map(|info| {
             format!(
-                "Windows {}.{}.{} · native {} · application {}",
+                "Windows {}.{}.{} · 原生架构 {} · 应用 {}",
                 info.major_version,
                 info.minor_version,
                 info.build_number,
@@ -648,13 +911,13 @@ fn probe_capabilities() -> CapabilityProbeReport {
         })
         .unwrap_or_else(|error| {
             format!(
-                "Windows · application {} · version probe failed: {error}",
+                "Windows · 应用 {} · 版本探测失败：{error}",
                 std::env::consts::ARCH
             )
         });
     #[cfg(not(windows))]
     let environment = format!(
-        "{} · application {} · Windows host details unavailable",
+        "{} · 应用 {} · Windows 主机详情不可用",
         std::env::consts::OS,
         std::env::consts::ARCH
     );
@@ -663,7 +926,7 @@ fn probe_capabilities() -> CapabilityProbeReport {
         let (state, detail, administrator_required) = match id {
             CollectorId::ThreadEtw => (
                 CapabilityState::Unsupported,
-                "No Thread ETW collector is implemented in the current workspace.".to_owned(),
+                "当前工作区尚未实现线程 ETW 采集器。".to_owned(),
                 None,
             ),
             CollectorId::UsnJournal => probe_usn_capability(),
@@ -680,7 +943,7 @@ fn probe_capabilities() -> CapabilityProbeReport {
                 {
                     (
                         CapabilityState::Unsupported,
-                        "ETW collection is Windows-only.".to_owned(),
+                        "ETW 采集仅支持 Windows。".to_owned(),
                         None,
                     )
                 }
@@ -703,7 +966,7 @@ fn probe_capabilities() -> CapabilityProbeReport {
                 {
                     (
                         CapabilityState::Unsupported,
-                        "ETW collection is Windows-only.".to_owned(),
+                        "ETW 采集仅支持 Windows。".to_owned(),
                         None,
                     )
                 }
@@ -712,14 +975,14 @@ fn probe_capabilities() -> CapabilityProbeReport {
                 #[cfg(windows)]
                 {
                     let token_detail = match elevated {
-                        Some(true) => "The current process token is elevated.",
-                        Some(false) => "The current process token is not elevated.",
-                        None => "The current process elevation state could not be read.",
+                        Some(true) => "当前进程令牌已提升。",
+                        Some(false) => "当前进程令牌未提升。",
+                        None => "无法读取当前进程的提升状态。",
                     };
                     (
                         CapabilityState::Degraded,
                         format!(
-                            "{token_detail} FileIo uses a classic Windows kernel logger, so provider catalog registration is not a sufficient availability test. A user-started session is required. P13 recorded access denied for a kernel trace in a non-elevated run."
+                            "{token_detail} FileIo 使用传统的 Windows 内核记录器，因此提供程序目录注册不足以作为可用性测试。需要由用户启动会话。P13 记录了非提升运行中内核跟踪的访问被拒绝。"
                         ),
                         None,
                     )
@@ -728,7 +991,7 @@ fn probe_capabilities() -> CapabilityProbeReport {
                 {
                     (
                         CapabilityState::Unsupported,
-                        "ETW collection is Windows-only.".to_owned(),
+                        "ETW 采集仅支持 Windows。".to_owned(),
                         None,
                     )
                 }
@@ -743,7 +1006,7 @@ fn probe_capabilities() -> CapabilityProbeReport {
                     metric_capabilities.get(&id).cloned().unwrap_or_else(|| {
                         (
                             CapabilityState::Error,
-                            "Metric source capability probe returned no result.".to_owned(),
+                            "指标源能力探测未返回结果。".to_owned(),
                             None,
                         )
                     })
@@ -752,7 +1015,7 @@ fn probe_capabilities() -> CapabilityProbeReport {
                 {
                     (
                         CapabilityState::Unsupported,
-                        "Windows system metrics are unavailable on this platform.".to_owned(),
+                        "此平台无法使用 Windows 系统指标。".to_owned(),
                         None,
                     )
                 }
@@ -781,26 +1044,26 @@ fn provider_capability(
     match registered {
         Ok(true) => {
             let rights = match elevated {
-                Some(true) => "current token is elevated",
-                Some(false) => "current token is not elevated",
-                None => "current token elevation could not be read",
+                Some(true) => "当前令牌已提升",
+                Some(false) => "当前令牌未提升",
+                None => "当前令牌提升状态未知",
             };
             (
                 CapabilityState::Degraded,
                 format!(
-                    "Provider is registered in the Windows ETW catalog and the {rights}. Registration does not establish session-start or enablement rights. A real session startup was not attempted."
+                    "提供程序已在 Windows ETW 目录中注册，且{rights}。注册并不代表具备会话启动或启用权限。尚未尝试真实会话启动。"
                 ),
                 None,
             )
         }
         Ok(false) => (
             CapabilityState::Unavailable,
-            format!("Provider {label} is not registered in the Windows ETW catalog."),
+            format!("提供程序 {label} 未在 Windows ETW 目录中注册。"),
             None,
         ),
         Err(error) => (
             CapabilityState::Error,
-            format!("Could not query the Windows ETW provider catalog for {label}: {error}"),
+            format!("无法查询 Windows ETW 提供程序目录（{label}）：{error}"),
             None,
         ),
     }
@@ -862,7 +1125,7 @@ fn probe_metric_capabilities()
             CapabilityState::Unavailable
         };
         let detail = format!(
-            "One local Windows API/PDH capability sample returned {} records, with {available} available/partial, {unsupported} unsupported, {failed} failed, and {unconfirmed} first-sample/reset/no-data. Values were discarded. This one-shot probe does not verify sustained collection.",
+            "一次本地 Windows API/PDH 能力采样返回了 {} 条记录，其中 {available} 条可用/部分可用、{unsupported} 条不支持、{failed} 条失败、{unconfirmed} 条为首样本/重置/无数据。采样值已丢弃。此次一次性探测不验证持续采集。",
             samples.len(),
         );
         (id, (state, detail, None))
@@ -893,8 +1156,7 @@ fn probe_usn_capability() -> (CapabilityState, String, Option<bool>) {
     if ntfs_roots.is_empty() {
         return (
             CapabilityState::Unsupported,
-            "No mounted NTFS drive-letter volume was found. The probe did not modify any journal."
-                .to_owned(),
+            "未找到已挂载的 NTFS 盘符卷。探测未修改任何日志。".to_owned(),
             None,
         );
     }
@@ -905,7 +1167,7 @@ fn probe_usn_capability() -> (CapabilityState, String, Option<bool>) {
     for root in ntfs_roots {
         match query_usn_journal(&root) {
             Ok(info) => accessible.push(format!(
-                "{} (journal ID {})",
+                "{}（日志 ID {}）",
                 info.volume.root, info.journal_id
             )),
             Err(error) => match error.kind {
@@ -920,7 +1182,7 @@ fn probe_usn_capability() -> (CapabilityState, String, Option<bool>) {
         return (
             CapabilityState::Available,
             format!(
-                "Read-only query succeeded for {} NTFS volume(s): {}. Journal creation/reset is never performed.",
+                "已对 {} 个 NTFS 卷成功执行只读查询：{}。始终不会创建或重置日志。",
                 accessible.len(),
                 accessible.join(", ")
             ),
@@ -931,7 +1193,7 @@ fn probe_usn_capability() -> (CapabilityState, String, Option<bool>) {
         return (
             CapabilityState::Degraded,
             format!(
-                "Some NTFS journals are readable: {}. Permission denied on [{}]. Other failures [{}].",
+                "部分 NTFS 日志可读：{}。以下卷权限被拒绝 [{}]。其他失败 [{}]。",
                 accessible.join(", "),
                 denied.join(", "),
                 other.join("; ")
@@ -943,7 +1205,7 @@ fn probe_usn_capability() -> (CapabilityState, String, Option<bool>) {
         return (
             CapabilityState::PermissionDenied,
             format!(
-                "Access denied querying the NTFS USN Journal on {}. No journal was changed.",
+                "查询 {} 上的 NTFS USN 日志时访问被拒绝。未更改任何日志。",
                 denied.join(", ")
             ),
             None,
@@ -953,7 +1215,7 @@ fn probe_usn_capability() -> (CapabilityState, String, Option<bool>) {
         return (
             CapabilityState::Unavailable,
             format!(
-                "NTFS is present but no active USN Journal was found on {}. TraceLens will not create one.",
+                "存在 NTFS，但未在 {} 上找到活动的 USN 日志。TraceLens 不会创建日志。",
                 absent.join(", ")
             ),
             None,
@@ -961,7 +1223,7 @@ fn probe_usn_capability() -> (CapabilityState, String, Option<bool>) {
     }
     (
         CapabilityState::Error,
-        format!("NTFS journal probe failed: {}", other.join("; ")),
+        format!("NTFS 日志探测失败：{}", other.join("; ")),
         None,
     )
 }
@@ -969,16 +1231,73 @@ fn probe_usn_capability() -> (CapabilityState, String, Option<bool>) {
 #[cfg(test)]
 mod tests {
     use super::DataSourcesCenter;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     #[test]
     fn elapsed_preset_reports_only_the_sources_owned_by_that_start() {
+        use super::{PresetExpiry, PresetTarget};
         let mut center = DataSourcesCenter::new_without_probe();
-        center.deadline = Some(Instant::now() - Duration::from_millis(1));
-        center.deadline_stop_etw = true;
-        center.deadline_stop_metrics = false;
-        assert_eq!(center.take_duration_expired(), Some((true, false)));
-        assert_eq!(center.take_duration_expired(), None);
+        center.arm_preset_etw(Some(Duration::from_secs(60)));
+        assert!(center.bind_preset_etw_session(11));
+        center.expire_preset_etw_for_test();
+        assert_eq!(
+            center.take_expired_preset_sources(),
+            Some(PresetExpiry {
+                etw: Some(PresetTarget::Session(11)),
+                metrics: None,
+            })
+        );
+        // The ownership was consumed once; a later manual collector is not stopped.
+        assert_eq!(center.take_expired_preset_sources(), None);
+        assert_eq!(center.owned_preset_etw_session_id(), None);
+    }
+
+    #[test]
+    fn preset_ownership_tracks_groups_independently_and_only_stops_owned_ids() {
+        use super::{PresetExpiry, PresetTarget};
+        let mut center = DataSourcesCenter::new_without_probe();
+        center.arm_preset_etw(Some(Duration::from_secs(60)));
+        center.arm_preset_metrics(Some(Duration::from_secs(120)));
+        assert!(center.bind_preset_etw_session(5));
+        assert!(center.bind_preset_metrics_run(9));
+        assert_eq!(center.owned_preset_etw_session_id(), Some(5));
+        assert_eq!(center.owned_preset_metrics_run_id(), Some(9));
+
+        center.expire_preset_metrics_for_test();
+        assert_eq!(
+            center.take_expired_preset_sources(),
+            Some(PresetExpiry {
+                etw: None,
+                metrics: Some(PresetTarget::MonitorRun(9)),
+            })
+        );
+        // ETW ownership survived and still points at its own session.
+        assert_eq!(center.owned_preset_etw_session_id(), Some(5));
+
+        // A stop for a different session must not clear the owned session.
+        assert!(!center.clear_preset_etw_if_owned(6));
+        assert_eq!(center.owned_preset_etw_session_id(), Some(5));
+        assert!(center.clear_preset_etw_if_owned(5));
+        assert_eq!(center.owned_preset_etw_session_id(), None);
+    }
+
+    #[test]
+    fn pending_preset_start_can_be_bound_or_cancelled() {
+        let mut center = DataSourcesCenter::new_without_probe();
+        center.arm_preset_etw(Some(Duration::from_secs(60)));
+        center.arm_preset_metrics(None);
+        assert!(center.bind_preset_metrics_run(4));
+        assert_eq!(center.owned_preset_metrics_run_id(), Some(4));
+        // Pending ETW ownership is cleared when the start reply fails.
+        center.cancel_pending_preset_etw();
+        assert_eq!(center.owned_preset_etw_session_id(), None);
+        assert!(!center.bind_preset_etw_session(8));
+        assert_eq!(center.preset_etw_deadline(), None);
+        // No-duration ownership never expires but remains bindable/clearable.
+        assert_eq!(center.preset_metrics_deadline(), None);
+        assert_eq!(center.take_expired_preset_sources(), None);
+        assert!(center.clear_preset_metrics_if_owned(4));
+        assert_eq!(center.owned_preset_metrics_run_id(), None);
     }
 }
 
@@ -986,7 +1305,7 @@ mod tests {
 fn probe_usn_capability() -> (CapabilityState, String, Option<bool>) {
     (
         CapabilityState::Unsupported,
-        "NTFS USN Journal access is Windows-only.".to_owned(),
+        "NTFS USN 日志访问仅支持 Windows。".to_owned(),
         None,
     )
 }
