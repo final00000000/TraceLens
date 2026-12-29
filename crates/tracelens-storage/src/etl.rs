@@ -14,8 +14,12 @@ use crate::{EventStore, StorageError};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EtlReplayStats {
     pub process_events_read: u64,
+    pub persisted_events: u64,
     pub ignored_events: u64,
     pub decode_errors: u64,
+    pub callback_panics: u64,
+    pub write_failed_events: u64,
+    pub discarded_queued_events: u64,
     pub queue_backpressure_waits: u64,
     pub batches_committed: u64,
     pub last_decode_error: Option<String>,
@@ -26,6 +30,7 @@ struct CallbackStats {
     process_events: AtomicU64,
     ignored_events: AtomicU64,
     decode_errors: AtomicU64,
+    callback_panics: AtomicU64,
     backpressure_waits: AtomicU64,
     last_decode_error: Mutex<Option<String>>,
 }
@@ -41,6 +46,29 @@ pub fn import_etl_file(
     queue_capacity: usize,
     batch_size: usize,
 ) -> Result<EtlReplayStats, StorageError> {
+    let (stats, result) =
+        import_etl_file_recording_stats(store, session_id, path, queue_capacity, batch_size)?;
+    result.map_err(|error| {
+        StorageError::Etl(format!(
+            "{error}; ETL replay read {} event(s), persisted {}, write-failed {}, discarded {} queued event(s)",
+            stats.process_events_read,
+            stats.persisted_events,
+            stats.write_failed_events,
+            stats.discarded_queued_events,
+        ))
+    })?;
+    Ok(stats)
+}
+
+/// Internal replay entry point that returns replay statistics even when a
+/// database write fails so callers can persist an explicit loss breakdown.
+pub(crate) fn import_etl_file_recording_stats(
+    store: &mut EventStore,
+    session_id: i64,
+    path: impl AsRef<Path>,
+    queue_capacity: usize,
+    batch_size: usize,
+) -> Result<(EtlReplayStats, Result<(), StorageError>), StorageError> {
     if queue_capacity == 0 || batch_size == 0 {
         return Err(StorageError::InvalidInput(
             "ETL replay queue capacity and batch size must be greater than zero".to_owned(),
@@ -63,6 +91,7 @@ pub fn import_etl_file(
     let worker = thread::Builder::new()
         .name("tracelens-etl-replay".to_owned())
         .spawn(move || {
+            let panic_stats = Arc::clone(&worker_stats);
             let (trace, trace_handle) = FileTrace::new(path, move |record, locator| {
                 if worker_cancelled.load(Ordering::Relaxed) {
                     return;
@@ -101,6 +130,10 @@ pub fn import_etl_file(
             .map_err(|error| format!("open ETL file {}: {error}", display_path.display()))?;
             let result = FileTrace::process_from_handle(trace_handle)
                 .map_err(|error| format!("read ETL file {}: {error}", display_path.display()));
+            panic_stats.callback_panics.store(
+                trace.take_callback_failures().len() as u64,
+                Ordering::Relaxed,
+            );
             let close_result = trace
                 .close()
                 .map_err(|error| format!("close ETL file {}: {error}", display_path.display()));
@@ -110,6 +143,9 @@ pub fn import_etl_file(
 
     let mut events = Vec::with_capacity(batch_size);
     let mut batches_committed = 0_u64;
+    let mut persisted_events = 0_u64;
+    let mut write_failed_events = 0_u64;
+    let mut discarded_queued_events = 0_u64;
     let mut store_error = None;
     loop {
         match receiver.recv_timeout(Duration::from_millis(20)) {
@@ -117,18 +153,23 @@ pub fn import_etl_file(
                 if store_error.is_none() {
                     events.push(event);
                     if events.len() >= batch_size {
+                        let batch_len = events.len() as u64;
                         match store.insert_events(session_id, &events) {
-                            Ok(_) => {
+                            Ok(inserted) => {
+                                persisted_events = persisted_events.saturating_add(inserted);
                                 batches_committed += 1;
                                 events.clear();
                             }
                             Err(error) => {
+                                write_failed_events = write_failed_events.saturating_add(batch_len);
+                                events.clear();
                                 store_error = Some(error);
                                 cancelled.store(true, Ordering::Relaxed);
-                                events.clear();
                             }
                         }
                     }
+                } else {
+                    discarded_queued_events = discarded_queued_events.saturating_add(1);
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -138,22 +179,44 @@ pub fn import_etl_file(
         }
     }
 
-    let worker_result = worker
-        .join()
-        .map_err(|payload| StorageError::Etl(format!("ETL replay worker panicked: {payload:?}")))?;
-    if let Some(error) = store_error {
-        return Err(error);
+    let join_error = match worker.join() {
+        Ok(Ok(_)) => None,
+        Ok(Err(error)) => Some(StorageError::Etl(error)),
+        Err(payload) => Some(StorageError::Etl(format!(
+            "ETL replay worker panicked: {payload:?}"
+        ))),
+    };
+    if join_error.is_none() && store_error.is_none() && !events.is_empty() {
+        let count = events.len() as u64;
+        match store.insert_events(session_id, &events) {
+            Ok(inserted) => {
+                persisted_events = persisted_events.saturating_add(inserted);
+                batches_committed += 1;
+            }
+            Err(error) => {
+                write_failed_events = write_failed_events.saturating_add(count);
+                store_error = Some(error);
+            }
+        }
+    } else if join_error.is_some() && store_error.is_none() && !events.is_empty() {
+        // Decoded events buffered for the final batch were never persisted
+        // because the decoder worker failed before shutdown completed.
+        discarded_queued_events = discarded_queued_events.saturating_add(events.len() as u64);
+        events.clear();
     }
-    worker_result.map_err(StorageError::Etl)?;
-
-    if !events.is_empty() {
-        store.insert_events(session_id, &events)?;
-        batches_committed += 1;
-    }
-    Ok(EtlReplayStats {
+    let result = match (join_error, store_error) {
+        (Some(error), _) => Err(error),
+        (None, Some(error)) => Err(error),
+        (None, None) => Ok(()),
+    };
+    let stats = EtlReplayStats {
         process_events_read: callback_stats.process_events.load(Ordering::Relaxed),
+        persisted_events,
         ignored_events: callback_stats.ignored_events.load(Ordering::Relaxed),
         decode_errors: callback_stats.decode_errors.load(Ordering::Relaxed),
+        callback_panics: callback_stats.callback_panics.load(Ordering::Relaxed),
+        write_failed_events,
+        discarded_queued_events,
         queue_backpressure_waits: callback_stats.backpressure_waits.load(Ordering::Relaxed),
         batches_committed,
         last_decode_error: callback_stats
@@ -161,5 +224,6 @@ pub fn import_etl_file(
             .lock()
             .ok()
             .and_then(|error| error.clone()),
-    })
+    };
+    Ok((stats, result))
 }

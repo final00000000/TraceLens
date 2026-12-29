@@ -15,14 +15,26 @@ are stored independently from P7 ETW sessions. A P6 process identity is
 An unavailable or invalid sample is excluded from numeric calculations and
 reported as incomplete evidence, never converted to zero.
 
-The current ETW schema contains process start and exit events only. It does not
-contain thread scheduling, sampled instruction pointers, call stacks, module
-maps, file I/O requests, or per-request disk completion latency. Therefore
-thread CPU and scheduler analysis, function/module hotspots, call trees, and
-Flame Graphs are unsupported. PDB and system-symbol resolution are also
-unsupported because no sampled addresses or symbol loader exist. The
-Performance Lab must show this source boundary instead of drawing an empty or
-synthetic stack view.
+The P8 process-event schema contains process start and exit events only. It
+does not contain thread scheduling, sampled instruction pointers, call stacks,
+module maps, file I/O requests, or per-request disk completion latency.
+Performance Lab therefore does not provide thread CPU or scheduler analysis,
+stack-based function/module hotspots, call trees, Flame Graphs, or
+request-level disk latency, and it must show that source boundary instead of
+drawing an empty or synthetic stack view.
+
+P16 adds a separate sampled-profiling path instead of retrofitting P6/P7
+records: `tracelens-etw` owns a kernel SampledProfile and optional StackWalk
+collector, `tracelens-analysis::profiler` parses bounded StackWalk payloads
+and computes call-tree, hotspot, module, and folded-stack analysis for
+caller-supplied records, and `tracelens-platform-windows` provides a local
+DbgHelp-backed `SymbolResolver`. SQLite migration 0007 and `StorageService`
+persist profiler runs and raw QPC samples, and the Advanced Profiler page
+drives collection and bounded sample-detail views. These P16 APIs do not feed
+Performance Lab, which still analyzes persisted metric runs. Product call-tree
+and Flame Graph views remain withheld until real StackWalk frame order and
+completeness are validated; the local symbol resolver is not yet connected to
+the profiler's sampled module mappings.
 
 ## Sample-based calculations
 
@@ -52,6 +64,37 @@ not a request-level P50/P95/P99 latency. The current schema has no individual
 request latency observations, so request-level latency percentiles and request
 size distributions are unavailable. Every summary names its aggregation
 method, sample count, time range, unit, and source scopes.
+
+## P16 sampled profiling extension
+
+P16 is a separate evidence path from P8 metric analysis. The collector uses
+ferrisetw raw QPC callbacks in an owned kernel trace, with light mode capturing
+sampled instruction pointers and deep mode requesting StackWalk records plus a
+consumer-side frame cap. The Windows profile source chooses the sampling
+interval; TraceLens does not configure or promise a fixed frequency. Raw QPC
+timestamps stay in the run's session clock domain and are not wall-clock
+times. Process-instance identity is unknown unless separate lifecycle evidence
+proves it.
+
+`tracelens-analysis::profiler` requires a caller-supplied validated
+`StackFrameOrder`. Unknown order preserves records for inspection but
+withholds call-tree and folded-stack output. When order is validated by the
+caller, counts estimate the distribution of captured samples rather than
+function execution time. The local DbgHelp resolver maps supplied PE images
+and adjacent symbols without a symbol server or network access, but no
+collector module load/unload stream is connected to it yet; unresolved frames
+remain addresses.
+
+The Advanced Profiler worker batches samples into storage, chunks final
+flushes under the storage batch cap, and records failed writes as dropped
+samples. Storage startup recovery marks an interrupted recording run
+`interrupted`. The page reads stored samples only for a bounded detail view; it
+does not aggregate stored data into call-tree or folded-stack/Flame Graph views
+while frame order is unvalidated. A real privileged Windows run has not
+delivered samples: session start failed with `ERROR_ACCESS_DENIED` on the local
+non-elevated token.
+Therefore frame ordering, stack completeness, sampling overhead, Windows 10
+behavior, and symbol quality against real PDBs remain unvalidated.
 
 ## Run comparison and startup boundary
 
@@ -85,7 +128,10 @@ The UI discloses the cap, partial-run state, and dropped-sample count. Page
 navigation does not start a monitor run. Local JSON export includes the
 calculation version, selected run/result, sample IDs, source/scope, and
 unsupported-data explanations. Recording comparison and startup readiness are
-shown as unavailable when source metadata or ETW joins are absent.
+shown as unavailable when source metadata or ETW joins are absent. P16
+collection and bounded sample-detail browsing are presented separately on the
+Advanced Profiler page; no call-tree or Flame Graph product view is rendered
+while frame order remains unvalidated.
 
 ## Validation
 
@@ -93,8 +139,15 @@ Unit tests cover percentile edge cases, empty and invalid samples, CPU
 utilization and cumulative process CPU-time aggregation, memory trends, counter
 resets, differing sampling cadence, run comparability, cancellation, and
 source limitations. A 100,000-value synthetic distribution test checks
-calculation behavior and is not a collector-throughput benchmark. Real Windows
-metric evidence remains governed by the P6 integration test. No P8 result
-claims thread scheduling, call-stack sampling, symbol resolution,
-request-level disk latency, internal startup phases, or a complete cross-run
-comparison workflow.
+calculation behavior and is not a collector-throughput benchmark. P16 tests
+cover 32/64-bit StackWalk payload parsing, truncation and malformed input, frame
+order handling, inclusive/exclusive sample accounting, module/function
+hotspots, folded paths, filters, DbgHelp address-range and missing-symbol
+states, and profiler storage lifecycle/query behavior. Those are unit checks
+with synthetic inputs; the ignored real kernel profiler test failed at session
+start with `ERROR_ACCESS_DENIED` in the current environment. Real Windows
+metric evidence remains governed by the P6 integration test. No P8 or P16
+result claims thread scheduling, a fixed sampling frequency, validated frame
+order or stack completeness, real PDB symbol resolution against application
+symbols, request-level disk latency, internal startup phases, or a complete
+cross-run comparison workflow.

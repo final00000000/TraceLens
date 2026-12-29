@@ -2,10 +2,12 @@
 
 ## Scope and ownership
 
-This document records the storage behavior used by P2 and the P7 historical
-analysis extension. SQLite remains the source of truth for normalized events.
-Process instances, relations, and process-start bursts are versioned derived
-data. Analysis never mutates or removes raw event rows.
+This document records the storage behavior used by P2 and later storage
+extensions, including P7 historical analysis, P9 file activity, P10 network
+evidence, P11 diagnostics, P16 profiler runs/samples, and P17 knowledge
+metadata. SQLite remains the source of truth for normalized events. Process
+instances, relations, and process-start bursts are versioned derived data.
+Analysis never mutates or removes raw event rows.
 
 ## Ownership and threading
 
@@ -47,9 +49,10 @@ starve live collection.
 ## SQLite schema and migrations
 
 The database uses SQLite WAL mode, `synchronous=FULL`, foreign-key enforcement,
-a five-second busy timeout, and automatic WAL checkpoints. A startup migration
-reads `PRAGMA user_version`. Each migration is applied in an immediate
-transaction and updates `user_version` only after all DDL succeeds. Migration
+a five-second busy timeout, and automatic WAL checkpoints. The current schema
+version is 8 (`0001`–`0008`). A startup migration reads `PRAGMA user_version`.
+Each migration is applied in an immediate transaction and updates
+`user_version` only after all DDL succeeds. Migration
 files are versioned and should remain immutable after a schema has been
 released. A future schema change adds a new migration rather than editing an
 already released migration.
@@ -82,7 +85,12 @@ indexable/queryable. Unmatched exits store the reported PID, a reason code, and
 candidate process-instance IDs when ownership is ambiguous. The async detailed
 query returns those candidates without assigning the exit to one of them.
 Indexes support session/version/time scans, session/version/PID/time instance
-queries, and unmatched-event lookup.
+queries, and unmatched-event lookup. Migrations 0004–0006 add file
+activity/USN state, network evidence, and P11 diagnostic rule/task/report/
+execution tables. Migration 0007 adds `profiler_runs` and `profiler_samples`;
+migration 0008 adds `diagnostic_history`, history process/tag indexes,
+`knowledge_cases`, `knowledge_case_tags`, and `knowledge_exports`. Their
+semantics are summarized below and in the [data model](data-model.md).
 
 Before publishing a replacement, storage verifies that each referenced source
 event exists in the target session. The replacement transaction deletes and
@@ -171,12 +179,95 @@ source validation chunks, and transaction rows.
 ## ETL files
 
 Live capture writes a native ETL file under the configured ETL directory and
-stores its path on the session. Replaying an existing ETL file creates a
-completed session and reads supported process lifecycle events through
-ferrisetw `FileTrace`. The original ETL is retained and referenced by path.
-Replay counts decoded process records, ignored events, parse errors, batches,
-and decoder backpressure. ETL read and close failures are returned with path
-context.
+stores its path on the session. Replaying an existing ETL file creates a new
+session and reads supported process lifecycle events through ferrisetw
+`FileTrace`. The original ETL is retained and referenced by path. Replay
+returns counts for decoded process records, persisted events, ignored events,
+decode errors, callback panics, write-failed events, discarded queued events,
+decoder backpressure waits, and committed batches, plus the last decode error.
+
+A successful replay finalizes the session as completed and persists decode
+errors, callback panics, and any callback-panic note in the session error. A
+write or decoder failure finalizes the session as failed; unpersisted
+write-failed and discarded queued rows are recorded in the session's
+storage-queue drops, and the error message includes read, persisted,
+write-failed, and discarded counts. Read and close failures are returned with
+path context. ETL replay occupies the storage worker and is rejected while
+live ETW recording is active. There is no user-facing ETL cancellation path:
+the internal cancellation flag only stops the decoder after a storage write
+failure or a disconnected channel. The bounded decoder channel blocks the
+decoder under backpressure and counts waits. No resume marker is written, so
+re-importing the same ETL file creates another replay session.
+
+## Profiler storage, flush, and recovery
+
+Migration 0007 adds profiler runs and samples. `StorageService` exposes
+asynchronous create/insert/finish/list/get/query methods so desktop callers do
+not open SQLite. `profiler_runs` records lifecycle state, light/deep depth, bounded
+config and statistics JSON, sample and drop totals, and last error.
+`profiler_samples` stores per-run unique sample IDs, raw QPC timestamps,
+optional PID, non-null TID, optional process-instance ID, stack and symbol
+status, and a bounded sample payload with keyset indexes. A sample insert batch
+is atomic and capped at 10,000 samples; duplicate sample IDs in the same run
+are ignored, and inserts are rejected after the run reaches a terminal state.
+
+The desktop Advanced Profiler worker flushes collected samples in batches of
+256 or every 250 ms and splits every write into storage-capped chunks of at
+most 10,000 samples. On stop it drains accepted samples and calls
+`stop_with_samples`; retained queued samples and counters are persisted even
+when ETW shutdown reports an error. A sample chunk that fails to persist is
+counted as a storage drop and recorded in run statistics and last error.
+Startup recovery marks a persisted `recording` profiler run `interrupted` with
+an end time and error; committed sample batches remain available. Samples that
+were accepted into worker memory but never committed are lost, and there is no
+resume path. The main function waits for background storage holders, including
+the profiler worker completing final ETW stop and run finalization, before
+shutting the storage service down.
+
+QPC bounds in profiler sample queries are compared only within one run. QPC
+timestamps are not wall-clock timestamps, and PID/TID do not by themselves
+establish a process instance.
+
+## Knowledge storage and archive semantics
+
+Migration 0008 adds local knowledge metadata. `diagnostic_history` stores a
+versioned P15 report snapshot with task ID, exact interval, scenario, case
+type, severity, algorithm version, editable notes, tags, and archive state;
+process filters and tags use separate indexed tables. `knowledge_cases` stores
+user-authored case fields, bounded evidence and candidates with separate
+`RuleFinding`/`AiInference` origins, optional explicit confirmation, and
+archive state. `knowledge_exports` stores metadata for successful exports only
+(template, format, redaction flag, optional history reference, creation time),
+never report content or destination path.
+
+Deleting a history row is reference-aware: if any `knowledge_cases` or
+`knowledge_exports` row references it, the transaction archives the history
+row instead of removing it, preserving the link and full P15 snapshot. Only an
+unreferenced history row is deleted. The originating diagnostic task and raw
+evidence are never deleted by knowledge operations. Case archival is
+independent and reversible. Search and listing use validated keyset pages
+(maximum storage page size 100); archived rows are excluded unless requested.
+Case evidence is capped at 256 references and candidates at 32 per origin, with
+separate `evidence_truncated` and `candidates_truncated` flags; see the
+[data model](data-model.md). The desktop's 50-row pages with look-ahead,
+background reply correlation, and case-draft isolation are UI-level behavior
+over these storage APIs.
+
+## Metric retention
+
+Metric retention is configured through `StorageService::set_metric_retention`
+and is disabled by default. It deletes only `metric_samples` older than the
+cutoff; monitor run rows, profiler runs/samples, diagnostics, knowledge, and
+ETL files are not purged by this path. The storage worker checks due retention
+about every 60 seconds. Each pass deletes bounded batches of up to 4,096 rows
+until the expired backlog is drained, a pass row budget of 131,072 rows is
+reached, or the first batch has consumed the 10 ms time budget. If a budget
+ends the pass while a full batch was deleted, the worker records the backlog as
+pending and continues on a later loop tick after servicing pending controls and
+events. A deletion error stops that pass, is recorded in metric statistics,
+and does not set the pending flag. Callers can also invoke the bounded
+single-batch `purge_metrics_before` API directly. No unbounded cleanup
+transaction is used.
 
 ## Errors and loss accounting
 
@@ -191,13 +282,38 @@ was synchronous. Background batch failures are also reflected in the shared
 statistics and written to stderr. The service does not silently retry an
 ambiguous transaction.
 
+## Operational limits
+
+- Historical process analysis runs on a separate read/write connection after a
+  storage flush and captures a maximum event ID. Events written after that
+  snapshot are excluded from the pass. Only one historical analysis task may
+  run per service instance, and cancellation is cooperative at page, record,
+  validation-chunk, and transaction boundaries rather than an interrupt of an
+  active SQLite call.
+- Live ETW recording and ETL replay cannot run together on the storage worker.
+  ETL replay has no user cancellation and no resume marker across repeated
+  imports.
+- Profiler startup recovery only marks an interrupted run; samples still in
+  worker memory are not recovered. There is no profiler retention or delete API
+  in this version.
+- Metric retention is the only automatic cleanup path and covers only metric
+  samples. Diagnostics, knowledge, profiler, and ETL files are not purged
+  automatically, and retention is disabled by default.
+- Knowledge deletion archives a history row whenever a case or export links to
+  it; content removal is not immediate while links remain. Source diagnostic
+  tasks and raw evidence are never deleted by knowledge operations.
+- Plugin package state lives outside SQLite and is serialized only within one
+  process; there is no cross-process store lock.
+
 ## Validation boundaries
 
-Unit and integration tests cover migration (including v2-to-v3 upgrade), WAL
-mode, keyset and PID queries,
+Unit and integration tests cover schema migrations (including v2-to-v3,
+v5-to-current, and v7-to-v8 upgrades), WAL mode, keyset and PID queries,
 session terminal enforcement, exclusive database ownership, bounded queue
-pressure, accepted-event draining, abrupt-process recovery, and a one-million
-synthetic-event persistence/query workload. A Windows integration test starts
+pressure, accepted-event draining, abrupt-process recovery, profiler run/sample
+lifecycle and recovery, knowledge delete/archive preservation and truncation
+flags, bounded multi-batch retention, and a one-million synthetic-event
+persistence/query workload. A Windows integration test starts
 real ETW, captures ETL, checks a child process's persisted start/exit events,
 then replays the ETL. P7 storage tests check burst evidence and raw-event
 traceability, unknown versus incomplete collection status, canceled recompute

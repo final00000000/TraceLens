@@ -21,7 +21,7 @@ use tracelens_model::TraceEvent;
 use tracelens_network::NetworkEvent;
 
 use crate::StorageError;
-use crate::etl::{EtlReplayStats, import_etl_file};
+use crate::etl::{EtlReplayStats, import_etl_file_recording_stats};
 use crate::store::knowledge::{
     DiagnosticHistoryQuery, KnowledgeCaseQuery, KnowledgeCursor, NewDiagnosticHistory,
     NewKnowledgeCase, NewKnowledgeExport, StoredDiagnosticHistory, StoredKnowledgeCase,
@@ -41,7 +41,19 @@ use crate::store::{
 
 const CONTROL_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const USN_SYNC_BUFFER_BYTES: usize = 1024 * 1024;
+const METRIC_RETENTION_INTERVAL: Duration = Duration::from_secs(60);
+const METRIC_RETENTION_PURGE_BATCH: usize = 4_096;
+const METRIC_RETENTION_PURGE_ROW_BUDGET: u64 = 131_072;
+const METRIC_RETENTION_PURGE_TIME_BUDGET: Duration = Duration::from_millis(10);
+const CONTROL_QUERY_DRAIN_BATCHES: usize = 4;
 type EtlReloadResult = (StoredSession, EtlReplayStats);
+
+fn metric_queue_sample_limit(options: &StorageServiceOptions) -> u64 {
+    options
+        .ingest_queue_capacity
+        .saturating_add(options.batch_size)
+        .max(1) as u64
+}
 pub type MetricSourceFactory =
     Box<dyn FnOnce() -> Result<Box<dyn MetricSource>, String> + Send + 'static>;
 
@@ -168,6 +180,7 @@ struct SharedMetricStats {
     write_failed_samples: AtomicU64,
     batches_committed: AtomicU64,
     write_errors: AtomicU64,
+    queued_samples: AtomicU64,
     last_error: Mutex<Option<String>>,
 }
 
@@ -189,6 +202,50 @@ impl SharedMetricStats {
         self.write_errors.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut last_error) = self.last_error.lock() {
             *last_error = Some(error.to_string());
+        }
+    }
+
+    fn try_reserve_samples(&self, count: u64, limit: u64) -> bool {
+        let mut current = self.queued_samples.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = current.checked_add(count) else {
+                return false;
+            };
+            // Always allow one group batch to enter an empty queue so a single
+            // process-heavy sample interval is not rejected outright.
+            let effective_limit = if current == 0 {
+                limit.max(count)
+            } else {
+                limit
+            };
+            if next > effective_limit {
+                return false;
+            }
+            match self.queued_samples.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    fn release_queued_samples(&self, count: u64) {
+        let mut current = self.queued_samples.load(Ordering::Relaxed);
+        loop {
+            let next = current.saturating_sub(count);
+            match self.queued_samples.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
         }
     }
 }
@@ -266,6 +323,7 @@ struct MetricRunIngress {
     accepting_samples: bool,
     accepting_external: bool,
     queue_drops: u64,
+    write_dropped_samples: u64,
 }
 
 impl SharedStats {
@@ -409,6 +467,7 @@ pub struct StorageService {
     shared_network_live_status: Arc<Mutex<NetworkCollectorLiveStatus>>,
     ingress: Arc<Mutex<HashMap<i64, IngressState>>>,
     metric_ingress: Arc<Mutex<HashMap<i64, MetricRunIngress>>>,
+    metric_queue_sample_limit: u64,
     database_path: PathBuf,
     analysis_active: Arc<AtomicBool>,
     analysis_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
@@ -759,6 +818,7 @@ impl StorageService {
         let worker_stats = Arc::clone(&shared_stats);
         let worker_ingress = Arc::clone(&ingress);
         let worker_metric_stats = Arc::clone(&shared_metric_stats);
+        let metric_queue_sample_limit = metric_queue_sample_limit(&options);
         let worker_network_stats = Arc::clone(&shared_network_stats);
         let worker_network_live_status = Arc::clone(&shared_network_live_status);
         let worker_metric_ingress = Arc::clone(&metric_ingress);
@@ -796,6 +856,7 @@ impl StorageService {
                 shared_network_live_status,
                 ingress,
                 metric_ingress,
+                metric_queue_sample_limit,
                 database_path,
                 analysis_active: Arc::new(AtomicBool::new(false)),
                 analysis_cancel: Arc::new(Mutex::new(None)),
@@ -1107,53 +1168,75 @@ impl StorageService {
     }
 
     /// Blocking submission for background import and test workers. Never call this from UI code.
+    ///
+    /// The shared ingress lock is only held for the acceptance check and the
+    /// non-blocking enqueue attempt. When the queue is full the guard is released
+    /// before waiting so the single storage worker can acquire ingress, drain the
+    /// queue, or process a finish/stop request that closes ingress.
     pub fn submit_blocking(&self, session_id: i64, event: TraceEvent) -> Result<(), IngestError> {
-        let mut ingress = self
-            .ingress
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(session) = ingress.get_mut(&session_id) else {
-            self.shared_stats
-                .dropped_events
-                .fetch_add(1, Ordering::Relaxed);
-            return Err(IngestError::SessionNotAccepting { session_id, event });
-        };
-        if !session.accepting_events {
-            self.shared_stats
-                .dropped_events
-                .fetch_add(1, Ordering::Relaxed);
-            return Err(IngestError::SessionNotAccepting { session_id, event });
-        }
-        let queued = QueuedEvent { session_id, event };
-        match self.events.try_send(queued) {
-            Ok(()) => {
-                self.shared_stats
-                    .submitted_events
-                    .fetch_add(1, Ordering::Relaxed);
-                Ok(())
-            }
-            Err(TrySendError::Full(queued)) => {
-                self.shared_stats
-                    .backpressure_waits
-                    .fetch_add(1, Ordering::Relaxed);
-                if let Err(error) = self.events.send(queued) {
+        let mut queued = QueuedEvent { session_id, event };
+        let mut waited = false;
+        let mut spins = 0_u32;
+        loop {
+            {
+                let mut ingress = self
+                    .ingress
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(session) = ingress.get_mut(&session_id) else {
                     self.shared_stats
                         .dropped_events
                         .fetch_add(1, Ordering::Relaxed);
-                    return Err(IngestError::WorkerStopped {
-                        session_id: error.0.session_id,
-                        event: error.0.event,
+                    return Err(IngestError::SessionNotAccepting {
+                        session_id,
+                        event: queued.event,
+                    });
+                };
+                if !session.accepting_events {
+                    self.shared_stats
+                        .dropped_events
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(IngestError::SessionNotAccepting {
+                        session_id,
+                        event: queued.event,
                     });
                 }
-                self.shared_stats
-                    .submitted_events
-                    .fetch_add(1, Ordering::Relaxed);
-                Ok(())
+                match self.events.try_send(queued) {
+                    Ok(()) => {
+                        self.shared_stats
+                            .submitted_events
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Ok(());
+                    }
+                    Err(TrySendError::Full(returned)) => {
+                        queued = returned;
+                        if !waited {
+                            waited = true;
+                            self.shared_stats
+                                .backpressure_waits
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    Err(TrySendError::Disconnected(returned)) => {
+                        self.shared_stats
+                            .dropped_events
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Err(IngestError::WorkerStopped {
+                            session_id: returned.session_id,
+                            event: returned.event,
+                        });
+                    }
+                }
             }
-            Err(TrySendError::Disconnected(queued)) => Err(IngestError::WorkerStopped {
-                session_id: queued.session_id,
-                event: queued.event,
-            }),
+            // Release ingress while waiting for queue capacity. A finish/stop
+            // request can therefore close ingress and reject this event instead
+            // of deadlocking the storage worker.
+            spins = spins.saturating_add(1);
+            if spins.is_multiple_of(64) {
+                thread::sleep(Duration::from_millis(1));
+            } else {
+                thread::yield_now();
+            }
         }
     }
 
@@ -1351,6 +1434,7 @@ impl StorageService {
             &self.shared_metric_stats,
             &self.metric_ingress,
             false,
+            self.metric_queue_sample_limit,
         )
     }
 
@@ -2044,7 +2128,10 @@ fn storage_worker(
     let mut metric_collectors = HashMap::<i64, MetricCollector>::new();
     let mut metric_retention: Option<Duration> = None;
     let mut last_retention = Instant::now();
+    let mut retention_pending = false;
     let mut last_flush = Instant::now();
+    let mut last_metric_flush = Instant::now();
+    let mut metric_batch_samples = 0_usize;
     let mut running = true;
     while running {
         let mut did_work = false;
@@ -2072,6 +2159,10 @@ fn storage_worker(
                 &mut metric_retention,
             );
             last_flush = Instant::now();
+            metric_batch_samples = metric_batch_sample_count(&metric_batch);
+            if metric_batch.is_empty() {
+                last_metric_flush = Instant::now();
+            }
             if !running {
                 break;
             }
@@ -2109,16 +2200,23 @@ fn storage_worker(
         }
 
         if let Some(capture) = active.as_mut() {
-            while let Ok(event) = capture.collector.try_recv() {
-                batch.push(QueuedEvent {
-                    session_id: capture.session_id,
-                    event,
-                });
-                stats.submitted_events.fetch_add(1, Ordering::Relaxed);
-                did_work = true;
-                if batch.len() >= options.batch_size {
-                    flush_events_in_background(&mut store, &mut batch, &stats);
-                    last_flush = Instant::now();
+            // Bound work per worker tick so an always-full ETW collector queue
+            // cannot starve stop/query/settings controls.
+            for _ in 0..options.batch_size {
+                match capture.collector.try_recv() {
+                    Ok(event) => {
+                        batch.push(QueuedEvent {
+                            session_id: capture.session_id,
+                            event,
+                        });
+                        stats.submitted_events.fetch_add(1, Ordering::Relaxed);
+                        did_work = true;
+                        if batch.len() >= options.batch_size {
+                            flush_events_in_background(&mut store, &mut batch, &stats);
+                            last_flush = Instant::now();
+                        }
+                    }
+                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
                 }
             }
             if let Err(error) =
@@ -2136,37 +2234,98 @@ fn storage_worker(
             publish_network_collector_status(capture, &network_live_status, &network_stats, true);
         }
 
+        let mut received_metric_samples = 0_usize;
         for _ in 0..options.batch_size {
             match metric_receiver.try_recv() {
                 Ok(metrics) => {
+                    metric_stats.release_queued_samples(metrics.samples.len() as u64);
+                    let sample_count = metrics.samples.len();
+                    received_metric_samples = received_metric_samples.saturating_add(sample_count);
+                    metric_batch_samples = metric_batch_samples.saturating_add(sample_count);
                     metric_batch.push(metrics);
                     did_work = true;
-                    if metric_batch.len() >= options.batch_size {
-                        flush_metrics_in_background(&mut store, &mut metric_batch, &metric_stats);
-                        last_flush = Instant::now();
+                    if metric_batch_samples >= options.batch_size {
+                        flush_metrics_in_background(
+                            &mut store,
+                            &mut metric_batch,
+                            &metric_stats,
+                            &metric_ingress,
+                            options.batch_size,
+                        );
+                        metric_batch_samples = 0;
+                        last_metric_flush = Instant::now();
+                    }
+                    // Bound metric work per worker tick so a large group batch
+                    // cannot delay controls behind many SQLite commits.
+                    if received_metric_samples >= options.batch_size {
+                        break;
                     }
                 }
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
         }
+        if metric_batch.is_empty() {
+            last_metric_flush = Instant::now();
+        }
 
-        if (!batch.is_empty() || !metric_batch.is_empty() || !network_batch.is_empty())
+        if (!batch.is_empty() || !network_batch.is_empty())
             && last_flush.elapsed() >= options.flush_interval
         {
             flush_events_in_background(&mut store, &mut batch, &stats);
-            flush_metrics_in_background(&mut store, &mut metric_batch, &metric_stats);
             flush_network_events(&mut store, &mut network_batch, &network_stats);
             last_flush = Instant::now();
             did_work = true;
         }
-        if metric_retention.is_some() && last_retention.elapsed() >= Duration::from_secs(60) {
-            if let Some(retention) = metric_retention
-                && let Some(cutoff) = SystemTime::now().checked_sub(retention)
-                && let Err(error) = store.purge_metrics_before(cutoff, options.batch_size)
-            {
-                metric_stats.record_error(&error);
+        // Metric flushing has its own deadline. Event/control activity must not
+        // indefinitely postpone a pending metric batch.
+        if !metric_batch.is_empty() && last_metric_flush.elapsed() >= options.flush_interval {
+            flush_metrics_in_background(
+                &mut store,
+                &mut metric_batch,
+                &metric_stats,
+                &metric_ingress,
+                options.batch_size,
+            );
+            metric_batch_samples = 0;
+            last_metric_flush = Instant::now();
+            did_work = true;
+        }
+        if let Some(retention) = metric_retention {
+            if retention_pending || last_retention.elapsed() >= METRIC_RETENTION_INTERVAL {
+                match SystemTime::now().checked_sub(retention) {
+                    Some(cutoff) => {
+                        let outcome = purge_expired_metrics(
+                            &mut store,
+                            cutoff,
+                            METRIC_RETENTION_PURGE_BATCH,
+                            METRIC_RETENTION_PURGE_ROW_BUDGET,
+                            METRIC_RETENTION_PURGE_TIME_BUDGET,
+                        );
+                        if outcome.removed > 0 {
+                            did_work = true;
+                        }
+                        let had_error = outcome.first_error.is_some();
+                        if let Some(error) = outcome.first_error {
+                            metric_stats.record_error(&error);
+                        }
+                        retention_pending = outcome.more_due && !had_error;
+                        if retention_pending {
+                            // The per-tick budget ended while a full batch was
+                            // still deleted. Continue on the next worker loop
+                            // after servicing pending controls/events.
+                            did_work = true;
+                        } else {
+                            last_retention = Instant::now();
+                        }
+                    }
+                    None => {
+                        retention_pending = false;
+                        last_retention = Instant::now();
+                    }
+                }
             }
-            last_retention = Instant::now();
+        } else {
+            retention_pending = false;
         }
         if !did_work {
             match control_receiver.recv_timeout(CONTROL_POLL_INTERVAL) {
@@ -2193,6 +2352,10 @@ fn storage_worker(
                         &mut metric_retention,
                     );
                     last_flush = Instant::now();
+                    metric_batch_samples = metric_batch_sample_count(&metric_batch);
+                    if metric_batch.is_empty() {
+                        last_metric_flush = Instant::now();
+                    }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -2209,9 +2372,16 @@ fn storage_worker(
         }
     }
     while let Ok(metrics) = metric_receiver.try_recv() {
+        metric_stats.release_queued_samples(metrics.samples.len() as u64);
         metric_batch.push(metrics);
-        if metric_batch.len() >= options.batch_size {
-            flush_metrics_in_background(&mut store, &mut metric_batch, &metric_stats);
+        if metric_batch_sample_count(&metric_batch) >= options.batch_size {
+            flush_metrics_in_background(
+                &mut store,
+                &mut metric_batch,
+                &metric_stats,
+                &metric_ingress,
+                options.batch_size,
+            );
         }
     }
     while let Ok(network_event) = network_event_receiver.try_recv() {
@@ -2223,7 +2393,13 @@ fn storage_worker(
     flush_network_events(&mut store, &mut network_batch, &network_stats);
     // A process shutdown can happen before the UI has requested a normal stop.
     // Mark still-recording monitor runs interrupted after all accepted metrics drain.
-    flush_metrics_in_background(&mut store, &mut metric_batch, &metric_stats);
+    flush_metrics_in_background(
+        &mut store,
+        &mut metric_batch,
+        &metric_stats,
+        &metric_ingress,
+        options.batch_size,
+    );
     if let Err(error) = stop_active_metric_runs(
         &mut store,
         &mut metric_batch,
@@ -2318,26 +2494,42 @@ fn handle_control(
             session_id,
             response,
         } => {
-            let result =
-                drain_event_receiver(event_receiver, batch, options.batch_size, store, stats)
-                    .and_then(|()| {
-                        drain_network_event_receiver(network_event_receiver, network_batch)
-                    })
-                    .and_then(|()| flush_network_batch(store, network_batch, network_stats))
-                    .and_then(|()| {
-                        stop_live_capture(
-                            session_id,
-                            store,
-                            batch,
-                            network_batch,
-                            active,
-                            options,
-                            stats,
-                            network_stats,
-                            network_live_status,
-                            ingress,
-                        )
-                    });
+            // Accumulate pre-stop drain/flush errors but always run the capture
+            // teardown and terminal session update.
+            let mut errors = Vec::new();
+            if let Err(error) = drain_event_receiver(
+                event_receiver,
+                batch,
+                options.batch_size,
+                barrier_drain_limit(options),
+                store,
+                stats,
+            ) {
+                errors.push(format!("drain queued events before stop: {error}"));
+            }
+            if let Err(error) = drain_network_event_receiver(
+                network_event_receiver,
+                network_batch,
+                options.batch_size,
+                barrier_drain_limit(options),
+                store,
+                network_stats,
+            ) {
+                errors.push(format!("drain queued network events before stop: {error}"));
+            }
+            let result = stop_live_capture(
+                session_id,
+                store,
+                batch,
+                network_batch,
+                active,
+                options,
+                stats,
+                network_stats,
+                network_live_status,
+                ingress,
+                errors,
+            );
             let _ = response.send(result);
         }
         Control::QueryFileActivity { query, response } => {
@@ -2351,27 +2543,51 @@ fn handle_control(
             let _ = response.send(result);
         }
         Control::QueryNetworkEvents { query, response } => {
-            let result = drain_network_event_receiver(network_event_receiver, network_batch)
-                .and_then(|()| flush_network_batch(store, network_batch, network_stats))
-                .and_then(|()| store.query_network_events(&query));
+            let result = drain_network_event_receiver(
+                network_event_receiver,
+                network_batch,
+                options.batch_size,
+                query_drain_limit(options),
+                store,
+                network_stats,
+            )
+            .and_then(|()| store.query_network_events(&query));
             let _ = response.send(result);
         }
         Control::QueryNetworkConnections { query, response } => {
-            let result = drain_network_event_receiver(network_event_receiver, network_batch)
-                .and_then(|()| flush_network_batch(store, network_batch, network_stats))
-                .and_then(|()| store.query_network_connections(&query));
+            let result = drain_network_event_receiver(
+                network_event_receiver,
+                network_batch,
+                options.batch_size,
+                query_drain_limit(options),
+                store,
+                network_stats,
+            )
+            .and_then(|()| store.query_network_connections(&query));
             let _ = response.send(result);
         }
         Control::QueryNetworkProcessRanking { query, response } => {
-            let result = drain_network_event_receiver(network_event_receiver, network_batch)
-                .and_then(|()| flush_network_batch(store, network_batch, network_stats))
-                .and_then(|()| store.query_network_process_ranking(&query));
+            let result = drain_network_event_receiver(
+                network_event_receiver,
+                network_batch,
+                options.batch_size,
+                query_drain_limit(options),
+                store,
+                network_stats,
+            )
+            .and_then(|()| store.query_network_process_ranking(&query));
             let _ = response.send(result);
         }
         Control::QueryNetworkAnomalies { query, response } => {
-            let result = drain_network_event_receiver(network_event_receiver, network_batch)
-                .and_then(|()| flush_network_batch(store, network_batch, network_stats))
-                .and_then(|()| store.query_network_anomalies(&query));
+            let result = drain_network_event_receiver(
+                network_event_receiver,
+                network_batch,
+                options.batch_size,
+                query_drain_limit(options),
+                store,
+                network_stats,
+            )
+            .and_then(|()| store.query_network_anomalies(&query));
             let _ = response.send(result);
         }
         Control::RecordNetworkStatistics {
@@ -2418,28 +2634,59 @@ fn handle_control(
                     "stop a live ETW capture with stop_live_session before finishing it".to_owned(),
                 ))
             } else {
-                drain_event_receiver(event_receiver, batch, options.batch_size, store, stats)
-                    .and_then(|()| {
-                        drain_network_event_receiver(network_event_receiver, network_batch)
-                    })
-                    .and_then(|()| flush_network_batch(store, network_batch, network_stats))
-                    .and_then(|()| flush_events(store, batch, stats))
-                    .and_then(|()| {
-                        let mut statistics = statistics;
-                        statistics.storage_queue_drops = statistics
-                            .storage_queue_drops
-                            .saturating_add(session_queue_drops(ingress, session_id));
-                        store.finish_session(session_id, state, SystemTime::now(), &statistics)
-                    })
+                let mut errors = Vec::new();
+                if let Err(error) = drain_event_receiver(
+                    event_receiver,
+                    batch,
+                    options.batch_size,
+                    barrier_drain_limit(options),
+                    store,
+                    stats,
+                ) {
+                    errors.push(format!("drain queued events before finish: {error}"));
+                }
+                if let Err(error) = drain_network_event_receiver(
+                    network_event_receiver,
+                    network_batch,
+                    options.batch_size,
+                    barrier_drain_limit(options),
+                    store,
+                    network_stats,
+                ) {
+                    errors.push(format!(
+                        "drain queued network events before finish: {error}"
+                    ));
+                }
+                let mut statistics = statistics;
+                statistics.storage_queue_drops = statistics
+                    .storage_queue_drops
+                    .saturating_add(session_queue_drops(ingress, session_id));
+                let (state, statistics) = if errors.is_empty() {
+                    (state, statistics)
+                } else {
+                    let message = errors.join("; ");
+                    statistics.last_error = Some(match statistics.last_error.take() {
+                        Some(existing) => format!("{existing}; {message}"),
+                        None => message,
+                    });
+                    (SessionState::Failed, statistics)
+                };
+                store
+                    .finish_session(session_id, state, SystemTime::now(), &statistics)
                     .and_then(|()| store.get_session(session_id))
             };
             let _ = response.send(result);
         }
         Control::QueryEvents { query, response } => {
-            let result =
-                drain_event_receiver(event_receiver, batch, options.batch_size, store, stats)
-                    .and_then(|()| flush_events(store, batch, stats))
-                    .and_then(|()| store.query_events(&query));
+            let result = drain_event_receiver(
+                event_receiver,
+                batch,
+                options.batch_size,
+                query_drain_limit(options),
+                store,
+                stats,
+            )
+            .and_then(|()| store.query_events(&query));
             let _ = response.send(result);
         }
         Control::QueryEventById {
@@ -2447,10 +2694,15 @@ fn handle_control(
             event_id,
             response,
         } => {
-            let result =
-                drain_event_receiver(event_receiver, batch, options.batch_size, store, stats)
-                    .and_then(|()| flush_events(store, batch, stats))
-                    .and_then(|()| store.query_event_by_id(session_id, event_id));
+            let result = drain_event_receiver(
+                event_receiver,
+                batch,
+                options.batch_size,
+                query_drain_limit(options),
+                store,
+                stats,
+            )
+            .and_then(|()| store.query_event_by_id(session_id, event_id));
             let _ = response.send(result);
         }
         Control::QueryRelations { query, response } => {
@@ -2481,6 +2733,7 @@ fn handle_control(
                                 accepting_samples: true,
                                 accepting_external: true,
                                 queue_drops: 0,
+                                write_dropped_samples: 0,
                             },
                         );
                     store.get_monitor_run(run_id)
@@ -2505,11 +2758,13 @@ fn handle_control(
                                 accepting_samples: true,
                                 accepting_external: true,
                                 queue_drops: 0,
+                                write_dropped_samples: 0,
                             },
                         );
                     let submit_sender = metric_sender.clone();
                     let submit_stats = Arc::clone(metric_stats);
                     let submit_ingress = Arc::clone(metric_ingress);
+                    let submit_sample_limit = metric_queue_sample_limit(options);
                     match MetricCollector::start_with_factory(
                         run_id,
                         factory,
@@ -2522,6 +2777,7 @@ fn handle_control(
                                 &submit_stats,
                                 &submit_ingress,
                                 true,
+                                submit_sample_limit,
                             )
                             .map_err(|error| error.to_string())
                         },
@@ -2613,6 +2869,7 @@ fn handle_control(
                 store,
                 metric_batch,
                 options.batch_size,
+                barrier_drain_limit(options),
                 metric_stats,
                 metric_ingress,
                 metric_collectors,
@@ -2660,6 +2917,7 @@ fn handle_control(
                 store,
                 metric_batch,
                 options.batch_size,
+                barrier_drain_limit(options),
                 metric_stats,
                 metric_ingress,
             );
@@ -2673,10 +2931,11 @@ fn handle_control(
                 metric_receiver,
                 metric_batch,
                 options.batch_size,
+                query_drain_limit(options),
                 store,
                 metric_stats,
+                metric_ingress,
             )
-            .and_then(|()| flush_metrics(store, metric_batch, metric_stats))
             .and_then(|()| store.get_monitor_run(run_id));
             let _ = response.send(result);
         }
@@ -2685,10 +2944,11 @@ fn handle_control(
                 metric_receiver,
                 metric_batch,
                 options.batch_size,
+                query_drain_limit(options),
                 store,
                 metric_stats,
+                metric_ingress,
             )
-            .and_then(|()| flush_metrics(store, metric_batch, metric_stats))
             .and_then(|()| store.query_metrics(&query));
             let _ = response.send(result);
         }
@@ -2820,10 +3080,15 @@ fn handle_control(
             session_id,
             response,
         } => {
-            let result =
-                drain_event_receiver(event_receiver, batch, options.batch_size, store, stats)
-                    .and_then(|()| flush_events(store, batch, stats))
-                    .and_then(|()| store.get_session(session_id));
+            let result = drain_event_receiver(
+                event_receiver,
+                batch,
+                options.batch_size,
+                query_drain_limit(options),
+                store,
+                stats,
+            )
+            .and_then(|()| store.get_session(session_id));
             let _ = response.send(result);
         }
         Control::ListSessions {
@@ -2900,31 +3165,55 @@ fn handle_control(
             let _ = response.send(result);
         }
         Control::Flush { response } => {
-            let result =
-                drain_event_receiver(event_receiver, batch, options.batch_size, store, stats)
-                    .and_then(|()| flush_events(store, batch, stats))
-                    .and_then(|()| {
-                        drain_network_event_receiver(network_event_receiver, network_batch)
-                    })
-                    .and_then(|()| flush_network_batch(store, network_batch, network_stats))
-                    .and_then(|()| {
-                        drain_metric_receiver(
-                            metric_receiver,
-                            metric_batch,
-                            options.batch_size,
-                            store,
-                            metric_stats,
-                        )
-                    })
-                    .and_then(|()| flush_metrics(store, metric_batch, metric_stats))
-                    .map(|()| stats.snapshot());
+            let result = drain_event_receiver(
+                event_receiver,
+                batch,
+                options.batch_size,
+                barrier_drain_limit(options),
+                store,
+                stats,
+            )
+            .and_then(|()| {
+                drain_network_event_receiver(
+                    network_event_receiver,
+                    network_batch,
+                    options.batch_size,
+                    barrier_drain_limit(options),
+                    store,
+                    network_stats,
+                )
+            })
+            .and_then(|()| {
+                drain_metric_receiver(
+                    metric_receiver,
+                    metric_batch,
+                    options.batch_size,
+                    barrier_drain_limit(options),
+                    store,
+                    metric_stats,
+                    metric_ingress,
+                )
+            })
+            .map(|()| stats.snapshot());
             let _ = response.send(result);
         }
         Control::Shutdown { response } => {
-            let drain_result =
-                drain_event_receiver(event_receiver, batch, options.batch_size, store, stats);
-            let network_drain_result =
-                drain_network_event_receiver(network_event_receiver, network_batch);
+            let drain_result = drain_event_receiver(
+                event_receiver,
+                batch,
+                options.batch_size,
+                barrier_drain_limit(options),
+                store,
+                stats,
+            );
+            let network_drain_result = drain_network_event_receiver(
+                network_event_receiver,
+                network_batch,
+                options.batch_size,
+                barrier_drain_limit(options),
+                store,
+                network_stats,
+            );
             let stop_result = stop_active_capture(
                 store,
                 batch,
@@ -2940,16 +3229,15 @@ fn handle_control(
                 metric_receiver,
                 metric_batch,
                 options.batch_size,
+                barrier_drain_limit(options),
                 store,
                 metric_stats,
+                metric_ingress,
             );
             let result = drain_result
                 .and(stop_result)
-                .and_then(|()| flush_events(store, batch, stats))
                 .and(network_drain_result)
-                .and_then(|()| flush_network_batch(store, network_batch, network_stats))
                 .and(metric_drain_result)
-                .and_then(|()| flush_metrics(store, metric_batch, metric_stats))
                 .and_then(|()| store.checkpoint());
             if let Some(response) = response {
                 let _ = response.send(result);
@@ -2980,7 +3268,19 @@ fn start_live_capture(
     let etl_path = options
         .etl_directory
         .join(format!("trace-session-{session_id}.etl"));
-    store.set_etl_path(session_id, &etl_path)?;
+    if let Err(error) = store.set_etl_path(session_id, &etl_path) {
+        let statistics = SessionStatistics {
+            last_error: Some(error.to_string()),
+            ..SessionStatistics::default()
+        };
+        let _ = store.finish_session(
+            session_id,
+            SessionState::Failed,
+            SystemTime::now(),
+            &statistics,
+        );
+        return Err(error);
+    }
     let collector_queue_capacity =
         collector_queue_capacity.unwrap_or(options.collector_queue_capacity);
     match FileActivityCollector::start(collector_queue_capacity) {
@@ -3080,6 +3380,7 @@ fn stop_live_capture(
     network_stats: &Arc<SharedNetworkStats>,
     network_live_status: &Arc<Mutex<NetworkCollectorLiveStatus>>,
     ingress: &Arc<Mutex<HashMap<i64, IngressState>>>,
+    initial_errors: Vec<String>,
 ) -> Result<StoredSession, StorageError> {
     let Some(mut capture) = active.take() else {
         return Err(StorageError::Configuration(
@@ -3093,24 +3394,53 @@ fn stop_live_capture(
         )));
     }
 
+    let mut errors = initial_errors;
+    // Preserve the last in-memory network counters in case the native stop
+    // query fails after closing the ETW session.
+    let pre_stop_network_stats = capture
+        .network_collector
+        .as_ref()
+        .and_then(|collector| collector.stats().ok());
+    let previous_live_network_stats = {
+        let status = network_live_status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (status.session_id == Some(session_id)).then(|| status.collector.clone())
+    };
     let network_collector_result = capture
         .network_collector
         .as_mut()
         .map(NetworkCollector::stop);
     let collector_result = capture.collector.stop();
     let file_collector_result = capture.file_activity_collector.stop();
-    let mut errors = Vec::new();
+
+    // Every failure is accumulated so teardown and session finalization always
+    // complete with accurate loss counters and a terminal state.
+    let mut process_batch_failures = 0_usize;
+    let mut first_process_batch_error = None;
     while let Ok(event) = capture.collector.try_recv() {
         batch.push(QueuedEvent { session_id, event });
         stats.submitted_events.fetch_add(1, Ordering::Relaxed);
-        if batch.len() >= options.batch_size {
-            flush_events(store, batch, stats)?;
+        if batch.len() >= options.batch_size
+            && let Err(error) = flush_events(store, batch, stats)
+        {
+            process_batch_failures += 1;
+            if first_process_batch_error.is_none() {
+                first_process_batch_error = Some(error);
+            }
         }
+    }
+    if let Some(error) = first_process_batch_error {
+        errors.push(format!(
+            "persist queued process events ({process_batch_failures} failed batch(es)): {error}"
+        ));
     }
     if let Err(error) = flush_events(store, batch, stats) {
         errors.push(format!("persist queued process events: {error}"));
     }
 
+    let mut network_batch_failures = 0_usize;
+    let mut first_network_batch_error = None;
     if let Some(collector) = capture.network_collector.as_ref() {
         while let Ok(event) = collector.try_recv() {
             network_batch.push(QueuedNetworkEvent { session_id, event });
@@ -3120,9 +3450,17 @@ fn stop_live_capture(
             if network_batch.len() >= options.batch_size
                 && let Err(error) = flush_network_batch(store, network_batch, network_stats)
             {
-                errors.push(format!("persist queued network events: {error}"));
+                network_batch_failures += 1;
+                if first_network_batch_error.is_none() {
+                    first_network_batch_error = Some(error);
+                }
             }
         }
+    }
+    if let Some(error) = first_network_batch_error {
+        errors.push(format!(
+            "persist queued network events ({network_batch_failures} failed batch(es)): {error}"
+        ));
     }
     if let Err(error) = flush_network_batch(store, network_batch, network_stats) {
         errors.push(format!("persist queued network events: {error}"));
@@ -3163,6 +3501,8 @@ fn stop_live_capture(
                 .as_ref()
                 .and_then(|collector| collector.stats().ok())
         })
+        .or(pre_stop_network_stats)
+        .or(previous_live_network_stats)
         .unwrap_or_default();
     let storage_delta =
         network_storage_delta(network_stats.snapshot(), &capture.network_storage_baseline);
@@ -3180,7 +3520,10 @@ fn stop_live_capture(
         callback_panics: final_network_stats.callback_panics,
         storage_queue_drops: storage_delta.dropped_events,
         storage_write_failed_events: storage_delta.write_failed_events,
-        last_decode_error: final_network_stats.last_decode_error.clone(),
+        last_decode_error: final_network_stats
+            .last_decode_error
+            .clone()
+            .or_else(|| capture.network_start_error.clone()),
         last_storage_error: storage_delta.last_error.clone(),
     };
     if let Err(error) = store.upsert_network_collection_statistics(session_id, &network_statistics)
@@ -3209,6 +3552,9 @@ fn stop_live_capture(
             combined.last_decode_error = file.last_error.clone();
         }
     }
+    if combined.last_decode_error.is_none() {
+        combined.last_decode_error = network_statistics.last_decode_error.clone();
+    }
     let state = if errors.is_empty() {
         SessionState::Completed
     } else {
@@ -3219,7 +3565,12 @@ fn stop_live_capture(
         .storage_queue_drops
         .saturating_add(capture.file_storage_drops);
     if !errors.is_empty() {
-        statistics.last_error = Some(errors.join("; "));
+        let mut message = errors.join("; ");
+        if let Some(decode_error) = combined.last_decode_error.as_deref() {
+            message.push_str("; ");
+            message.push_str(decode_error);
+        }
+        statistics.last_error = Some(message);
     }
     *network_live_status
         .lock()
@@ -3267,6 +3618,7 @@ fn stop_active_capture(
             network_stats,
             network_live_status,
             ingress,
+            Vec::new(),
         )
     {
         stats.record_error(&error);
@@ -3362,11 +3714,20 @@ fn publish_network_collector_status(
     let (available, collector, last_error) = match capture.network_collector.as_ref() {
         Some(network_collector) => match network_collector.stats() {
             Ok(collector) => (true, collector.clone(), collector.last_decode_error),
-            Err(error) => (
-                true,
-                NetworkCollectorStats::default(),
-                Some(error.to_string()),
-            ),
+            Err(error) => {
+                // Keep the last successful in-memory snapshot for this session
+                // instead of publishing zeroed loss counters and resetting the
+                // UI callback-rate window on a transient stats query failure.
+                let previous = shared_status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let collector = if previous.session_id == Some(capture.session_id) {
+                    previous.collector.clone()
+                } else {
+                    NetworkCollectorStats::default()
+                };
+                (true, collector, Some(error.to_string()))
+            }
         },
         None => (
             false,
@@ -3414,6 +3775,33 @@ fn network_storage_delta(
         last_error: (current.write_errors > baseline.write_errors)
             .then_some(current.last_error)
             .flatten(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn usn_journal_state_from_read(
+    volume_id: String,
+    volume_root: String,
+    journal_id: u64,
+    first_usn: i64,
+    observed_next_usn: i64,
+    batch_next_usn: i64,
+    continuity_status: UsnContinuityStatus,
+    gap_message: Option<String>,
+) -> StoredUsnJournalState {
+    StoredUsnJournalState {
+        volume_id,
+        volume_root,
+        journal_id,
+        last_read_usn: batch_next_usn,
+        first_usn,
+        // The read response's NextUsn is observed later than the pre-read
+        // query snapshot. NextUsn only advances, so the persisted upper bound
+        // must cover the read-time cursor even when writes happened in between.
+        next_usn: observed_next_usn.max(batch_next_usn),
+        continuity_status,
+        gap_message,
+        updated_at: SystemTime::now(),
     }
 }
 
@@ -3591,17 +3979,16 @@ fn sync_usn_journal_once(
             .iter()
             .flat_map(|change| change.to_activity_events())
             .collect::<Vec<_>>();
-        let state = StoredUsnJournalState {
+        let state = usn_journal_state_from_read(
             volume_id,
-            volume_root: info.volume.root,
-            journal_id: batch.journal_id,
-            last_read_usn: batch.next_usn,
-            first_usn: info.first_usn,
-            next_usn: info.next_usn,
+            info.volume.root,
+            batch.journal_id,
+            info.first_usn,
+            info.next_usn,
+            batch.next_usn,
             continuity_status,
             gap_message,
-            updated_at: SystemTime::now(),
-        };
+        );
         // Persist records and cursor atomically. A crash can neither advance the
         // cursor beyond its rows nor leave those rows committed with an old cursor.
         let inserted_events = store.insert_usn_batch_and_advance(None, &state, &events)?;
@@ -3686,17 +4073,30 @@ fn reload_etl(
     options: &StorageServiceOptions,
 ) -> Result<(StoredSession, EtlReplayStats), StorageError> {
     let session_id = store.create_session(&name, SystemTime::now(), Some(&path))?;
-    match import_etl_file(
+    match import_etl_file_recording_stats(
         store,
         session_id,
         &path,
         options.ingest_queue_capacity.clamp(1, 4096),
         options.batch_size,
     ) {
-        Ok(replay_stats) => {
+        Ok((replay_stats, Ok(()))) => {
+            let callback_panic_error = (replay_stats.callback_panics > 0).then(|| {
+                format!(
+                    "{} ETL replay callback panic(s) were isolated; later decoded records may be missing",
+                    replay_stats.callback_panics
+                )
+            });
+            let last_error = match (replay_stats.last_decode_error.clone(), callback_panic_error) {
+                (Some(decode), Some(panic)) => Some(format!("{decode}; {panic}")),
+                (Some(decode), None) => Some(decode),
+                (None, Some(panic)) => Some(panic),
+                (None, None) => None,
+            };
             let statistics = SessionStatistics {
                 decode_errors: replay_stats.decode_errors,
-                last_error: replay_stats.last_decode_error.clone(),
+                callback_panics: replay_stats.callback_panics,
+                last_error,
                 ..SessionStatistics::default()
             };
             store.finish_session(
@@ -3706,6 +4106,31 @@ fn reload_etl(
                 &statistics,
             )?;
             Ok((store.get_session(session_id)?, replay_stats))
+        }
+        Ok((replay_stats, Err(error))) => {
+            let unpersisted = replay_stats
+                .write_failed_events
+                .saturating_add(replay_stats.discarded_queued_events);
+            let statistics = SessionStatistics {
+                decode_errors: replay_stats.decode_errors,
+                callback_panics: replay_stats.callback_panics,
+                storage_queue_drops: unpersisted,
+                last_error: Some(format!(
+                    "{error}; ETL replay read {} event(s), persisted {}, write-failed {}, discarded {} queued event(s) after write failure",
+                    replay_stats.process_events_read,
+                    replay_stats.persisted_events,
+                    replay_stats.write_failed_events,
+                    replay_stats.discarded_queued_events
+                )),
+                ..SessionStatistics::default()
+            };
+            store.finish_session(
+                session_id,
+                SessionState::Failed,
+                SystemTime::now(),
+                &statistics,
+            )?;
+            Err(error)
         }
         Err(error) => {
             let statistics = SessionStatistics {
@@ -3723,26 +4148,57 @@ fn reload_etl(
     }
 }
 
+fn barrier_drain_limit(options: &StorageServiceOptions) -> usize {
+    options.ingest_queue_capacity.max(1)
+}
+
+fn query_drain_limit(options: &StorageServiceOptions) -> usize {
+    options
+        .batch_size
+        .saturating_mul(CONTROL_QUERY_DRAIN_BATCHES)
+        .max(1)
+        .min(options.ingest_queue_capacity.max(1))
+}
+
+fn metric_batch_sample_count(batch: &[QueuedMetrics]) -> usize {
+    batch.iter().fold(0_usize, |total, queued| {
+        total.saturating_add(queued.samples.len())
+    })
+}
+
 fn drain_event_receiver(
     receiver: &Receiver<QueuedEvent>,
     batch: &mut Vec<QueuedEvent>,
     batch_size: usize,
+    max_events: usize,
     store: &mut EventStore,
     stats: &Arc<SharedStats>,
 ) -> Result<(), StorageError> {
     let mut first_error = None;
-    while let Ok(event) = receiver.try_recv() {
-        batch.push(event);
-        if batch.len() >= batch_size
-            && let Err(error) = flush_events(store, batch, stats)
-            && first_error.is_none()
-        {
-            first_error = Some(error);
+    for _ in 0..max_events {
+        match receiver.try_recv() {
+            Ok(event) => {
+                batch.push(event);
+                if batch.len() >= batch_size
+                    && let Err(error) = flush_events(store, batch, stats)
+                    && first_error.is_none()
+                {
+                    first_error = Some(error);
+                }
+            }
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
         }
+    }
+    if !batch.is_empty()
+        && let Err(error) = flush_events(store, batch, stats)
+        && first_error.is_none()
+    {
+        first_error = Some(error);
     }
     first_error.map_or(Ok(()), Err)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn submit_metric_batch(
     run_id: i64,
     samples: Vec<MetricSample>,
@@ -3750,6 +4206,7 @@ fn submit_metric_batch(
     stats: &SharedMetricStats,
     ingress: &Arc<Mutex<HashMap<i64, MetricRunIngress>>>,
     collector: bool,
+    max_queued_samples: u64,
 ) -> Result<(), MetricIngestError> {
     if samples.is_empty() {
         return Ok(());
@@ -3787,6 +4244,21 @@ fn submit_metric_batch(
         });
     }
     let sample_count = samples.len();
+    // Count the queue limit in samples, not only in group-batch messages, so a
+    // high-process-count host cannot queue unbounded metric payloads.
+    if !stats.try_reserve_samples(sample_count as u64, max_queued_samples) {
+        run.queue_drops = run.queue_drops.saturating_add(sample_count as u64);
+        stats
+            .queue_saturated_samples
+            .fetch_add(sample_count as u64, Ordering::Relaxed);
+        stats
+            .dropped_samples
+            .fetch_add(sample_count as u64, Ordering::Relaxed);
+        return Err(MetricIngestError::QueueFull {
+            run_id,
+            sample_count,
+        });
+    }
     match sender.try_send(QueuedMetrics { run_id, samples }) {
         Ok(()) => {
             stats
@@ -3795,6 +4267,7 @@ fn submit_metric_batch(
             Ok(())
         }
         Err(TrySendError::Full(queued)) => {
+            stats.release_queued_samples(queued.samples.len() as u64);
             run.queue_drops = run.queue_drops.saturating_add(queued.samples.len() as u64);
             stats
                 .queue_saturated_samples
@@ -3808,6 +4281,7 @@ fn submit_metric_batch(
             })
         }
         Err(TrySendError::Disconnected(queued)) => {
+            stats.release_queued_samples(queued.samples.len() as u64);
             stats
                 .dropped_samples
                 .fetch_add(queued.samples.len() as u64, Ordering::Relaxed);
@@ -3823,18 +4297,36 @@ fn drain_metric_receiver(
     receiver: &Receiver<QueuedMetrics>,
     batch: &mut Vec<QueuedMetrics>,
     batch_size: usize,
+    max_items: usize,
     store: &mut EventStore,
     stats: &Arc<SharedMetricStats>,
+    ingress: &Arc<Mutex<HashMap<i64, MetricRunIngress>>>,
 ) -> Result<(), StorageError> {
     let mut first_error = None;
-    while let Ok(metrics) = receiver.try_recv() {
-        batch.push(metrics);
-        if batch.len() >= batch_size
-            && let Err(error) = flush_metrics(store, batch, stats)
-            && first_error.is_none()
-        {
-            first_error = Some(error);
+    let mut samples_in_batch = metric_batch_sample_count(batch);
+    for _ in 0..max_items {
+        match receiver.try_recv() {
+            Ok(metrics) => {
+                stats.release_queued_samples(metrics.samples.len() as u64);
+                samples_in_batch = samples_in_batch.saturating_add(metrics.samples.len());
+                batch.push(metrics);
+                if samples_in_batch >= batch_size {
+                    if let Err(error) = flush_metrics(store, batch, stats, ingress, batch_size)
+                        && first_error.is_none()
+                    {
+                        first_error = Some(error);
+                    }
+                    samples_in_batch = 0;
+                }
+            }
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
         }
+    }
+    if !batch.is_empty()
+        && let Err(error) = flush_metrics(store, batch, stats, ingress, batch_size)
+        && first_error.is_none()
+    {
+        first_error = Some(error);
     }
     first_error.map_or(Ok(()), Err)
 }
@@ -3842,11 +4334,33 @@ fn drain_metric_receiver(
 fn drain_network_event_receiver(
     receiver: &Receiver<QueuedNetworkEvent>,
     batch: &mut Vec<QueuedNetworkEvent>,
+    batch_size: usize,
+    max_events: usize,
+    store: &mut EventStore,
+    stats: &Arc<SharedNetworkStats>,
 ) -> Result<(), StorageError> {
-    while let Ok(event) = receiver.try_recv() {
-        batch.push(event);
+    let mut first_error = None;
+    for _ in 0..max_events {
+        match receiver.try_recv() {
+            Ok(event) => {
+                batch.push(event);
+                if batch.len() >= batch_size
+                    && let Err(error) = flush_network_batch(store, batch, stats)
+                    && first_error.is_none()
+                {
+                    first_error = Some(error);
+                }
+            }
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+        }
     }
-    Ok(())
+    if !batch.is_empty()
+        && let Err(error) = flush_network_batch(store, batch, stats)
+        && first_error.is_none()
+    {
+        first_error = Some(error);
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
 fn flush_network_batch(
@@ -3904,10 +4418,13 @@ fn flush_metrics(
     store: &mut EventStore,
     batch: &mut Vec<QueuedMetrics>,
     stats: &Arc<SharedMetricStats>,
+    ingress: &Arc<Mutex<HashMap<i64, MetricRunIngress>>>,
+    max_samples_per_batch: usize,
 ) -> Result<(), StorageError> {
     if batch.is_empty() {
         return Ok(());
     }
+    let max_samples_per_batch = max_samples_per_batch.max(1);
     let mut by_run = BTreeMap::<i64, Vec<MetricSample>>::new();
     for queued in batch.drain(..) {
         by_run
@@ -3917,22 +4434,31 @@ fn flush_metrics(
     }
     let mut first_error = None;
     for (run_id, samples) in by_run {
-        let count = samples.len() as u64;
-        match store.insert_metrics(run_id, &samples) {
-            Ok(inserted) => {
-                stats
-                    .persisted_samples
-                    .fetch_add(inserted, Ordering::Relaxed);
-                stats.batches_committed.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(error) => {
-                stats
-                    .write_failed_samples
-                    .fetch_add(count, Ordering::Relaxed);
-                stats.dropped_samples.fetch_add(count, Ordering::Relaxed);
-                stats.record_error(&error);
-                if first_error.is_none() {
-                    first_error = Some(error);
+        for chunk in samples.chunks(max_samples_per_batch) {
+            let count = chunk.len() as u64;
+            match store.insert_metrics(run_id, chunk) {
+                Ok(inserted) => {
+                    stats
+                        .persisted_samples
+                        .fetch_add(inserted, Ordering::Relaxed);
+                    stats.batches_committed.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(error) => {
+                    stats
+                        .write_failed_samples
+                        .fetch_add(count, Ordering::Relaxed);
+                    stats.dropped_samples.fetch_add(count, Ordering::Relaxed);
+                    stats.record_error(&error);
+                    if let Some(run) = ingress
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get_mut(&run_id)
+                    {
+                        run.write_dropped_samples = run.write_dropped_samples.saturating_add(count);
+                    }
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
                 }
             }
         }
@@ -3944,10 +4470,64 @@ fn flush_metrics_in_background(
     store: &mut EventStore,
     batch: &mut Vec<QueuedMetrics>,
     stats: &Arc<SharedMetricStats>,
+    ingress: &Arc<Mutex<HashMap<i64, MetricRunIngress>>>,
+    max_samples_per_batch: usize,
 ) {
-    if let Err(error) = flush_metrics(store, batch, stats) {
+    if let Err(error) = flush_metrics(store, batch, stats, ingress, max_samples_per_batch) {
         eprintln!("TraceLens background metric batch failed: {error}");
     }
+}
+
+#[derive(Default)]
+struct MetricPurgeOutcome {
+    removed: u64,
+    batches: usize,
+    more_due: bool,
+    first_error: Option<StorageError>,
+}
+
+/// Delete expired metric rows in bounded batches until the expired backlog is
+/// drained, the batch limit is not reached, or a row/time budget is exhausted.
+fn purge_expired_metrics(
+    store: &mut EventStore,
+    cutoff: SystemTime,
+    batch_size: usize,
+    row_budget: u64,
+    time_budget: Duration,
+) -> MetricPurgeOutcome {
+    let batch_size = batch_size.max(1);
+    let row_budget = row_budget.max(1);
+    let started = Instant::now();
+    let mut outcome = MetricPurgeOutcome::default();
+    loop {
+        if outcome.removed >= row_budget {
+            outcome.more_due = true;
+            break;
+        }
+        if outcome.batches > 0 && started.elapsed() >= time_budget {
+            outcome.more_due = true;
+            break;
+        }
+        let remaining_budget = row_budget - outcome.removed;
+        let limit = usize::try_from(remaining_budget)
+            .unwrap_or(usize::MAX)
+            .min(batch_size)
+            .max(1);
+        match store.purge_metrics_before(cutoff, limit) {
+            Ok(removed) => {
+                outcome.removed = outcome.removed.saturating_add(removed);
+                outcome.batches += 1;
+                if removed < limit as u64 {
+                    break;
+                }
+            }
+            Err(error) => {
+                outcome.first_error = Some(error);
+                break;
+            }
+        }
+    }
+    outcome
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3960,6 +4540,7 @@ fn finish_metric_run_worker(
     store: &mut EventStore,
     batch: &mut Vec<QueuedMetrics>,
     batch_size: usize,
+    max_drain_items: usize,
     stats: &Arc<SharedMetricStats>,
     ingress: &Arc<Mutex<HashMap<i64, MetricRunIngress>>>,
 ) -> Result<StoredMonitorRun, StorageError> {
@@ -3971,18 +4552,43 @@ fn finish_metric_run_worker(
         run.accepting_samples = false;
         run.accepting_external = false;
     }
-    drain_metric_receiver(receiver, batch, batch_size, store, stats)?;
-    flush_metrics(store, batch, stats)?;
-    let queue_drops = ingress
+    let mut errors = Vec::new();
+    if let Err(error) = drain_metric_receiver(
+        receiver,
+        batch,
+        batch_size,
+        max_drain_items,
+        store,
+        stats,
+        ingress,
+    ) {
+        errors.push(format!("drain queued metric samples: {error}"));
+    }
+    if let Err(error) = flush_metrics(store, batch, stats, ingress, batch_size) {
+        errors.push(format!("persist queued metric samples: {error}"));
+    }
+    let (queue_drops, write_dropped_samples) = ingress
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&run_id)
-        .map_or(0, |run| run.queue_drops);
+        .map_or((0, 0), |run| (run.queue_drops, run.write_dropped_samples));
+    let dropped_samples = queue_drops
+        .saturating_add(write_dropped_samples)
+        .saturating_add(source_drops);
+    let (state, last_error) = if errors.is_empty() {
+        (state, last_error)
+    } else {
+        let message = match last_error {
+            Some(existing) => format!("{existing}; {}", errors.join("; ")),
+            None => errors.join("; "),
+        };
+        (MonitorRunState::Failed, Some(message))
+    };
     store.finish_monitor_run(
         run_id,
         state,
         SystemTime::now(),
-        queue_drops.saturating_add(source_drops),
+        dropped_samples,
         last_error.as_deref(),
     )?;
     store.get_monitor_run(run_id)
@@ -3995,6 +4601,7 @@ fn stop_metric_run_worker(
     store: &mut EventStore,
     batch: &mut Vec<QueuedMetrics>,
     batch_size: usize,
+    max_drain_items: usize,
     stats: &Arc<SharedMetricStats>,
     ingress: &Arc<Mutex<HashMap<i64, MetricRunIngress>>>,
     collectors: &mut HashMap<i64, MetricCollector>,
@@ -4034,6 +4641,7 @@ fn stop_metric_run_worker(
         store,
         batch,
         batch_size,
+        max_drain_items,
         stats,
         ingress,
     )
@@ -4099,6 +4707,7 @@ fn stop_active_metric_runs(
             store,
             batch,
             options.batch_size,
+            barrier_drain_limit(options),
             stats,
             ingress,
         ) {
@@ -4192,24 +4801,96 @@ impl From<CollectorError> for StorageError {
 #[cfg(test)]
 mod tests {
     use super::{
-        NetworkCollectorLiveStatus, NetworkCollectorStats, NetworkStorageStats, StorageService,
-        StorageServiceOptions, apply_live_statistics, network_storage_delta,
-        persist_usn_failure_state, persist_usn_root_failure_state,
+        MetricRunIngress, NetworkCollectorLiveStatus, NetworkCollectorStats, NetworkStorageStats,
+        QueuedMetrics, QueuedNetworkEvent, SharedMetricStats, SharedNetworkStats, StorageService,
+        StorageServiceOptions, apply_live_statistics, drain_network_event_receiver,
+        finish_metric_run_worker, flush_metrics, network_storage_delta, persist_usn_failure_state,
+        persist_usn_root_failure_state, purge_expired_metrics, usn_journal_state_from_read,
     };
     use crate::store::EventStore;
     use crate::{
-        DiagnosticTaskState, DiagnosticTaskUpdate, ProfileSampleQuery, ProfilerRunState,
-        SessionState, StoredSession, StoredUsnJournalState, UsnContinuityStatus,
+        DiagnosticTaskState, DiagnosticTaskUpdate, MetricOrder, MetricQuery, MonitorRunState,
+        ProfileSampleQuery, ProfilerRunState, SessionState, SessionStatistics, StoredSession,
+        StoredUsnJournalState, UsnContinuityStatus,
     };
+    use rusqlite::Connection;
+    use std::collections::HashMap;
     use std::path::PathBuf;
-    use std::sync::atomic::Ordering;
-    use std::time::SystemTime;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread;
+    use std::time::{Duration, Instant, SystemTime};
     use tracelens_analysis::profiler::{CpuProfileSample, StackStatus, SymbolStatus};
     use tracelens_analysis::{
         Severity,
         rules::{RULE_DEFINITION_SCHEMA_VERSION, RuleCondition, RuleDataSource, RuleDefinition},
     };
     use tracelens_collector::CollectorStats;
+    use tracelens_metrics::{MetricSample, MetricType};
+    use tracelens_model::{ProcessAction, ProcessEvent, TraceEvent, TraceEventKind};
+    use tracelens_network::{
+        NetworkDirection, NetworkEvent, NetworkEventKind, NetworkProvider, ProcessAttribution,
+    };
+
+    fn temp_directory(label: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "tracelens-{label}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        directory
+    }
+
+    fn process_event(process_id: u32) -> TraceEvent {
+        TraceEvent {
+            timestamp: std::time::UNIX_EPOCH + Duration::from_secs(1),
+            kind: TraceEventKind::Process(ProcessEvent {
+                action: ProcessAction::Started,
+                process_id,
+                parent_process_id: None,
+                image_name: None,
+                command_line: None,
+            }),
+        }
+    }
+
+    fn metric_sample(timestamp: SystemTime, value: f64) -> MetricSample {
+        MetricSample::available(
+            timestamp,
+            MetricType::SystemCpuUtilizationPercent,
+            value,
+            "unit-test-metric-source",
+            Some("system".to_owned()),
+            None,
+        )
+    }
+
+    fn network_event(sequence: u64) -> NetworkEvent {
+        NetworkEvent {
+            source_event_id: None,
+            timestamp: std::time::UNIX_EPOCH + Duration::from_secs(sequence),
+            provider: NetworkProvider::tcpip(),
+            provider_event_id: 1013,
+            provider_event_version: 0,
+            kind: NetworkEventKind::Attempt,
+            protocol: None,
+            tuple: None,
+            process_id: None,
+            process_start_key: None,
+            connection_source_key: Some(sequence),
+            connection_state: None,
+            status: None,
+            bytes: None,
+            reported_retransmission_count: None,
+            timeout_kind: None,
+            direction: NetworkDirection::Unknown,
+            process_attribution: ProcessAttribution::unknown("unit test"),
+        }
+    }
 
     #[test]
     fn profiler_storage_service_exposes_async_run_sample_and_query_lifecycle() {
@@ -4646,6 +5327,437 @@ mod tests {
         );
         assert_eq!(persisted.gap_message.as_deref(), Some("access denied"));
         drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn submit_blocking_releases_ingress_while_queue_is_full() {
+        let directory = temp_directory("blocking-ingress");
+        let database_path = directory.join("blocking.sqlite3");
+        let service = Arc::new(
+            StorageService::start(StorageServiceOptions {
+                database_path: database_path.clone(),
+                etl_directory: directory.join("etl"),
+                ingest_queue_capacity: 1,
+                collector_queue_capacity: 1,
+                batch_size: 1,
+                flush_interval: Duration::from_millis(5),
+            })
+            .unwrap(),
+        );
+        let session_a = service
+            .create_session("session a")
+            .unwrap()
+            .recv()
+            .unwrap()
+            .unwrap();
+        let session_b = service
+            .create_session("session b")
+            .unwrap()
+            .recv()
+            .unwrap()
+            .unwrap();
+
+        let lock = Connection::open(&database_path).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        service
+            .try_submit(session_a.session_id, process_event(1))
+            .unwrap();
+        thread::sleep(Duration::from_millis(200));
+        service
+            .try_submit(session_b.session_id, process_event(2))
+            .unwrap();
+
+        let producer_service = Arc::clone(&service);
+        let producer = thread::spawn(move || {
+            producer_service.submit_blocking(session_b.session_id, process_event(3))
+        });
+        thread::sleep(Duration::from_millis(50));
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            lock.execute_batch("ROLLBACK;").unwrap();
+        });
+
+        let created = service
+            .create_session("control while backpressure")
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("create_session must complete while submit_blocking waits for capacity")
+            .unwrap();
+        assert_eq!(created.name, "control while backpressure");
+        release.join().unwrap();
+        producer.join().unwrap().unwrap();
+
+        let finished = service
+            .finish_session(
+                session_b.session_id,
+                SessionState::Completed,
+                SessionStatistics::default(),
+            )
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(finished.event_count, 2);
+
+        let service = Arc::try_unwrap(service).ok().expect("unique service owner");
+        service.shutdown().unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn expired_metric_retention_drains_multiple_batches_with_budgets() {
+        let directory = temp_directory("retention-budget");
+        let mut store = EventStore::open(directory.join("retention.sqlite3")).unwrap();
+        let run_id = store
+            .create_monitor_run("retention", SystemTime::now())
+            .unwrap();
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+        let samples = (0..7)
+            .map(|index| metric_sample(old, f64::from(index)))
+            .collect::<Vec<_>>();
+        store.insert_metrics(run_id, &samples).unwrap();
+        let cutoff = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+
+        let outcome = purge_expired_metrics(&mut store, cutoff, 2, 100, Duration::from_secs(1));
+        assert!(outcome.first_error.is_none());
+        assert_eq!(outcome.removed, 7);
+        assert!(!outcome.more_due);
+        assert!(outcome.batches >= 4);
+        assert!(
+            store
+                .query_metrics(&MetricQuery {
+                    run_id,
+                    after: None,
+                    from: None,
+                    through: None,
+                    metric_type: None,
+                    process_id: None,
+                    process_creation_time_100ns: None,
+                    limit: 10,
+                    order: MetricOrder::OldestFirst,
+                })
+                .unwrap()
+                .is_empty()
+        );
+
+        let budgeted = (0..5)
+            .map(|index| metric_sample(old, f64::from(index)))
+            .collect::<Vec<_>>();
+        store.insert_metrics(run_id, &budgeted).unwrap();
+        let first = purge_expired_metrics(&mut store, cutoff, 2, 3, Duration::from_secs(1));
+        assert!(first.first_error.is_none());
+        assert_eq!(first.removed, 3, "row budget must bound one pass");
+        assert!(first.more_due);
+        let second = purge_expired_metrics(&mut store, cutoff, 2, 100, Duration::from_secs(1));
+        assert!(second.first_error.is_none());
+        assert_eq!(second.removed, 2);
+        assert!(!second.more_due);
+
+        let time_budgeted = (0..4)
+            .map(|index| metric_sample(old, f64::from(index)))
+            .collect::<Vec<_>>();
+        store.insert_metrics(run_id, &time_budgeted).unwrap();
+        let time_limited = purge_expired_metrics(&mut store, cutoff, 2, 100, Duration::ZERO);
+        assert_eq!(time_limited.removed, 2);
+        assert!(time_limited.more_due);
+        let drained = purge_expired_metrics(&mut store, cutoff, 2, 100, Duration::from_secs(1));
+        assert_eq!(drained.removed, 2);
+        assert!(!drained.more_due);
+
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn usn_state_uses_read_time_next_usn_when_journal_advances() {
+        let advanced = usn_journal_state_from_read(
+            "\\\\?\\Volume{usn-advance}\\".to_owned(),
+            "C:\\".to_owned(),
+            9,
+            1,
+            100,
+            120,
+            UsnContinuityStatus::Continuous,
+            None,
+        );
+        assert_eq!(advanced.last_read_usn, 120);
+        assert_eq!(advanced.next_usn, 120);
+        assert!(advanced.first_usn <= advanced.next_usn);
+
+        let observed_ahead = usn_journal_state_from_read(
+            "\\\\?\\Volume{usn-ahead}\\".to_owned(),
+            "C:\\".to_owned(),
+            10,
+            1,
+            150,
+            120,
+            UsnContinuityStatus::Continuous,
+            None,
+        );
+        assert_eq!(observed_ahead.next_usn, 150);
+
+        let directory = temp_directory("usn-advance");
+        let mut store = EventStore::open(directory.join("usn.sqlite3")).unwrap();
+        let inserted = store
+            .insert_usn_batch_and_advance(None, &advanced, &[])
+            .unwrap();
+        assert_eq!(inserted, 0);
+        let persisted = store
+            .get_usn_journal_state(&advanced.volume_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.last_read_usn, 120);
+        assert_eq!(persisted.next_usn, 120);
+        assert_eq!(persisted.journal_id, 9);
+
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn metric_flush_chunks_by_sample_count_and_reports_write_drops() {
+        let directory = temp_directory("metric-flush");
+        let mut store = EventStore::open(directory.join("metrics.sqlite3")).unwrap();
+        let stats = Arc::new(SharedMetricStats::default());
+        let ingress = Arc::new(Mutex::new(HashMap::<i64, MetricRunIngress>::new()));
+        let timestamp = SystemTime::UNIX_EPOCH + Duration::from_secs(5);
+
+        let run_id = store
+            .create_monitor_run("chunked flush", SystemTime::now())
+            .unwrap();
+        ingress.lock().unwrap().insert(
+            run_id,
+            MetricRunIngress {
+                accepting_samples: true,
+                accepting_external: true,
+                queue_drops: 0,
+                write_dropped_samples: 0,
+            },
+        );
+        let mut batch = vec![QueuedMetrics {
+            run_id,
+            samples: (0..5)
+                .map(|index| metric_sample(timestamp, f64::from(index)))
+                .collect(),
+        }];
+        flush_metrics(&mut store, &mut batch, &stats, &ingress, 2).unwrap();
+        assert!(batch.is_empty());
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.persisted_samples, 5);
+        assert_eq!(snapshot.batches_committed, 3);
+        assert_eq!(snapshot.dropped_samples, 0);
+        assert_eq!(
+            store
+                .query_metrics(&MetricQuery {
+                    run_id,
+                    after: None,
+                    from: None,
+                    through: None,
+                    metric_type: None,
+                    process_id: None,
+                    process_creation_time_100ns: None,
+                    limit: 10,
+                    order: MetricOrder::OldestFirst,
+                })
+                .unwrap()
+                .len(),
+            5
+        );
+
+        let failed_run_id = store
+            .create_monitor_run("finished run", SystemTime::now())
+            .unwrap();
+        store
+            .finish_monitor_run(
+                failed_run_id,
+                MonitorRunState::Completed,
+                SystemTime::now(),
+                0,
+                None,
+            )
+            .unwrap();
+        ingress.lock().unwrap().insert(
+            failed_run_id,
+            MetricRunIngress {
+                accepting_samples: false,
+                accepting_external: false,
+                queue_drops: 1,
+                write_dropped_samples: 0,
+            },
+        );
+        let mut failed_batch = vec![QueuedMetrics {
+            run_id: failed_run_id,
+            samples: (0..4)
+                .map(|index| metric_sample(timestamp, f64::from(index)))
+                .collect(),
+        }];
+        assert!(flush_metrics(&mut store, &mut failed_batch, &stats, &ingress, 2).is_err());
+        assert!(failed_batch.is_empty());
+        let failed_snapshot = stats.snapshot();
+        assert_eq!(failed_snapshot.write_failed_samples, 4);
+        assert_eq!(failed_snapshot.dropped_samples, 4);
+        assert_eq!(failed_snapshot.persisted_samples, 5);
+        assert_eq!(
+            ingress
+                .lock()
+                .unwrap()
+                .get(&failed_run_id)
+                .unwrap()
+                .write_dropped_samples,
+            4
+        );
+
+        let reported_run_id = store
+            .create_monitor_run("reported drops", SystemTime::now())
+            .unwrap();
+        ingress.lock().unwrap().insert(
+            reported_run_id,
+            MetricRunIngress {
+                accepting_samples: false,
+                accepting_external: false,
+                queue_drops: 1,
+                write_dropped_samples: 4,
+            },
+        );
+        let (sender, receiver) = mpsc::sync_channel::<QueuedMetrics>(1);
+        let finished = finish_metric_run_worker(
+            reported_run_id,
+            MonitorRunState::Completed,
+            None,
+            2,
+            &receiver,
+            &mut store,
+            &mut Vec::new(),
+            4,
+            8,
+            &stats,
+            &ingress,
+        )
+        .unwrap();
+        assert_eq!(finished.state, MonitorRunState::Completed);
+        assert_eq!(finished.dropped_samples, 7);
+        drop(sender);
+
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn network_drain_is_bounded_under_continuous_producer() {
+        let directory = temp_directory("network-fairness");
+        let mut store = EventStore::open(directory.join("network.sqlite3")).unwrap();
+        let session_id = store
+            .create_session("network fairness", SystemTime::now(), None)
+            .unwrap();
+        let (sender, receiver) = mpsc::sync_channel::<QueuedNetworkEvent>(2);
+        for sequence in 0..2 {
+            sender
+                .try_send(QueuedNetworkEvent {
+                    session_id,
+                    event: network_event(sequence),
+                })
+                .unwrap();
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let producer_stop = Arc::clone(&stop);
+        let producer = thread::spawn(move || {
+            let mut sequence = 2_u64;
+            while !producer_stop.load(Ordering::Relaxed) {
+                match sender.try_send(QueuedNetworkEvent {
+                    session_id,
+                    event: network_event(sequence),
+                }) {
+                    Ok(()) => sequence = sequence.saturating_add(1),
+                    Err(mpsc::TrySendError::Full(_)) => thread::yield_now(),
+                    Err(mpsc::TrySendError::Disconnected(_)) => break,
+                }
+            }
+        });
+
+        let consumer_stats = Arc::new(SharedNetworkStats::default());
+        let (done_sender, done_receiver) = mpsc::channel();
+        let consumer = thread::spawn(move || {
+            let mut batch = Vec::new();
+            let result = drain_network_event_receiver(
+                &receiver,
+                &mut batch,
+                2,
+                2,
+                &mut store,
+                &consumer_stats,
+            );
+            let _ = done_sender.send((
+                result.map(|()| batch.len()),
+                consumer_stats.persisted_events.load(Ordering::Relaxed),
+            ));
+        });
+        let (result, persisted) = done_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("bounded network drain must return while a producer refills the queue");
+        assert_eq!(result.unwrap(), 0);
+        assert_eq!(persisted, 2);
+
+        stop.store(true, Ordering::Relaxed);
+        producer.join().unwrap();
+        consumer.join().unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn flush_control_returns_under_continuous_network_submission() {
+        let directory = temp_directory("network-control-fairness");
+        let service = Arc::new(
+            StorageService::start(StorageServiceOptions {
+                database_path: directory.join("network.sqlite3"),
+                etl_directory: directory.join("etl"),
+                ingest_queue_capacity: 2,
+                collector_queue_capacity: 2,
+                batch_size: 2,
+                flush_interval: Duration::from_millis(5),
+            })
+            .unwrap(),
+        );
+        let session = service
+            .create_session("network flood")
+            .unwrap()
+            .recv()
+            .unwrap()
+            .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let producer_stop = Arc::clone(&stop);
+        let producer_service = Arc::clone(&service);
+        let producer = thread::spawn(move || {
+            let mut sequence = 0_u64;
+            while !producer_stop.load(Ordering::Relaxed) {
+                match producer_service
+                    .try_submit_network(session.session_id, network_event(sequence))
+                {
+                    Ok(()) => sequence = sequence.saturating_add(1),
+                    Err(_) => thread::yield_now(),
+                }
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while service.network_stats().submitted_events == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "network producer did not submit an event in time"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        for _ in 0..10 {
+            service
+                .flush()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .expect("flush control must return while network ingress keeps refilling")
+                .unwrap();
+        }
+        assert!(service.network_stats().persisted_events > 0);
+        stop.store(true, Ordering::Relaxed);
+        producer.join().unwrap();
+        let service = Arc::try_unwrap(service).ok().expect("unique service owner");
+        service.shutdown().unwrap();
         std::fs::remove_dir_all(directory).unwrap();
     }
 }

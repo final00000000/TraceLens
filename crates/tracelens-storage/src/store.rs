@@ -46,6 +46,9 @@ const MIGRATION_0006: &str = include_str!("../migrations/0006_diagnostics.sql");
 const MIGRATION_0007: &str = include_str!("../migrations/0007_profiler.sql");
 const MIGRATION_0008: &str = include_str!("../migrations/0008_knowledge_base.sql");
 pub const MAX_QUERY_PAGE_SIZE: usize = 10_000;
+/// Maximum number of stored network events one bounded anomaly analysis scans
+/// in chronological order before reporting incomplete window coverage.
+const MAX_NETWORK_ANOMALY_SCAN_EVENTS: usize = 100_000;
 const MAX_RULE_JSON_BYTES: usize = 256 * 1024;
 const MAX_EXECUTION_JSON_BYTES: usize = 16 * 1024 * 1024;
 const MAX_REPORT_JSON_BYTES: usize = 16 * 1024 * 1024;
@@ -422,8 +425,17 @@ pub struct NetworkAnomalyQuery {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkAnomalyPage {
     pub anomalies: Vec<NetworkAnomaly>,
+    /// Stored events actually scanned for this analysis.
     pub analyzed_event_count: usize,
+    /// True when either stored-event scanning or the returned anomaly list was
+    /// bounded. See the two specific flags for which limit applied.
     pub truncated: bool,
+    /// True when more stored events matched the query than [`Self::scan_limit`].
+    pub event_scan_truncated: bool,
+    /// True when more anomalies were detected than the requested result limit.
+    pub anomalies_truncated: bool,
+    /// Maximum number of stored events this analysis was allowed to scan.
+    pub scan_limit: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1767,8 +1779,12 @@ impl EventStore {
             sql.push_str(" AND c.session_id = ?");
             values.push(Value::Integer(session_id));
         }
+        // Interval-overlap semantics: retain a lifetime when any part of it was
+        // observed in the requested window, including connections opened before
+        // the window that were still active during it. Ordering and keyset
+        // cursors remain on first_observed_at_unix_ns so paging stays stable.
         if let Some(from) = query.from {
-            sql.push_str(" AND c.first_observed_at_unix_ns >= ?");
+            sql.push_str(" AND c.last_observed_at_unix_ns >= ?");
             values.push(Value::Integer(system_time_to_unix_ns(from)?));
         }
         if let Some(through) = query.through {
@@ -1861,8 +1877,12 @@ impl EventStore {
             sql.push_str(" AND c.session_id = ?");
             values.push(Value::Integer(session_id));
         }
+        // Interval-overlap semantics: retain a lifetime when any part of it was
+        // observed in the requested window, including connections opened before
+        // the window that were still active during it. Ordering and keyset
+        // cursors remain on first_observed_at_unix_ns so paging stays stable.
         if let Some(from) = query.from {
-            sql.push_str(" AND c.first_observed_at_unix_ns >= ?");
+            sql.push_str(" AND c.last_observed_at_unix_ns >= ?");
             values.push(Value::Integer(system_time_to_unix_ns(from)?));
         }
         if let Some(through) = query.through {
@@ -1929,28 +1949,72 @@ impl EventStore {
         &self,
         query: &NetworkAnomalyQuery,
     ) -> Result<NetworkAnomalyPage, StorageError> {
+        self.query_network_anomalies_bounded(query, MAX_NETWORK_ANOMALY_SCAN_EVENTS)
+    }
+
+    fn query_network_anomalies_bounded(
+        &self,
+        query: &NetworkAnomalyQuery,
+        scan_limit: usize,
+    ) -> Result<NetworkAnomalyPage, StorageError> {
         checked_limit(query.limit)?;
+        if scan_limit == 0 {
+            return Err(StorageError::InvalidInput(
+                "network anomaly scan limit must be positive".to_owned(),
+            ));
+        }
         let limit = query.limit;
         validate_time_range(Some(query.from), Some(query.through), "network anomaly")?;
-        let events = self.query_network_events(&NetworkEventQuery {
-            session_id: Some(query.session_id),
-            after: None,
-            from: Some(query.from),
-            through: Some(query.through),
-            process_id: query.process_id,
-            provider_guid: None,
-            event_kind: None,
-            order: EventOrder::OldestFirst,
-            limit: MAX_QUERY_PAGE_SIZE,
-        })?;
-        let mut tracker = tracelens_network::ConnectionTracker::new(query.session_id.to_string());
+        let mut events = Vec::new();
+        let mut cursor: Option<NetworkEventCursor> = None;
+        while events.len() < scan_limit {
+            let remaining = scan_limit - events.len();
+            let page_limit = remaining.min(MAX_QUERY_PAGE_SIZE);
+            let page = self.query_network_events(&NetworkEventQuery {
+                session_id: Some(query.session_id),
+                after: cursor,
+                from: Some(query.from),
+                through: Some(query.through),
+                process_id: query.process_id,
+                provider_guid: None,
+                event_kind: None,
+                order: EventOrder::OldestFirst,
+                limit: page_limit,
+            })?;
+            let fetched = page.len();
+            if let Some(last) = page.last() {
+                cursor = Some(NetworkEventCursor {
+                    timestamp: last.event.timestamp,
+                    network_event_id: last.network_event_id,
+                });
+            }
+            events.extend(page);
+            if fetched < page_limit {
+                break;
+            }
+        }
+        let mut event_scan_truncated = false;
+        if events.len() >= scan_limit {
+            // Probe one row past the boundary so an interval containing exactly
+            // the scan limit is not misreported as truncated.
+            let probe = self.query_network_events(&NetworkEventQuery {
+                session_id: Some(query.session_id),
+                after: cursor,
+                from: Some(query.from),
+                through: Some(query.through),
+                process_id: query.process_id,
+                provider_guid: None,
+                event_kind: None,
+                order: EventOrder::OldestFirst,
+                limit: 1,
+            })?;
+            event_scan_truncated = !probe.is_empty();
+        }
+        let tracker = network_connection_tracker_from_persisted(query.session_id, &events);
         let network_events = events
             .iter()
             .map(|stored| stored.event.clone())
             .collect::<Vec<_>>();
-        for event in &network_events {
-            tracker.observe(event);
-        }
         let anomalies = tracelens_network::analyze_network_events(
             &network_events,
             &tracker,
@@ -1958,11 +2022,14 @@ impl EventStore {
             &tracelens_network::CancellationToken::default(),
         )
         .map_err(|error| StorageError::Analysis(error.to_string()))?;
-        let truncated = events.len() == MAX_QUERY_PAGE_SIZE || anomalies.len() > limit;
+        let anomalies_truncated = anomalies.len() > limit;
         Ok(NetworkAnomalyPage {
             anomalies: anomalies.into_iter().take(limit).collect(),
-            analyzed_event_count: events.len(),
-            truncated,
+            analyzed_event_count: network_events.len(),
+            truncated: event_scan_truncated || anomalies_truncated,
+            event_scan_truncated,
+            anomalies_truncated,
+            scan_limit,
         })
     }
 
@@ -4687,6 +4754,76 @@ fn append_network_filters(
     Ok(())
 }
 
+/// Rebuild a tracker whose event-to-connection mapping reproduces the
+/// persisted connection generations for the selected events. Grouping by
+/// persisted generation avoids renumbering a key from generation 1 when the
+/// analysis window or process filter omits earlier generations.
+fn network_connection_tracker_from_persisted(
+    session_id: i64,
+    events: &[StoredNetworkEvent],
+) -> tracelens_network::ConnectionTracker {
+    let mut tracker = tracelens_network::ConnectionTracker::new(session_id.to_string());
+    let mut generations = std::collections::BTreeMap::<(u128, u64, u64), Vec<usize>>::new();
+    for (index, stored) in events.iter().enumerate() {
+        if let Some(id) = &stored.connection_id {
+            generations
+                .entry((id.provider_guid, id.source_key, id.generation))
+                .or_default()
+                .push(index);
+        }
+    }
+    let mut next_generation = std::collections::BTreeMap::<(u128, u64), u64>::new();
+    for ((provider_guid, source_key, generation), indices) in generations {
+        let next = next_generation
+            .entry((provider_guid, source_key))
+            .or_insert(1);
+        while *next < generation {
+            let mut synthetic = NetworkEvent::new(
+                tracelens_network::NetworkProvider {
+                    guid: provider_guid,
+                    name: "persisted generation boundary".to_owned(),
+                },
+                UNIX_EPOCH,
+                NetworkEventKind::Attempt,
+            );
+            synthetic.connection_source_key = Some(source_key);
+            tracker.observe(&synthetic);
+            *next = next.saturating_add(1);
+        }
+        for (position, index) in indices.into_iter().enumerate() {
+            let stored = &events[index];
+            let persisted_id = stored
+                .connection_id
+                .as_ref()
+                .expect("grouped events carry a persisted connection ID");
+            let mut synthetic = NetworkEvent::new(
+                tracelens_network::NetworkProvider {
+                    guid: provider_guid,
+                    name: stored.event.provider.name.clone(),
+                },
+                stored.event.timestamp,
+                if position == 0 {
+                    NetworkEventKind::Attempt
+                } else {
+                    NetworkEventKind::Transmit
+                },
+            );
+            synthetic.connection_source_key = Some(source_key);
+            synthetic.source_event_id = stored.event.source_event_id;
+            tracker.observe(&synthetic);
+            if let Some(source_event_id) = stored.event.source_event_id {
+                debug_assert_eq!(
+                    tracker.connection_id_for_event(source_event_id),
+                    Some(persisted_id),
+                    "tracker must reproduce the persisted connection generation"
+                );
+            }
+        }
+        *next = generation.saturating_add(1);
+    }
+    tracker
+}
+
 fn persist_network_connection(
     transaction: &rusqlite::Transaction<'_>,
     session_id: i64,
@@ -6286,10 +6423,11 @@ mod tests {
 
     use super::{
         DiagnosticTaskState, DiagnosticTaskUpdate, EventCursor, EventOrder, EventQuery, EventStore,
-        FileActivityCursor, FileActivityQuery, MIGRATION_0001, MIGRATION_0002, MIGRATION_0003,
-        MIGRATION_0004, MIGRATION_0005, NetworkConnectionQuery, NetworkEventQuery,
-        ProfileSampleCursor, ProfileSampleQuery, ProfilerRunState, SessionCursor, SessionState,
-        SessionStatistics, StoredUsnJournalState, UsnContinuityStatus,
+        FileActivityCursor, FileActivityQuery, MAX_NETWORK_ANOMALY_SCAN_EVENTS, MIGRATION_0001,
+        MIGRATION_0002, MIGRATION_0003, MIGRATION_0004, MIGRATION_0005, NetworkAnomalyQuery,
+        NetworkConnectionQuery, NetworkEventQuery, NetworkProcessRankingQuery, ProfileSampleCursor,
+        ProfileSampleQuery, ProfilerRunState, SessionCursor, SessionState, SessionStatistics,
+        StoredUsnJournalState, UsnContinuityStatus,
     };
     use crate::StorageError;
     use tracelens_filesystem::{
@@ -7187,6 +7325,302 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_ne!(rows[0].id.provider_guid, rows[1].id.provider_guid);
         assert_eq!(rows[0].tuple, rows[1].tuple);
+    }
+
+    #[test]
+    fn network_time_windows_select_lifetimes_overlapping_the_requested_interval() {
+        let directory = TempDirectory::new();
+        let mut store = EventStore::open(directory.0.join("network-window.sqlite3")).unwrap();
+        let session_id = store
+            .create_session("network window overlap", UNIX_EPOCH, None)
+            .unwrap();
+        let event = |at_seconds: u64,
+                     kind: NetworkEventKind,
+                     source_key: u64,
+                     process_id: u32,
+                     bytes: Option<u64>| {
+            let mut event = network_event(at_seconds, kind, source_key);
+            event.process_id = Some(process_id);
+            event.bytes = bytes;
+            event
+        };
+        let events = vec![
+            // Closed before the 200s..220s window.
+            event(90, NetworkEventKind::Attempt, 500, 46, None),
+            event(95, NetworkEventKind::Closed, 500, 46, None),
+            // Opened at 100s and still active throughout the 200s..220s window.
+            event(100, NetworkEventKind::Attempt, 100, 42, None),
+            event(105, NetworkEventKind::Transmit, 100, 42, Some(1_000)),
+            // Closed before the window.
+            event(150, NetworkEventKind::Attempt, 200, 43, None),
+            event(160, NetworkEventKind::Closed, 200, 43, None),
+            // Opens and closes inside the window.
+            event(205, NetworkEventKind::Attempt, 400, 45, None),
+            event(210, NetworkEventKind::Transmit, 100, 42, Some(2_000)),
+            event(215, NetworkEventKind::Closed, 400, 45, None),
+            // Starts after the window.
+            event(230, NetworkEventKind::Attempt, 300, 44, None),
+        ];
+        assert_eq!(
+            store.insert_network_events(session_id, &events).unwrap(),
+            events.len() as u64
+        );
+
+        let from_time = UNIX_EPOCH + Duration::from_secs(200);
+        let through_time = UNIX_EPOCH + Duration::from_secs(220);
+        let connections = store
+            .query_network_connections(&NetworkConnectionQuery {
+                session_id: Some(session_id),
+                after: None,
+                from: Some(from_time),
+                through: Some(through_time),
+                process_id: None,
+                lifecycle: None,
+                order: EventOrder::OldestFirst,
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(
+            connections
+                .iter()
+                .map(|connection| (connection.id.source_key, connection.first_observed_at))
+                .collect::<Vec<_>>(),
+            vec![
+                (100, UNIX_EPOCH + Duration::from_secs(100)),
+                (400, UNIX_EPOCH + Duration::from_secs(205)),
+            ]
+        );
+        assert!(connections[0].ended_at.is_none());
+        assert_eq!(connections[0].transmitted_bytes, 3_000);
+
+        let filtered = store
+            .query_network_connections(&NetworkConnectionQuery {
+                session_id: Some(session_id),
+                after: None,
+                from: Some(from_time),
+                through: Some(through_time),
+                process_id: Some(42),
+                lifecycle: None,
+                order: EventOrder::OldestFirst,
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id.source_key, 100);
+
+        let early_through = store
+            .query_network_connections(&NetworkConnectionQuery {
+                session_id: Some(session_id),
+                after: None,
+                from: Some(from_time),
+                through: Some(UNIX_EPOCH + Duration::from_secs(202)),
+                process_id: None,
+                lifecycle: None,
+                order: EventOrder::OldestFirst,
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(
+            early_through
+                .iter()
+                .map(|connection| connection.id.source_key)
+                .collect::<Vec<_>>(),
+            vec![100]
+        );
+
+        let late = store
+            .query_network_connections(&NetworkConnectionQuery {
+                session_id: Some(session_id),
+                after: None,
+                from: Some(UNIX_EPOCH + Duration::from_secs(220)),
+                through: Some(UNIX_EPOCH + Duration::from_secs(250)),
+                process_id: None,
+                lifecycle: None,
+                order: EventOrder::OldestFirst,
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(
+            late.iter()
+                .map(|connection| connection.id.source_key)
+                .collect::<Vec<_>>(),
+            vec![300]
+        );
+
+        let ranking = store
+            .query_network_process_ranking(&NetworkProcessRankingQuery {
+                session_id: Some(session_id),
+                from: Some(from_time),
+                through: Some(through_time),
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(
+            ranking
+                .iter()
+                .map(|rank| rank.process_id)
+                .collect::<Vec<_>>(),
+            vec![Some(42), Some(45)]
+        );
+        assert_eq!(ranking[0].connection_count, 1);
+        assert_eq!(ranking[0].transmitted_bytes, 3_000);
+    }
+
+    #[test]
+    fn network_anomalies_use_persisted_connection_generations() {
+        let directory = TempDirectory::new();
+        let mut store = EventStore::open(directory.0.join("network-generation.sqlite3")).unwrap();
+        let session_id = store
+            .create_session("network generation identity", UNIX_EPOCH, None)
+            .unwrap();
+        let events = vec![
+            network_event(10, NetworkEventKind::Attempt, 7),
+            network_event(11, NetworkEventKind::Closed, 7),
+            network_event(20, NetworkEventKind::Attempt, 7),
+            network_event(21, NetworkEventKind::Reset, 7),
+            network_event(22, NetworkEventKind::Reset, 7),
+        ];
+        store.insert_network_events(session_id, &events).unwrap();
+        let connections = store
+            .query_network_connections(&NetworkConnectionQuery {
+                session_id: Some(session_id),
+                after: None,
+                from: None,
+                through: None,
+                process_id: None,
+                lifecycle: None,
+                order: EventOrder::OldestFirst,
+                limit: 10,
+            })
+            .unwrap();
+        // Persistence opens a new generation whenever the latest row is no
+        // longer active, so the second Reset starts generation 3.
+        assert_eq!(connections.len(), 3);
+        assert_eq!(
+            connections
+                .iter()
+                .map(|connection| connection.id.generation)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        let expected_ids = vec![connections[1].id.clone(), connections[2].id.clone()];
+
+        let config = tracelens_network::NetworkAnalysisConfig {
+            window: Duration::from_secs(10),
+            connection_burst_threshold: 100,
+            process_connection_burst_threshold: 100,
+            failure_burst_threshold: 100,
+            timeout_burst_threshold: 100,
+            reset_burst_threshold: 2,
+            throughput_bytes_per_second_threshold: u64::MAX,
+        };
+        let page = store
+            .query_network_anomalies(&NetworkAnomalyQuery {
+                session_id,
+                from: UNIX_EPOCH + Duration::from_secs(20),
+                through: UNIX_EPOCH + Duration::from_secs(30),
+                process_id: Some(42),
+                config,
+                limit: 10,
+            })
+            .unwrap();
+        assert!(!page.truncated);
+        assert!(!page.event_scan_truncated);
+        assert_eq!(page.scan_limit, MAX_NETWORK_ANOMALY_SCAN_EVENTS);
+        let finding = page
+            .anomalies
+            .iter()
+            .find(|anomaly| anomaly.kind == tracelens_network::NetworkAnomalyKind::ResetBurst)
+            .expect("reset burst anomaly is reported");
+        assert_eq!(finding.connection_ids, expected_ids);
+        assert_eq!(
+            finding
+                .connection_ids
+                .iter()
+                .map(|id| id.generation)
+                .collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+        assert_eq!(page.analyzed_event_count, 3);
+    }
+
+    #[test]
+    fn network_anomaly_scan_is_bounded_and_reports_coverage_flags() {
+        let directory = TempDirectory::new();
+        let mut store = EventStore::open(directory.0.join("network-anomaly-scan.sqlite3")).unwrap();
+        let session_id = store
+            .create_session("network anomaly scan bounds", UNIX_EPOCH, None)
+            .unwrap();
+        let events = vec![
+            network_event(1, NetworkEventKind::Attempt, 10),
+            network_event(2, NetworkEventKind::Closed, 10),
+            network_event(20, NetworkEventKind::Attempt, 10),
+            network_event(21, NetworkEventKind::Reset, 10),
+            network_event(22, NetworkEventKind::Reset, 10),
+            network_event(50, NetworkEventKind::Attempt, 10),
+            network_event(51, NetworkEventKind::Reset, 10),
+            network_event(52, NetworkEventKind::Reset, 10),
+        ];
+        store.insert_network_events(session_id, &events).unwrap();
+        let query = |limit: usize| NetworkAnomalyQuery {
+            session_id,
+            from: UNIX_EPOCH + Duration::from_secs(1),
+            through: UNIX_EPOCH + Duration::from_secs(60),
+            process_id: None,
+            config: tracelens_network::NetworkAnalysisConfig {
+                window: Duration::from_secs(5),
+                connection_burst_threshold: 100,
+                process_connection_burst_threshold: 100,
+                failure_burst_threshold: 100,
+                timeout_burst_threshold: 100,
+                reset_burst_threshold: 2,
+                throughput_bytes_per_second_threshold: u64::MAX,
+            },
+            limit,
+        };
+
+        let partial = store
+            .query_network_anomalies_bounded(&query(10), 3)
+            .unwrap();
+        assert_eq!(partial.analyzed_event_count, 3);
+        assert_eq!(partial.scan_limit, 3);
+        assert!(partial.event_scan_truncated);
+        assert!(!partial.anomalies_truncated);
+        assert!(partial.truncated);
+        assert!(partial.anomalies.is_empty());
+
+        let complete = store
+            .query_network_anomalies_bounded(&query(10), 8)
+            .unwrap();
+        assert_eq!(complete.analyzed_event_count, 8);
+        assert!(!complete.event_scan_truncated);
+        assert!(!complete.anomalies_truncated);
+        assert!(!complete.truncated);
+        assert_eq!(complete.anomalies.len(), 2);
+        assert_eq!(
+            complete
+                .anomalies
+                .iter()
+                .map(|anomaly| anomaly
+                    .connection_ids
+                    .iter()
+                    .map(|id| id.generation)
+                    .collect::<Vec<_>>())
+                .collect::<Vec<_>>(),
+            vec![vec![2, 3], vec![4, 5]]
+        );
+
+        let limited = store.query_network_anomalies_bounded(&query(1), 8).unwrap();
+        assert_eq!(limited.anomalies.len(), 1);
+        assert!(limited.anomalies_truncated);
+        assert!(!limited.event_scan_truncated);
+        assert!(limited.truncated);
+
+        assert!(
+            store
+                .query_network_anomalies_bounded(&query(10), 0)
+                .is_err()
+        );
     }
 
     #[test]
