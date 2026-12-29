@@ -1,0 +1,9 @@
+[package]
+name = "tracelens-correlation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+tracelens-model = { path = "../tracelens-model" }

@@ -1,0 +1,22 @@
+(module
+  (memory (export "memory") 1 16)
+  (func (export "tracelens_abi_version") (result i32) i32.const 65536)
+  (func (export "tracelens_run_rule") (param i32 i32 i32 i32) (result i32)
+    local.get 3 i32.const 15 i32.lt_u
+    if i32.const -1 return end
+    (i32.store8 (local.get 2) (i32.const 123))
+    (i32.store8 offset=1 (local.get 2) (i32.const 34))
+    (i32.store8 offset=2 (local.get 2) (i32.const 102))
+    (i32.store8 offset=3 (local.get 2) (i32.const 105))
+    (i32.store8 offset=4 (local.get 2) (i32.const 110))
+    (i32.store8 offset=5 (local.get 2) (i32.const 100))
+    (i32.store8 offset=6 (local.get 2) (i32.const 105))
+    (i32.store8 offset=7 (local.get 2) (i32.const 110))
+    (i32.store8 offset=8 (local.get 2) (i32.const 103))
+    (i32.store8 offset=9 (local.get 2) (i32.const 115))
+    (i32.store8 offset=10 (local.get 2) (i32.const 34))
+    (i32.store8 offset=11 (local.get 2) (i32.const 58))
+    (i32.store8 offset=12 (local.get 2) (i32.const 91))
+    (i32.store8 offset=13 (local.get 2) (i32.const 93))
+    (i32.store8 offset=14 (local.get 2) (i32.const 125))
+    i32.const 15))

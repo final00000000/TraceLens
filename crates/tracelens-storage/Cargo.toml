@@ -1,0 +1,21 @@
+[package]
+name = "tracelens-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ferrisetw.workspace = true
+rusqlite.workspace = true
+tracelens-analysis = { path = "../tracelens-analysis" }
+tracelens-collector = { path = "../tracelens-collector" }
+tracelens-correlation = { path = "../tracelens-correlation" }
+tracelens-filesystem = { path = "../tracelens-filesystem" }
+tracelens-model = { path = "../tracelens-model" }
+tracelens-metrics = { path = "../tracelens-metrics" }
+tracelens-network = { path = "../tracelens-network" }
+tracelens-parser = { path = "../tracelens-parser" }
+tracelens-platform-windows = { path = "../tracelens-platform-windows" }
+serde_json.workspace = true
+serde.workspace = true
+

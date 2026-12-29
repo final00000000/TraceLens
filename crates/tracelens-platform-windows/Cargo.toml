@@ -1,0 +1,11 @@
+[package]
+name = "tracelens-platform-windows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+tracelens-metrics = { path = "../tracelens-metrics" }
+tracelens-filesystem = { path = "../tracelens-filesystem" }
+

@@ -1,0 +1,12 @@
+/target/
+*.trace
+*.etl
+*.db-shm
+*.db-wal
+*.db
+*.sqlite
+*.sqlite3
+*.log
+.idea/
+.vscode/
+

@@ -1,0 +1,29 @@
+{
+  "plugin_id": "official.network-anomaly",
+  "name": "Network connection anomaly rule",
+  "description": "ABI smoke package for a network anomaly rule. Host evidence is required before any finding can be emitted.",
+  "version": {
+    "major": 1,
+    "minor": 0,
+    "patch": 0
+  },
+  "abi_version": {
+    "major": 1,
+    "minor": 0
+  },
+  "capabilities": [
+    "rule_extension"
+  ],
+  "author": "TraceLens",
+  "minimum_tracelens_version": "0.1.0",
+  "permissions": [],
+  "resource_limits": {
+    "max_memory_bytes": 1048576,
+    "fuel_per_invocation": 500000,
+    "max_input_bytes": 1048576,
+    "max_output_bytes": 1048576
+  },
+  "wasm_sha256": "0b4c7200bbf42aee1873ffa5a532a82a66278db6a3d3acd74ea3a66179c7f017",
+  "signing_key": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+  "signature": "fc2cb037db24334fc0a12d5ff68cbedd8d1eb02ac8f418df0858dfa8b4096da55325f986d1c6e0118ccdf90faa5b061d7d6725f7e94a56a50ad6accc08d8ff0f"
+}

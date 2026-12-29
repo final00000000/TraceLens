@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows x64 quality gates
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          targets: x86_64-pc-windows-msvc
+          components: clippy, rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Test workspace
+        run: cargo test --workspace
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build workspace release
+        run: cargo build --workspace --release
+
+      - name: Desktop launch and graceful-exit smoke check
+        shell: pwsh
+        run: |
+          $app = Start-Process -FilePath 'target/release/tracelens-desktop.exe' -PassThru
+          Start-Sleep -Seconds 5
+          $app.Refresh()
+          if ($app.HasExited) {
+            throw "TraceLens exited during startup with code $($app.ExitCode)."
+          }
+          if (-not $app.CloseMainWindow()) {
+            throw 'TraceLens did not expose a closable main window to the CI session.'
+          }
+          if (-not $app.WaitForExit(10000)) {
+            throw 'TraceLens did not exit after a normal close request.'
+          }
+
+      - name: Record Windows build information
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_OperatingSystem |
+            Select-Object Caption, Version, BuildNumber |
+            Format-List
+
+  privileged-integration-advisory:
+    name: Privileged Windows integration tests (advisory)
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          targets: x86_64-pc-windows-msvc
+          components: clippy, rustfmt
+
+      # These tests are intentionally separate from the ordinary quality gate.
+      # A hosted runner may lack the token rights required by kernel ETW or
+      # volume-control APIs. Their outcome is reported as advisory evidence,
+      # never counted as a workspace-test pass.
+      - name: Process ETW integration
+        run: cargo test -p tracelens-collector --test process_etw_windows -- --ignored --nocapture
+        continue-on-error: true
+
+      - name: Kernel FileIo integration
+        run: cargo test -p tracelens-collector --test file_activity_etw_windows -- --ignored --nocapture
+        continue-on-error: true
+
+      - name: Network ETW integration
+        run: cargo test -p tracelens-collector --test network_etw_windows -- --ignored --nocapture
+        continue-on-error: true
+
+      - name: NTFS USN Journal integration
+        run: cargo test -p tracelens-platform-windows --test usn_journal_windows -- --ignored --nocapture
+        continue-on-error: true
+
+      - name: ETW, SQLite, and ETL replay integration
+        run: cargo test -p tracelens-storage --test process_etl_storage_windows -- --ignored --nocapture
+        continue-on-error: true
+
+      - name: Million-event storage workload
+        run: cargo test --release -p tracelens-storage --test storage_million -- --ignored --nocapture
+        continue-on-error: true
+

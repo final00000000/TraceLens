@@ -1,0 +1,29 @@
+{
+  "plugin_id": "official.disk-anomaly",
+  "name": "Disk anomaly rule",
+  "description": "ABI smoke package for a disk anomaly rule. Host evidence is required before any finding can be emitted.",
+  "version": {
+    "major": 1,
+    "minor": 0,
+    "patch": 0
+  },
+  "abi_version": {
+    "major": 1,
+    "minor": 0
+  },
+  "capabilities": [
+    "rule_extension"
+  ],
+  "author": "TraceLens",
+  "minimum_tracelens_version": "0.1.0",
+  "permissions": [],
+  "resource_limits": {
+    "max_memory_bytes": 1048576,
+    "fuel_per_invocation": 500000,
+    "max_input_bytes": 1048576,
+    "max_output_bytes": 1048576
+  },
+  "wasm_sha256": "0b4c7200bbf42aee1873ffa5a532a82a66278db6a3d3acd74ea3a66179c7f017",
+  "signing_key": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+  "signature": "ec9ee6c75fa514646fce6737671089d64f50165f9e3d3fc3264c76ac8fc772cd70a4ab695106db1d03fa6d9d2f351c9dc507e5ef58272b3a732d422096986a07"
+}

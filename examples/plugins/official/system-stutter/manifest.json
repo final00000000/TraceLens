@@ -1,0 +1,29 @@
+{
+  "plugin_id": "official.system-stutter",
+  "name": "System stutter rule",
+  "description": "ABI smoke package for a system stutter rule. Host evidence is required before any finding can be emitted.",
+  "version": {
+    "major": 1,
+    "minor": 0,
+    "patch": 0
+  },
+  "abi_version": {
+    "major": 1,
+    "minor": 0
+  },
+  "capabilities": [
+    "rule_extension"
+  ],
+  "author": "TraceLens",
+  "minimum_tracelens_version": "0.1.0",
+  "permissions": [],
+  "resource_limits": {
+    "max_memory_bytes": 1048576,
+    "fuel_per_invocation": 500000,
+    "max_input_bytes": 1048576,
+    "max_output_bytes": 1048576
+  },
+  "wasm_sha256": "0b4c7200bbf42aee1873ffa5a532a82a66278db6a3d3acd74ea3a66179c7f017",
+  "signing_key": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+  "signature": "f17935762bb1aa54e50694f31310a4a88117e2811e4eccc362b79db7e6caf025e981d679ec6e7c51f05af55056980ffdc59bded0378c95391ea4bd923bd43d0c"
+}

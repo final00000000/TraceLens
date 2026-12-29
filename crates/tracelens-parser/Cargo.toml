@@ -1,0 +1,12 @@
+[package]
+name = "tracelens-parser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ferrisetw.workspace = true
+tracelens-model = { path = "../tracelens-model" }
+tracelens-filesystem = { path = "../tracelens-filesystem" }
+tracelens-network = { path = "../tracelens-network" }
+

@@ -1,0 +1,15 @@
+[package]
+name = "tracelens-etw"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ferrisetw.workspace = true
+tracelens-analysis = { path = "../tracelens-analysis" }
+tracelens-filesystem = { path = "../tracelens-filesystem" }
+tracelens-model = { path = "../tracelens-model" }
+tracelens-network = { path = "../tracelens-network" }
+tracelens-parser = { path = "../tracelens-parser" }
+tracelens-platform-windows = { path = "../tracelens-platform-windows" }
+

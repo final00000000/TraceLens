@@ -1,0 +1,25 @@
+[package]
+name = "tracelens-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+eframe.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracelens-assistant = { path = "../../crates/tracelens-assistant" }
+tracelens-analysis = { path = "../../crates/tracelens-analysis" }
+tracelens-model = { path = "../../crates/tracelens-model" }
+tracelens-correlation = { path = "../../crates/tracelens-correlation" }
+tracelens-collector = { path = "../../crates/tracelens-collector" }
+tracelens-etw = { path = "../../crates/tracelens-etw" }
+tracelens-export = { path = "../../crates/tracelens-export" }
+tracelens-filesystem = { path = "../../crates/tracelens-filesystem" }
+tracelens-metrics = { path = "../../crates/tracelens-metrics" }
+tracelens-network = { path = "../../crates/tracelens-network" }
+tracelens-platform-windows = { path = "../../crates/tracelens-platform-windows" }
+tracelens-profiles = { path = "../../crates/tracelens-profiles" }
+tracelens-storage = { path = "../../crates/tracelens-storage" }
+tokio.workspace = true
+

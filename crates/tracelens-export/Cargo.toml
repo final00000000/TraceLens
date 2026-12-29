@@ -1,0 +1,14 @@
+[package]
+name = "tracelens-export"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+krilla = { version = "=0.8.2", default-features = false, features = ["simple-text"] }
+regex = "1.12"
+serde.workspace = true
+serde_json.workspace = true
+skrifa = "0.42"
+tracelens-analysis = { path = "../tracelens-analysis" }
+

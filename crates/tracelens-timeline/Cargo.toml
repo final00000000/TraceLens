@@ -1,0 +1,6 @@
+[package]
+name = "tracelens-timeline"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
