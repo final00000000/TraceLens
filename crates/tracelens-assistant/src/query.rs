@@ -1,5 +1,10 @@
 use serde::{Deserialize, Serialize};
 
+/// Maximum question length in Unicode scalar values (characters).
+///
+/// The desktop multiline editor applies the same character count through
+/// `char_limit`, so multibyte Chinese or emoji text is not rejected early. The
+/// constant name is retained for API compatibility with existing callers.
 pub const MAX_QUERY_TEXT_BYTES: usize = 1_024;
 pub const MAX_QUERY_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
 pub const MAX_EVIDENCE_RECORDS: usize = 300;
@@ -77,12 +82,7 @@ pub struct QueryPlan {
 
 impl QueryPlan {
     pub fn validate(&self) -> Result<(), QueryPlanError> {
-        if self.question.is_empty() || self.question.len() > MAX_QUERY_TEXT_BYTES {
-            return Err(QueryPlanError::InvalidQuestion);
-        }
-        if self.question.chars().any(char::is_control) {
-            return Err(QueryPlanError::InvalidQuestion);
-        }
+        validate_question_text(&self.question)?;
         if self.from_unix_ms < 0 || self.through_unix_ms < self.from_unix_ms {
             return Err(QueryPlanError::InvalidTimeRange);
         }
@@ -135,9 +135,9 @@ pub enum QueryPlanError {
 impl std::fmt::Display for QueryPlanError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::InvalidQuestion => {
-                f.write_str("question is empty, too long, or contains control characters")
-            }
+            Self::InvalidQuestion => f.write_str(
+                "question is empty, exceeds the 1,024-character limit, or contains unsupported control characters",
+            ),
             Self::InvalidTimeRange => f.write_str("query time range is invalid"),
             Self::TimeWindowTooLarge => {
                 f.write_str("AI queries are limited to a seven-day time window")
@@ -151,6 +151,22 @@ impl std::fmt::Display for QueryPlanError {
 }
 
 impl std::error::Error for QueryPlanError {}
+
+/// Matches the desktop multiline editor: the limit is counted in characters and
+/// line breaks/tabs are safe multiline content, while other control characters
+/// remain rejected.
+fn validate_question_text(question: &str) -> Result<(), QueryPlanError> {
+    if question.trim().is_empty() || question.chars().count() > MAX_QUERY_TEXT_BYTES {
+        return Err(QueryPlanError::InvalidQuestion);
+    }
+    if question
+        .chars()
+        .any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
+    {
+        return Err(QueryPlanError::InvalidQuestion);
+    }
+    Ok(())
+}
 
 pub fn classify_question(question: &str) -> QueryGoal {
     let normalized = question.to_lowercase();
@@ -177,9 +193,7 @@ pub fn classify_question(question: &str) -> QueryGoal {
 }
 
 pub fn plan_query(question: &str, scope: QueryScope) -> Result<QueryPlan, QueryPlanError> {
-    if question.len() > MAX_QUERY_TEXT_BYTES {
-        return Err(QueryPlanError::InvalidQuestion);
-    }
+    validate_question_text(question)?;
     let question = question.trim();
     let goal = classify_question(question);
     let sources = match goal {
@@ -291,6 +305,7 @@ mod tests {
     #[test]
     fn rejects_injection_sized_questions_and_oversized_time_windows() {
         assert!(plan_query(&"x".repeat(MAX_QUERY_TEXT_BYTES + 1), scope(1)).is_err());
+        assert!(plan_query(&"x".repeat(MAX_QUERY_TEXT_BYTES), scope(1)).is_ok());
         assert!(plan_query("events; DROP TABLE events", scope(1)).is_ok());
         assert!(plan_query("recent", scope(MAX_QUERY_WINDOW_MS + 1)).is_err());
         assert!(
@@ -303,6 +318,65 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn question_limits_count_characters_and_allow_multiline_newlines() {
+        let chinese = "诊".repeat(MAX_QUERY_TEXT_BYTES);
+        assert!(chinese.len() > MAX_QUERY_TEXT_BYTES);
+        let plan = plan_query(&chinese, scope(60_000)).unwrap();
+        assert_eq!(plan.question, chinese);
+        assert_eq!(
+            plan_query(&"诊".repeat(MAX_QUERY_TEXT_BYTES + 1), scope(1)),
+            Err(QueryPlanError::InvalidQuestion)
+        );
+
+        let emoji = "🧪".repeat(MAX_QUERY_TEXT_BYTES);
+        assert!(plan_query(&emoji, scope(1)).is_ok());
+        assert_eq!(
+            plan_query(&"🧪".repeat(MAX_QUERY_TEXT_BYTES + 1), scope(1)),
+            Err(QueryPlanError::InvalidQuestion)
+        );
+
+        let multiline = "刚才电脑为什么突然卡顿？\n请对比第二行\r\n第三行\t详情";
+        let plan = plan_query(multiline, scope(60_000)).unwrap();
+        assert_eq!(plan.goal, QueryGoal::SystemStall);
+        assert_eq!(plan.question, multiline);
+    }
+
+    #[test]
+    fn question_validation_rejects_empty_whitespace_and_dangerous_controls() {
+        for invalid in [
+            "",
+            "   ",
+            "\n\t\r",
+            "line\0two",
+            "line\u{0007}two",
+            "line\u{001b}two",
+            "line\u{007f}two",
+            "line\u{0085}two",
+        ] {
+            assert_eq!(
+                plan_query(invalid, scope(1)),
+                Err(QueryPlanError::InvalidQuestion),
+                "plan_query accepted invalid question {invalid:?}"
+            );
+            let mut plan = plan_query("recent", scope(1)).unwrap();
+            plan.question = invalid.to_owned();
+            assert_eq!(
+                plan.validate(),
+                Err(QueryPlanError::InvalidQuestion),
+                "direct validation accepted invalid question {invalid:?}"
+            );
+        }
+
+        let mut plan = plan_query("recent", scope(1)).unwrap();
+        plan.question = "line one\nline two".to_owned();
+        assert!(plan.validate().is_ok());
+        plan.question = "诊".repeat(MAX_QUERY_TEXT_BYTES);
+        assert!(plan.validate().is_ok());
+        plan.question = "诊".repeat(MAX_QUERY_TEXT_BYTES + 1);
+        assert_eq!(plan.validate(), Err(QueryPlanError::InvalidQuestion));
     }
 
     #[test]

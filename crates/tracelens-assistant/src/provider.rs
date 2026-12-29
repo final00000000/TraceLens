@@ -74,9 +74,7 @@ pub fn validate_endpoint(kind: ProviderKind, endpoint: &str) -> Result<Url, Prov
             "endpoint must not contain credentials, query parameters, or a fragment",
         ));
     }
-    let host = url.host_str().ok_or(ProviderError::InvalidConfiguration(
-        "endpoint host is missing",
-    ))?;
+    let host_kind = classify_endpoint_host(&url)?;
     match kind {
         ProviderKind::LocalModel => {
             if url.scheme() != "http" && url.scheme() != "https" {
@@ -84,10 +82,9 @@ pub fn validate_endpoint(kind: ProviderKind, endpoint: &str) -> Result<Url, Prov
                     "local model endpoint must use HTTP or HTTPS",
                 ));
             }
-            let is_loopback = host
-                .parse::<IpAddr>()
-                .is_ok_and(|address| address.is_loopback());
-            if !is_loopback {
+            // The documented local policy requires a literal loopback IP;
+            // hostnames such as "localhost" remain rejected.
+            if host_kind != HostKind::LoopbackIp {
                 return Err(ProviderError::InvalidConfiguration(
                     "local model endpoint must use a loopback IP address",
                 ));
@@ -99,11 +96,10 @@ pub fn validate_endpoint(kind: ProviderKind, endpoint: &str) -> Result<Url, Prov
                     "external model endpoint must use HTTPS",
                 ));
             }
-            if host.eq_ignore_ascii_case("localhost")
-                || host
-                    .parse::<IpAddr>()
-                    .is_ok_and(|address| address.is_loopback())
-            {
+            if matches!(
+                host_kind,
+                HostKind::LoopbackIp | HostKind::LocalhostName | HostKind::UnspecifiedIp
+            ) {
                 return Err(ProviderError::InvalidConfiguration(
                     "external model endpoint cannot target loopback",
                 ));
@@ -111,6 +107,61 @@ pub fn validate_endpoint(kind: ProviderKind, endpoint: &str) -> Result<Url, Prov
         }
     }
     Ok(url)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostKind {
+    LoopbackIp,
+    UnspecifiedIp,
+    LocalhostName,
+    Other,
+}
+
+fn classify_endpoint_host(url: &Url) -> Result<HostKind, ProviderError> {
+    let host = url.host_str().ok_or(ProviderError::InvalidConfiguration(
+        "endpoint host is missing",
+    ))?;
+    // `Url::host_str` surrounds IPv6 literals with square brackets (for
+    // example "[::1]"), so strip them before parsing the address.
+    let literal = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(address) = literal.parse::<IpAddr>() {
+        if ip_is_loopback(address) {
+            return Ok(HostKind::LoopbackIp);
+        }
+        if ip_is_unspecified(address) {
+            return Ok(HostKind::UnspecifiedIp);
+        }
+        return Ok(HostKind::Other);
+    }
+    // Remove trailing dots so "localhost." cannot bypass the external loopback
+    // check, and treat the reserved ".localhost" names as loopback too.
+    let domain = host.trim_end_matches('.');
+    let domain_lowercase = domain.to_ascii_lowercase();
+    if domain_lowercase == "localhost" || domain_lowercase.ends_with(".localhost") {
+        return Ok(HostKind::LocalhostName);
+    }
+    Ok(HostKind::Other)
+}
+
+fn ip_is_loopback(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(ipv4) => ipv4.is_loopback(),
+        IpAddr::V6(ipv6) => {
+            ipv6.is_loopback() || ipv6.to_ipv4().is_some_and(|ipv4| ipv4.is_loopback())
+        }
+    }
+}
+
+fn ip_is_unspecified(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(ipv4) => ipv4.is_unspecified(),
+        IpAddr::V6(ipv6) => {
+            ipv6.is_unspecified() || ipv6.to_ipv4().is_some_and(|ipv4| ipv4.is_unspecified())
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -174,6 +225,12 @@ impl ModelProvider {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(config.timeout_seconds))
             .connect_timeout(Duration::from_secs(config.timeout_seconds.min(20)))
+            // Never inherit HTTP_PROXY/HTTPS_PROXY/ALL_PROXY or system proxy
+            // settings: local loopback evidence must stay on loopback, and an
+            // external request must reach only the endpoint shown before consent.
+            .no_proxy()
+            // Redirects are never followed, so a response cannot move a request
+            // from loopback to an external host or from an external host to loopback.
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| ProviderError::ClientInitialization)?;
@@ -352,15 +409,85 @@ impl std::error::Error for ProviderError {}
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
     use std::io::{Read, Write};
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Mutex;
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::{
         CancellationToken, ModelProvider, ProviderConfig, ProviderError, ProviderKind,
         validate_endpoint,
     };
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Temporarily points every proxy environment variable at `proxy` and
+    /// removes bypass rules. Provider tests hold `ENV_LOCK` for the whole test
+    /// so environment changes cannot race each other, and the guard restores
+    /// the original values on drop.
+    struct ProxyEnvGuard {
+        saved: Vec<(&'static str, Option<OsString>)>,
+    }
+
+    impl ProxyEnvGuard {
+        fn point_to(proxy: &str) -> Self {
+            let mut saved = Vec::new();
+            for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+                set_env(&mut saved, key, Some(proxy));
+            }
+            set_env(&mut saved, "NO_PROXY", None);
+            // hyper-util treats a CGI `REQUEST_METHOD` as an explicit request to
+            // ignore proxy environment variables, which would mask a regression.
+            set_env(&mut saved, "REQUEST_METHOD", None);
+            #[cfg(not(windows))]
+            {
+                for key in ["http_proxy", "https_proxy", "all_proxy"] {
+                    set_env(&mut saved, key, Some(proxy));
+                }
+                set_env(&mut saved, "no_proxy", None);
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for ProxyEnvGuard {
+        fn drop(&mut self) {
+            for (key, value) in self.saved.drain(..).rev() {
+                // SAFETY: the test still holds ENV_LOCK while the guard is dropped.
+                unsafe {
+                    match value {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+    }
+
+    fn set_env(
+        saved: &mut Vec<(&'static str, Option<OsString>)>,
+        key: &'static str,
+        value: Option<&str>,
+    ) {
+        saved.push((key, std::env::var_os(key)));
+        // SAFETY: every provider test that touches the environment holds
+        // ENV_LOCK for the full test, and ProxyEnvGuard restores the original
+        // variables before the lock is released.
+        unsafe {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
 
     fn local_config(endpoint: String) -> ProviderConfig {
         ProviderConfig {
@@ -371,6 +498,30 @@ mod tests {
             temperature: 0.0,
             max_output_tokens: 128,
         }
+    }
+
+    fn read_request_head(stream: &mut TcpStream) -> String {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut request = Vec::new();
+        let mut chunk = [0_u8; 1_024];
+        while request.len() < 16 * 1_024 && !request.windows(4).any(|window| window == b"\r\n\r\n")
+        {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => request.extend_from_slice(&chunk[..read]),
+            }
+        }
+        String::from_utf8_lossy(&request).into_owned()
+    }
+
+    fn write_ok_response(stream: &mut TcpStream) {
+        const BODY: &str = r#"{"choices":[{"message":{"content":"OK"}}]}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{BODY}",
+            BODY.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
     }
 
     #[test]
@@ -420,6 +571,73 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_policy_handles_ipv6_loopback_mapped_and_localhost_hosts() {
+        let local_accepted = [
+            "http://127.0.0.1:1234/v1/chat/completions",
+            "http://127.42.0.9:1234/v1/chat/completions",
+            "http://[::1]:1234/v1/chat/completions",
+            "https://[0:0:0:0:0:0:0:1]:1234/v1/chat/completions",
+            "http://[::ffff:127.0.0.1]:1234/v1/chat/completions",
+            "http://[::7f00:1]:1234/v1/chat/completions",
+        ];
+        for endpoint in local_accepted {
+            assert!(
+                validate_endpoint(ProviderKind::LocalModel, endpoint).is_ok(),
+                "local endpoint {endpoint} should be accepted"
+            );
+        }
+
+        let local_rejected = [
+            "http://localhost:1234/v1/chat/completions",
+            "http://0.0.0.0:1234/v1/chat/completions",
+            "http://[::]:1234/v1/chat/completions",
+            "http://[::ffff:0.0.0.0]:1234/v1/chat/completions",
+            "http://192.168.1.10:1234/v1/chat/completions",
+            "https://model.example/v1/chat/completions",
+        ];
+        for endpoint in local_rejected {
+            assert!(
+                validate_endpoint(ProviderKind::LocalModel, endpoint).is_err(),
+                "local endpoint {endpoint} should be rejected"
+            );
+        }
+
+        let external_rejected = [
+            "https://127.0.0.1/v1/chat/completions",
+            "https://127.42.0.9/v1/chat/completions",
+            "https://[::1]/v1/chat/completions",
+            "https://[0:0:0:0:0:0:0:1]/v1/chat/completions",
+            "https://[::ffff:127.0.0.1]/v1/chat/completions",
+            "https://[::ffff:7f00:1]/v1/chat/completions",
+            "https://[::7f00:1]/v1/chat/completions",
+            "https://[::ffff:0.0.0.0]/v1/chat/completions",
+            "https://localhost/v1/chat/completions",
+            "https://LOCALHOST./v1/chat/completions",
+            "https://api.localhost/v1/chat/completions",
+            "https://0.0.0.0/v1/chat/completions",
+            "https://[::]/v1/chat/completions",
+        ];
+        for endpoint in external_rejected {
+            assert!(
+                validate_endpoint(ProviderKind::ExternalOpenAiCompatible, endpoint).is_err(),
+                "external endpoint {endpoint} should be rejected"
+            );
+        }
+
+        let external_accepted = [
+            "https://api.example/v1/chat/completions",
+            "https://192.168.1.10/v1/chat/completions",
+            "https://[2001:db8::1]/v1/chat/completions",
+        ];
+        for endpoint in external_accepted {
+            assert!(
+                validate_endpoint(ProviderKind::ExternalOpenAiCompatible, endpoint).is_ok(),
+                "external endpoint {endpoint} should be accepted"
+            );
+        }
+    }
+
+    #[test]
     fn external_provider_requires_a_key_without_exposing_it_in_errors() {
         let config = ProviderConfig {
             kind: ProviderKind::ExternalOpenAiCompatible,
@@ -436,7 +654,90 @@ mod tests {
     }
 
     #[test]
+    fn provider_client_ignores_environment_proxies_for_loopback_requests() {
+        let _lock = env_lock();
+        let direct = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let direct_address = direct.local_addr().unwrap();
+        let proxy_address = proxy.local_addr().unwrap();
+        direct.set_nonblocking(true).unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        let _proxy_env = ProxyEnvGuard::point_to(&format!("http://{proxy_address}"));
+        let provider = ModelProvider::new(
+            local_config(format!("http://{direct_address}/v1/chat/completions")),
+            None,
+        )
+        .unwrap();
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if let Ok((mut stream, _)) = direct.accept() {
+                    let request = read_request_head(&mut stream);
+                    write_ok_response(&mut stream);
+                    return (true, false, request);
+                }
+                if let Ok((mut stream, _)) = proxy.accept() {
+                    let request = read_request_head(&mut stream);
+                    write_ok_response(&mut stream);
+                    return (false, true, request);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            (false, false, String::new())
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(provider.test_connection(&CancellationToken::default()));
+        let (direct_hit, proxy_hit, request) = server.join().unwrap();
+        assert_eq!(result, Ok(()));
+        assert!(
+            direct_hit,
+            "loopback request did not reach the direct listener"
+        );
+        assert!(
+            !proxy_hit,
+            "loopback request was routed through the environment proxy"
+        );
+        assert!(
+            request.starts_with("POST /v1/chat/completions HTTP/1.1"),
+            "unexpected request line: {:?}",
+            request.lines().next()
+        );
+    }
+
+    #[test]
+    fn provider_does_not_follow_redirects() {
+        let _lock = env_lock();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_request_head(&mut stream);
+            let _ = stream.write_all(
+                b"HTTP/1.1 302 Found\r\nLocation: https://elsewhere.example/v1/chat/completions\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            let _ = stream.flush();
+            request
+        });
+        let provider = ModelProvider::new(local_config(endpoint), None).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(provider.test_connection(&CancellationToken::default()));
+        let request = server.join().unwrap();
+        assert_eq!(result, Err(ProviderError::HttpStatus(302)));
+        assert!(request.starts_with("POST /v1/chat/completions HTTP/1.1"));
+    }
+
+    #[test]
     fn cancellation_interrupts_a_pending_provider_request() {
+        let _lock = env_lock();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!(
             "http://{}/v1/chat/completions",
@@ -468,6 +769,7 @@ mod tests {
 
     #[test]
     fn request_timeout_is_returned_without_transport_details() {
+        let _lock = env_lock();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!(
             "http://{}/v1/chat/completions",
