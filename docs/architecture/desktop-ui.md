@@ -217,15 +217,22 @@ databases by tests with explicit fixture names. Storage counters
 are labeled as current-run values because they are process-lifetime counters,
 not database-wide totals.
 
-One `ThemeMode` value and accent color apply shared egui dark or light visuals
-across all 17 pages. The P19 preference record (`tracelens.ui`) persists theme
-mode, accent color, current page, and up to five recent pages through eframe's
-storage backend. Unsupported temperature and power readings remain explicitly
-unsupported. Interface-level network data is not attributed to processes.
-Global UI text localization is in progress; this document describes behavior
-and page roles rather than current label wording. The desktop installs a local
-Windows CJK fallback font when an available system font file is found; absent
-font files are skipped without failing startup.
+The desktop shell uses the Night-Watch Instrument design system (`theme.rs`,
+`ui_font.rs`, `ui_icons.rs`, `ui_kit.rs`). One `ThemeMode` value and accent
+color apply shared egui dark or light visuals across all 17 pages, with the
+default ion-cyan accent and four curated presets; legacy `#52A4FF` preferences
+migrate to ion cyan on load. The preference record (`tracelens.ui`) persists
+theme mode, accent color, current page, up to five recent pages, and the
+reduced-motion preference through eframe's storage backend. `TRACELENS_REDUCE_MOTION`
+also forces reduced motion. Motion is implemented with `egui_animation`
+(page-enter fade/slide, hover/selection easing, live pulse, animated counters);
+reduced motion snaps states without changing layout or information. All icons
+are painted as vectors, and fonts are installed at startup from local Windows
+candidates (Bahnschrift, Segoe UI, Cascadia Mono, Microsoft YaHei / Noto Sans
+SC fallbacks); absent candidates are skipped without failing startup.
+Unsupported temperature and power readings remain explicitly unsupported.
+Interface-level network data is not attributed to processes. Visible UI text is
+Simplified Chinese; this document describes behavior and page roles.
 
 ## Validation boundaries
 

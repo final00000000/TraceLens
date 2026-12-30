@@ -1570,3 +1570,61 @@ navigation tests were added. `cargo build --workspace --release` also passed.
 The desktop suite passed 57 tests. Existing ignored tests remained ignored and
 were not counted as passed. Windows interactive visual acceptance, Windows 10
 validation, and privileged ETW integration acceptance were not performed here.
+
+
+## 2026-12-30 — Desktop UI redesign (Night-Watch Instrument)
+
+### Implemented scope
+
+- Replaced the previous desktop visual layer with the "夜航仪表 / Night-Watch
+  Instrument" design system. The redesign used Claude Code `frontend-design`
+  and `taste` guidance and a staged swarm: design foundation first, then one
+  coordinated page-restyle pass, then visual QA and polish.
+- Added `egui_animation = "=0.15.0"` for restrained motion. Motion is limited to
+  page-enter fade/slide, hover and selection easing, live-signal pulse, animated
+  counters and meter tweens; reduced motion snaps all transitions and stops
+  continuous animation. Reduced motion is controlled by the persisted Settings
+  toggle or `TRACELENS_REDUCE_MOTION`.
+- Added `theme.rs` Night-Watch dark/light palettes (canvas `#0A0F15`, panel
+  `#111A24`, ion-cyan default accent `#5BC8D6`, semantic signal/status colours,
+  12/8/6 px radii, telemetry grid and panel tokens). The Settings accent
+  presets are ion cyan, signal amber, tidal blue and turquoise; no purple
+  preset remains. Legacy default blue `#52A4FF` preferences migrate to ion
+  cyan, and the saved theme is applied before the first frame so native window
+  chrome matches.
+- Added `ui_font.rs` role font installation (Bahnschrift display, Segoe UI
+  body, Cascadia Mono data, Microsoft YaHei / Noto Sans SC CJK fallbacks) with
+  graceful fallback when files are missing.
+- Added `ui_icons.rs` (46 Painter-drawn vector icons with Chinese labels,
+  replacing font-glyph navigation icons and emoji) and `ui_kit.rs` component
+  library (cards, headers, sections, stat tiles, badges, buttons, search,
+  live indicators, meters, states, banners, navigation items, collapsible
+  sections, motion helpers and telemetry backdrop).
+- Restyled the shell and all 17 pages: top bar with page context, live status,
+  search and primary capture action; grouped sidebar with all pages visible at
+  the default window size and independent scrolling on shorter windows; stacked
+  live-signal/source footer; dashboard signal hero and readable recent
+  sessions; card/badge/state layouts across monitoring, exploration,
+  diagnostics, knowledge, assistant, plugin, data-source and settings pages.
+- Visual QA fixes: fixed virtualized list rows expanding to the viewport height
+  in `row_surface`; compacted navigation so all 17 entries fit without clipping;
+  formatted timestamps as `YYYY-MM-DD HH:MM:SS UTC` and converted legacy
+  Unix-timestamp session names for display; initialized restored System Monitor
+  pages on storage readiness; added human-readable ETW startup guidance.
+- Updated `UI_DESIGN_SYSTEM.md`, `UI_INFORMATION_ARCHITECTURE.md`,
+  `docs/architecture/desktop-ui.md` and added `docs/design/UI_REDESIGN.md`.
+
+### Validation
+
+- `cargo fmt --all --check` — passed.
+- `cargo test --workspace` — 504 passed, 0 failed, 7 ignored.
+- `cargo test -p tracelens-desktop` — 146 passed (including all-page dark/light
+  render coverage, reduced-motion tests, font fallback tests, icon coverage and
+  UI-kit component tests).
+- `TRACELENS_REDUCE_MOTION=1 cargo test -p tracelens-desktop ui_` — 17 passed.
+- `cargo clippy --workspace --all-targets -- -D warnings` — passed.
+- `cargo build --workspace --release` — passed.
+- Manual Orca-driven screenshots on Windows 11 x64 reviewed dark Dashboard,
+  Event Explorer, System Monitor, Performance Lab, Network Lab, Knowledge Base,
+  Plugin Manager, AI Assistant, Settings and light-theme Dashboard. Privileged
+  ETW capture and Windows 10 acceptance were not part of this UI pass.
