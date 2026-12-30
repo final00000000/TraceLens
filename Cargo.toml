@@ -28,6 +28,7 @@ rust-version = "1.95"
 
 [workspace.dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "persistence"] }
+egui_animation = "=0.15.0"
 ferrisetw = "=1.2.1"
 rusqlite = { version = "=0.44.0", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }

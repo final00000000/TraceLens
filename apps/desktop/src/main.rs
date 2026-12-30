@@ -10,6 +10,8 @@ mod plugin_repository;
 mod profiler;
 mod theme;
 mod ui_font;
+mod ui_icons;
+mod ui_kit;
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -53,9 +55,8 @@ fn main() -> eframe::Result {
         "TraceLens 系统可观测性与诊断",
         options,
         Box::new(move |creation_context| {
-            if let Some(status) = ui_font::install_cjk_font(&creation_context.egui_ctx) {
-                eprintln!("{status}");
-            }
+            let font_report = ui_font::install_fonts(&creation_context.egui_ctx);
+            eprintln!("{}", font_report.summary());
             Ok(Box::new(TraceLensApp::new(
                 creation_context,
                 app_service,
