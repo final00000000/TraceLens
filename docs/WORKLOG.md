@@ -1628,3 +1628,24 @@ validation, and privileged ETW integration acceptance were not performed here.
   Event Explorer, System Monitor, Performance Lab, Network Lab, Knowledge Base,
   Plugin Manager, AI Assistant, Settings and light-theme Dashboard. Privileged
   ETW capture and Windows 10 acceptance were not part of this UI pass.
+
+## 2026-12-30 — Theme migration and first-use guidance
+
+- Added a UI preference schema version. Existing unversioned preferences
+  migrate to the requested light theme once, while later explicit theme
+  choices remain persisted.
+- Added a Dashboard quick-start card with direct links for ETW event capture,
+  event browsing, metric monitoring, data-source checks and Diagnostics. The
+  card explains that event and metric collection are separate and that an
+  enabled action does not prove each provider started successfully.
+- Added the Chinese [user guide](USER_GUIDE.md) and linked it from README. It
+  documents the 17-page navigation, real collection workflows, source-status
+  checks and current data limitations.
+- Validation on this Windows checkout: `cargo fmt --all --check` passed;
+  `cargo test -p tracelens-desktop` passed with 146 tests on rerun; targeted
+  desktop Clippy passed. A restored-page test now seeds a completed monitor
+  run so a fast empty query cannot be mistaken for a query that never started.
+  Full workspace re-check before commit: `cargo test --workspace` passed 509
+  tests with 8 ignored, `cargo clippy --workspace --all-targets -- -D warnings`
+  and `cargo build --workspace --release` passed. No manual interactive
+  screenshot review was performed for this fix.

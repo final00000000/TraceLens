@@ -51,6 +51,10 @@ P19 reorganizes the 17-page desktop shell into six navigation groups (Overview, 
 
 See [the roadmap](docs/ROADMAP.md) for milestone scope and [the worklog](docs/WORKLOG.md) for verified changes and checks. Read [the architecture overview](docs/architecture/overview.md) before making structural changes.
 
+### 中文上手
+
+第一次使用请先看[中文使用指南](docs/USER_GUIDE.md)。最重要的是分清两条采集路径：Dashboard 的 ETW 深度追踪记录进程、文件和网络事件，系统监控页面独立采集 CPU、内存、磁盘和网卡指标。采集是否成功要以“数据源”页面显示的实际状态为准，按钮可用并不代表 Provider 已经启动。
+
 ## Quick start
 
 The supported build target is Windows 10 or 11 x64 using the MSVC Rust target. Install the pinned Rust toolchain from `rust-toolchain.toml` and the Visual Studio C++ Build Tools with the Windows SDK. Then run:
