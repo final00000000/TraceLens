@@ -7,6 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
+use eframe::egui::Label;
 use serde::{Deserialize, Serialize};
 use tracelens_analysis::performance::{
     self as performance, ComparisonIssue, CpuScope, CpuScopeSummary, CpuUsageSample,
@@ -44,7 +45,17 @@ use tracelens_storage::{
 };
 
 use crate::data_sources::{DataSourcesAction, DataSourcesCenter, PresetTarget};
-use crate::theme::{ThemeMode, ThemeSettings};
+use crate::theme::{Palette, ThemeMode, ThemeSettings, Tone};
+use crate::ui_icons::{IconKind, paint_icon, paint_icon_at};
+use crate::ui_kit::{
+    self, ACCENT_PRESETS, Card, Motion, PAGE_GUTTER, RADIUS_CARD, RADIUS_CHIP, RADIUS_CONTROL,
+    badge, body, body_font, body_small, collapsible, display_text, divider, empty_state,
+    empty_state_with_action, error_banner, ghost_button, ghost_button_icon, heading, icon_button,
+    info_banner, keycap, live_dot, live_signal, loading_state, meter_tone, mix, mono, mono_font,
+    muted, nav_item, page_enter, page_header, paint_backdrop, panel, pill_button,
+    primary_button_icon, search_input, secondary_button, secondary_button_icon, section_label,
+    stat_tile, success_banner, warning_banner, with_alpha,
+};
 
 const EVENT_PAGE_SIZE: usize = 200;
 const MAX_RETAINED_EVENTS: usize = 600;
@@ -185,7 +196,7 @@ fn apply_newest_first_refresh<T>(
     retained_has_more || dropped_at_cap
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 enum Page {
     #[default]
     Dashboard,
@@ -296,15 +307,46 @@ impl Page {
     }
 }
 
+/// Vector icon for each page, shared by the sidebar, recent-pages row and
+/// command palette.
+fn page_icon(page: Page) -> IconKind {
+    match page {
+        Page::Dashboard => IconKind::Dashboard,
+        Page::ProcessExplorer => IconKind::ProcessExplorer,
+        Page::EventExplorer => IconKind::EventExplorer,
+        Page::Timeline => IconKind::Timeline,
+        Page::Sessions => IconKind::Sessions,
+        Page::SystemMonitor => IconKind::SystemMonitor,
+        Page::NetworkLab => IconKind::NetworkLab,
+        Page::PerformanceLab => IconKind::PerformanceLab,
+        Page::AdvancedProfiler => IconKind::AdvancedProfiler,
+        Page::AdvancedAnalysis => IconKind::AdvancedAnalysis,
+        Page::FileSystem => IconKind::FileSystem,
+        Page::DataSources => IconKind::DataSources,
+        Page::Diagnostics => IconKind::Diagnostics,
+        Page::KnowledgeBase => IconKind::KnowledgeBase,
+        Page::AiAssistant => IconKind::AiAssistant,
+        Page::PluginManager => IconKind::PluginManager,
+        Page::Settings => IconKind::Settings,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct UiPreferences {
     theme: ThemeSettings,
     page: Page,
     recent_pages: Vec<Page>,
+    /// Older builds stored preferences without this field; default to full
+    /// motion when restoring them.
+    #[serde(default)]
+    reduce_motion: bool,
 }
 
 impl UiPreferences {
     fn normalized(mut self) -> Self {
+        if self.theme.accent_rgb == crate::theme::LEGACY_DEFAULT_ACCENT {
+            self.theme.accent_rgb = crate::theme::ACCENT_ION;
+        }
         let mut recent_pages = vec![self.page];
         for page in self.recent_pages {
             if !recent_pages.contains(&page) {
@@ -325,6 +367,7 @@ impl Default for UiPreferences {
             theme: ThemeSettings::default(),
             page: Page::Dashboard,
             recent_pages: vec![Page::Dashboard],
+            reduce_motion: false,
         }
     }
 }
@@ -485,6 +528,7 @@ pub struct TraceLensApp {
     page: Page,
     theme: ThemeMode,
     accent_rgb: [u8; 3],
+    reduce_motion: bool,
     command_open: bool,
     command_query: String,
     command_focus_requested: bool,
@@ -604,6 +648,11 @@ impl TraceLensApp {
             .and_then(|storage| eframe::get_value::<UiPreferences>(storage, "tracelens.ui"))
             .map(UiPreferences::normalized)
             .unwrap_or_default();
+        preferences.theme.mode.apply_with_options(
+            &_creation_context.egui_ctx,
+            preferences.theme.accent_rgb,
+            preferences.reduce_motion,
+        );
         let (database_path, etl_directory) = storage_paths();
         let (sender, receiver) = mpsc::sync_channel(1);
         let worker_sender = sender.clone();
@@ -648,6 +697,7 @@ impl TraceLensApp {
             page: preferences.page,
             theme: preferences.theme.mode,
             accent_rgb: preferences.theme.accent_rgb,
+            reduce_motion: preferences.reduce_motion,
             command_open: false,
             command_query: String::new(),
             command_focus_requested: false,
@@ -1614,7 +1664,27 @@ impl TraceLensApp {
         {
             self.request_events(false);
         }
-        context.request_repaint_after(Duration::from_millis(100));
+        // Keep active collection and in-flight work responsive while avoiding
+        // a permanent 10 FPS redraw loop when the desktop is idle. Periodic
+        // refreshes still run from the elapsed-time checks above.
+        let active_work = self.startup.is_some()
+            || self.command_open
+            || self.session_action_reply.is_some()
+            || self.monitor_action_reply.is_some()
+            || self.performance_analysis_task.is_some()
+            || self.events_reply.is_some()
+            || self.metric_samples_reply.is_some()
+            || self.process_metric_samples_reply.is_some()
+            || self.live_session().is_some()
+            || self
+                .monitor_runs
+                .iter()
+                .any(|run| run.state == MonitorRunState::Recording);
+        context.request_repaint_after(if active_work {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(500)
+        });
     }
 
     fn request_sessions(&mut self) {
@@ -2541,7 +2611,7 @@ impl TraceLensApp {
         }
         let Some(result) = self.with_service(|service| {
             service.start_metric_run(
-                format!("系统监控 {}", chrono_like_timestamp(SystemTime::now())),
+                format!("系统监控 {}", format_time(SystemTime::now())),
                 create_metric_source,
                 config.sampling,
             )
@@ -2823,7 +2893,7 @@ impl TraceLensApp {
         }
         let Some(result) = self.with_service(|service| {
             service.start_live_session_with_queue_capacity(
-                format!("实时采集 {}", chrono_like_timestamp(SystemTime::now())),
+                format!("实时采集 {}", format_time(SystemTime::now())),
                 config.queue_capacity,
             )
         }) else {
@@ -3039,38 +3109,54 @@ impl TraceLensApp {
     }
 
     fn render_header(&mut self, ui: &mut egui::Ui) {
+        let palette = Palette::for_ui(ui);
+        let reduce_motion = self.reduce_motion;
+        let active = self.live_session().is_some();
         ui.horizontal(|ui| {
-            ui.heading("TraceLens");
-            ui.add_space(12.0);
-            let active = self.live_session().is_some();
-            let color = if active {
-                egui::Color32::from_rgb(84, 204, 137)
+            let _ = paint_icon(ui, page_icon(self.page), 16.0, palette.accent);
+            ui.add(Label::new(
+                display_text(self.page.label(), 15.0).color(palette.text),
+            ));
+            ui.add_space(6.0);
+            let _ = live_dot(ui, active, reduce_motion);
+            let status_color = if active {
+                palette.text
             } else {
-                ui.visuals().weak_text_color()
+                palette.text_secondary
             };
-            ui.colored_label(color, format!("● {}", self.last_status_text));
+            ui.add(Label::new(body_small(&self.last_status_text).color(status_color)).truncate());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if active {
                     let session_id = self.live_session().map(|session| session.session_id);
+                    let can_stop = self.session_action_reply.is_none();
                     if ui
-                        .add_enabled(
-                            self.session_action_reply.is_none(),
-                            egui::Button::new("停止采集"),
-                        )
+                        .add_enabled_ui(can_stop, |ui| {
+                            secondary_button_icon(ui, IconKind::Stop, "停止采集")
+                        })
+                        .inner
                         .clicked()
                         && let Some(session_id) = session_id
                     {
                         self.stop_live(session_id);
                     }
-                } else if ui
-                    .add_enabled(
-                        self.has_service() && self.session_action_reply.is_none(),
-                        egui::Button::new("开始实时采集"),
-                    )
-                    .clicked()
-                {
-                    self.start_live();
+                } else {
+                    let can_start = self.has_service() && self.session_action_reply.is_none();
+                    if ui
+                        .add_enabled_ui(can_start, |ui| {
+                            primary_button_icon(ui, IconKind::Play, "开始实时采集")
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        self.start_live();
+                    }
                 }
+                ui.add_space(6.0);
+                if ghost_button_icon(ui, IconKind::Search, "搜索页面").clicked() {
+                    self.open_command_palette();
+                }
+                let _ = keycap(ui, "K");
+                let _ = keycap(ui, "Ctrl");
             });
         });
     }
@@ -3112,7 +3198,7 @@ impl TraceLensApp {
             self.reset_network_lab_queries();
             self.request_monitor_runs();
             self.request_metric_samples();
-        } else if page == Page::PerformanceLab {
+        } else if matches!(page, Page::SystemMonitor | Page::PerformanceLab) {
             self.request_monitor_runs();
             self.request_metric_samples();
         } else if page == Page::AdvancedProfiler {
@@ -3124,39 +3210,79 @@ impl TraceLensApp {
     }
 
     fn render_sidebar(&mut self, ui: &mut egui::Ui) {
+        let palette = Palette::for_ui(ui);
+        let reduce_motion = self.reduce_motion;
+        let active = self.live_session().is_some();
+        let source_text = if active {
+            "实时 Windows ETW"
+        } else if self.sessions.is_empty() {
+            "暂无追踪会话"
+        } else {
+            "SQLite 追踪历史"
+        };
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            let _ = paint_icon(ui, IconKind::Activity, 19.0, palette.accent);
+            ui.add_space(1.0);
+            ui.add(Label::new(
+                display_text("TraceLens", 19.0).strong().color(palette.text),
+            ));
+        });
+        ui.add(Label::new(
+            section_label("系统可观测性与诊断").color(palette.text_muted),
+        ));
         ui.add_space(6.0);
+        let bottom_reserve = 82.0;
+        let nav_height = (ui.available_height() - bottom_reserve).max(150.0);
         egui::ScrollArea::vertical()
             .id_salt("navigation_scroll")
+            .max_height(nav_height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
                 for (group, pages) in Page::GROUPS {
-                    ui.add_space(5.0);
-                    ui.label(egui::RichText::new(group.to_uppercase()).small().strong());
-                    for &(page, label, icon) in pages {
-                        if ui
-                            .selectable_label(self.page == page, format!("{icon}   {label}"))
+                    ui.add_space(2.0);
+                    ui.add(Label::new(section_label(group).color(palette.text_muted)));
+                    ui.add_space(0.0);
+                    for &(page, label, _) in pages {
+                        if nav_item(ui, page_icon(page), label, self.page == page, reduce_motion)
                             .clicked()
                         {
                             self.navigate_to(page);
                         }
                     }
-                }
-                ui.add_space(18.0);
-                ui.separator();
-                ui.add_space(8.0);
-                ui.label(egui::RichText::new("追踪源").small().strong());
-                ui.label(if self.live_session().is_some() {
-                    "实时 Windows ETW"
-                } else if self.sessions.is_empty() {
-                    "暂无追踪会话"
-                } else {
-                    "SQLite 追踪历史"
-                });
-                ui.add_space(8.0);
-                if self.sessions.is_empty() && self.has_service() {
-                    ui.label(egui::RichText::new("尚未加载测试数据。").small());
+                    ui.add_space(0.0);
                 }
             });
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            ui.add(Label::new(
+                body_small(format!("追踪源 · {source_text}")).color(palette.text_muted),
+            ));
+            ui.add_space(1.0);
+            ui.horizontal(|ui| {
+                let _ = live_signal(ui, active, reduce_motion);
+                ui.add(Label::new(
+                    body_small(if active {
+                        "实时信号 · 采集中"
+                    } else {
+                        "实时信号 · 空闲"
+                    })
+                    .color(if active {
+                        palette.success
+                    } else {
+                        palette.text_secondary
+                    }),
+                ));
+            });
+            if self.sessions.is_empty() && self.has_service() {
+                ui.add_space(1.0);
+                ui.add(Label::new(
+                    muted("尚未加载测试数据。").color(palette.text_muted),
+                ));
+            }
+            ui.add_space(3.0);
+            divider(ui);
+        });
     }
 
     fn handle_global_shortcuts(&mut self, context: &egui::Context) {
@@ -3179,28 +3305,45 @@ impl TraceLensApp {
         if !self.command_open {
             return;
         }
+        let palette = Palette::for_ctx(context);
+        let style = context.global_style();
+        let modal_frame = egui::Frame::popup(&style)
+            .fill(palette.panel)
+            .stroke(egui::Stroke::new(1.0, palette.border))
+            .corner_radius(egui::CornerRadius::same(RADIUS_CARD))
+            .inner_margin(egui::Margin::same(16))
+            .shadow(egui::Shadow {
+                offset: [0, 10],
+                blur: 28,
+                spread: 0,
+                color: palette.shadow,
+            });
         let search_id = egui::Id::unique("command_palette_search");
         let mut selected = None;
         let mut close_requested = false;
-        let modal_response =
-            egui::Modal::new(egui::Id::unique("command_palette")).show(context, |ui| {
-                ui.set_min_width(420.0);
-                ui.set_max_width(420.0);
+        let modal_response = egui::Modal::new(egui::Id::unique("command_palette"))
+            .backdrop_color(palette.overlay)
+            .frame(modal_frame)
+            .show(context, |ui| {
+                ui.set_min_width(440.0);
+                ui.set_max_width(440.0);
                 ui.horizontal(|ui| {
-                    ui.label("搜索页面 · Ctrl+K 打开");
+                    let _ = paint_icon(ui, IconKind::Search, 16.0, palette.text_secondary);
+                    ui.add(Label::new(
+                        display_text("搜索页面", 16.0).strong().color(palette.text),
+                    ));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("关闭").clicked() {
+                        if icon_button(ui, IconKind::Close, "关闭").clicked() {
                             close_requested = true;
                         }
+                        let _ = keycap(ui, "K");
+                        let _ = keycap(ui, "Ctrl");
                     });
                 });
+                ui.add_space(8.0);
                 let search_had_focus = ui.memory(|memory| memory.has_focus(search_id));
-                let search = ui.add(
-                    egui::TextEdit::singleline(&mut self.command_query)
-                        .id(search_id)
-                        .hint_text("输入页面名称…")
-                        .desired_width(f32::INFINITY),
-                );
+                let search =
+                    palette_search_field(ui, search_id, &mut self.command_query, "输入页面名称…");
                 if self.command_focus_requested {
                     search.request_focus();
                     self.command_focus_requested = false;
@@ -3211,26 +3354,26 @@ impl TraceLensApp {
                 let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
                 let activate_first =
                     search_had_focus && search.lost_focus() && enter && !matches.is_empty();
+                ui.add_space(8.0);
                 egui::ScrollArea::vertical()
                     .id_salt("command_palette_results")
                     .max_height(320.0)
                     .show(ui, |ui| {
-                        for (index, (page, label, icon)) in matches.iter().enumerate() {
-                            let result = ui.selectable_label(
-                                false,
-                                format!(
-                                    "{icon}   {label}{}",
-                                    if index == 0 { "   回车" } else { "" }
-                                ),
-                            );
+                        if matches.is_empty() {
+                            ui.add_space(4.0);
+                            ui.add(Label::new(
+                                body("没有匹配的页面").color(palette.text_secondary),
+                            ));
+                            return;
+                        }
+                        for (index, (page, label, _)) in matches.iter().enumerate() {
+                            let result =
+                                palette_result_row(ui, page_icon(*page), label, index == 0);
                             if result.clicked() || (activate_first && index == 0) {
                                 selected = Some(*page);
                             }
                         }
                     });
-                if matches.is_empty() {
-                    ui.weak("没有匹配的页面");
-                }
             });
         if modal_response.should_close() {
             close_requested = true;
@@ -3244,20 +3387,26 @@ impl TraceLensApp {
     }
 
     fn render_recent_pages(&mut self, ui: &mut egui::Ui) {
+        let palette = Palette::for_ui(ui);
         let pages = self.recent_pages.clone();
         ui.horizontal_wrapped(|ui| {
-            ui.weak("最近访问");
+            ui.add(Label::new(
+                section_label("最近访问").color(palette.text_muted),
+            ));
             for page in pages {
                 let label = page.label();
-                if ui.small_button(label).clicked() {
+                if ghost_button_icon(ui, page_icon(page), label).clicked() {
                     self.navigate_to(page);
                 }
             }
-            if ui.small_button("搜索页面  Ctrl+K").clicked() {
+            if ghost_button_icon(ui, IconKind::Search, "搜索页面").clicked() {
                 self.open_command_palette();
             }
+            let _ = keycap(ui, "Ctrl");
+            let _ = keycap(ui, "K");
         });
-        ui.separator();
+        ui.add_space(4.0);
+        divider(ui);
     }
 
     fn open_command_palette(&mut self) {
@@ -3442,147 +3591,335 @@ impl TraceLensApp {
         let Some(record) = self.assistant_evidence_focus.as_ref() else {
             return;
         };
+        let palette = Palette::for_ui(ui);
         let mut close = false;
-        ui.group(|ui| {
-            ui.horizontal(|ui| {
-                ui.strong("AI 证据聚焦");
-                if ui.small_button("清除聚焦").clicked() {
-                    close = true;
+        let _ = Card::new()
+            .padding(egui::Margin::symmetric(16, 12))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let _ = paint_icon(ui, IconKind::AiAssistant, 16.0, palette.accent);
+                    ui.add(Label::new(heading("AI 证据聚焦").color(palette.text)));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ghost_button_icon(ui, IconKind::Close, "清除聚焦").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                kv_row(
+                    ui,
+                    "时间",
+                    record.timestamp_unix_ms.map_or_else(
+                        || "时间不可用".to_owned(),
+                        |value| format!("{value} ms UTC"),
+                    ),
+                );
+                kv_row(ui, "摘要", record.summary.clone());
+                kv_row(ui, "引用", format!("{:?}", record.reference));
+                if let Some(metric) = &record.metric {
+                    kv_row(
+                        ui,
+                        "指标详情",
+                        format!(
+                            "{} · {} {} · {} · 来源 {}",
+                            metric.metric_type,
+                            metric
+                                .value
+                                .map_or_else(|| "不可用".to_owned(), |value| format!("{value:.2}")),
+                            metric.unit,
+                            metric.collection_status,
+                            metric.source,
+                        ),
+                    );
+                }
+                if let Some(process) = &record.process_instance_id {
+                    kv_row(
+                        ui,
+                        "进程实例",
+                        format!(
+                            "会话 {} · 启动事件 {}",
+                            process.session_id, process.start_event_id
+                        ),
+                    );
+                }
+                if let Some(image) = &record.sensitive.process_image {
+                    kv_row(ui, "进程映像", image.clone());
+                }
+                if let Some(command_line) = &record.sensitive.command_line {
+                    kv_row(ui, "命令行", command_line.clone());
+                }
+                if let Some(path) = &record.sensitive.file_path {
+                    kv_row(ui, "观测路径", path.clone());
+                }
+                if let Some(address) = &record.sensitive.local_address {
+                    kv_row(ui, "本地端点", address.clone());
+                }
+                if let Some(address) = &record.sensitive.remote_address {
+                    kv_row(ui, "远程端点", address.clone());
                 }
             });
-            ui.label(format!(
-                "{} · {} · {:?}",
-                record.timestamp_unix_ms.map_or_else(
-                    || "时间不可用".to_owned(),
-                    |value| format!("{value} ms UTC")
-                ),
-                record.summary,
-                record.reference,
-            ));
-            if let Some(metric) = &record.metric {
-                ui.small(format!(
-                    "指标详情 · {} · {} {} · {} · 来源 {}",
-                    metric.metric_type,
-                    metric
-                        .value
-                        .map_or_else(|| "不可用".to_owned(), |value| format!("{value:.2}")),
-                    metric.unit,
-                    metric.collection_status,
-                    metric.source,
-                ));
-            }
-            if let Some(process) = &record.process_instance_id {
-                ui.small(format!(
-                    "进程实例 · 会话 {} · 启动事件 {}",
-                    process.session_id, process.start_event_id
-                ));
-            }
-            if let Some(image) = &record.sensitive.process_image {
-                ui.small(format!("进程映像 · {image}"));
-            }
-            if let Some(command_line) = &record.sensitive.command_line {
-                ui.small(format!("命令行 · {command_line}"));
-            }
-            if let Some(path) = &record.sensitive.file_path {
-                ui.small(format!("观测路径 · {path}"));
-            }
-            if let Some(address) = &record.sensitive.local_address {
-                ui.small(format!("本地端点 · {address}"));
-            }
-            if let Some(address) = &record.sensitive.remote_address {
-                ui.small(format!("远程端点 · {address}"));
-            }
-        });
+        ui.add_space(12.0);
         if close {
             self.assistant_evidence_focus = None;
         }
     }
 
     fn render_dashboard(&mut self, ui: &mut egui::Ui) {
-        ui.heading("仪表盘");
-        ui.label("进程追踪与已存储会话的实时概览。");
-        ui.add_space(12.0);
-        let active = self.live_session();
-        ui.horizontal_wrapped(|ui| {
-            metric_card(
-                ui,
-                "采集状态",
-                if active.is_some() {
-                    "录制中"
-                } else {
-                    "空闲"
-                },
-            );
-            metric_card(ui, "已加载会话", &self.sessions.len().to_string());
-            metric_card(
-                ui,
-                "本次运行已持久化",
-                &self.stats.persisted_events.to_string(),
-            );
-            metric_card(ui, "本次运行已丢弃", &self.stats.dropped_events.to_string());
-        });
-        ui.add_space(18.0);
-        ui.group(|ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(egui::RichText::new("实时采集健康状况").strong());
-            if let Some(session) = active {
-                ui.label(format!("会话 {} · {}", session.session_id, session.name));
-                ui.horizontal_wrapped(|ui| {
-                    small_stat(ui, "ETW 丢失事件", session.etw_events_lost);
-                    small_stat(ui, "采集器队列丢弃", session.collector_queue_drops);
-                    small_stat(ui, "存储队列丢弃", session.storage_queue_drops);
-                    small_stat(ui, "解码错误", session.decode_errors);
-                });
-                if let Some(error) = &session.last_error {
-                    ui.colored_label(egui::Color32::LIGHT_RED, error);
+        let palette = Palette::for_ui(ui);
+        let reduce_motion = self.reduce_motion;
+        let live = self.live_session().cloned();
+        let active = live.is_some();
+        let mut refresh_sessions = false;
+        let mut browse_events = false;
+        page_header(
+            ui,
+            "仪表盘",
+            "进程追踪与已存储会话的实时概览。",
+            |ui| {
+                if secondary_button_icon(ui, IconKind::EventExplorer, "浏览事件").clicked() {
+                    browse_events = true;
                 }
-            } else {
-                ui.label("当前没有活动的实时 ETW 会话。");
-                ui.label("开始采集以观测真实的 Windows 进程启动与退出事件。");
-            }
-            ui.label(format!(
-                "存储线程 · 已提交 {} · 已持久化 {} · 写入失败 {}",
-                self.stats.submitted_events, self.stats.persisted_events, self.stats.write_errors
+                if secondary_button_icon(ui, IconKind::Refresh, "刷新").clicked() {
+                    refresh_sessions = true;
+                }
+            },
+        );
+        if refresh_sessions {
+            self.request_sessions();
+        }
+        if browse_events {
+            self.set_page(Page::EventExplorer);
+            self.reset_event_page();
+        }
+
+        // The one bold moment: an honest live/idle signal readout.
+        let mut start_live_requested = false;
+        let mut stop_live_requested: Option<i64> = None;
+        let _ = Card::new()
+            .padding(egui::Margin::symmetric(24, 20))
+            .show(ui, |ui| {
+                let palette = Palette::for_ui(ui);
+                ui.horizontal(|ui| {
+                    let _ = live_dot(ui, active, reduce_motion);
+                    ui.add(Label::new(section_label("实时信号").color(if active {
+                        palette.success
+                    } else {
+                        palette.text_muted
+                    })));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(session) = &live {
+                            let _ = badge(ui, "Windows ETW", Tone::Success);
+                            ui.add(Label::new(
+                                mono(format!("#{}", session.session_id))
+                                    .color(palette.text_secondary),
+                            ));
+                        } else {
+                            let _ = badge(ui, "无活动会话", Tone::Neutral);
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+                let total_width = ui.available_width().max(280.0);
+                let rail_width = (total_width * 0.34).clamp(220.0, 360.0);
+                let left_width = (total_width - rail_width - 24.0).max(220.0);
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(left_width, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.add(Label::new(
+                                display_text(if active { "录制中" } else { "待机" }, 44.0)
+                                    .strong()
+                                    .color(if active {
+                                        palette.success
+                                    } else {
+                                        palette.text
+                                    }),
+                            ));
+                            ui.add_space(4.0);
+                            if let Some(session) = &live {
+                                ui.add(Label::new(
+                                    body(format!(
+                                        "会话 {} · {}",
+                                        session.session_id,
+                                        session_display_name(session)
+                                    ))
+                                    .color(palette.text_secondary),
+                                ));
+                                ui.add(Label::new(
+                                    body_small(
+                                        "正在把真实的 Windows 进程与网络事件写入本地 SQLite。",
+                                    )
+                                    .color(palette.text_muted),
+                                ));
+                            } else {
+                                ui.add(Label::new(
+                                    body("当前没有活动的实时 ETW 会话。")
+                                        .color(palette.text_secondary),
+                                ));
+                                ui.add(Label::new(
+                                    body_small("开始采集以观测真实的 Windows 进程启动与退出事件。")
+                                        .color(palette.text_muted),
+                                ));
+                            }
+                            ui.add_space(16.0);
+                            let submitted = ui_kit::animated_count(
+                                ui,
+                                ui.make_persistent_id("dashboard_submitted"),
+                                self.stats.submitted_events,
+                            );
+                            let persisted = ui_kit::animated_count(
+                                ui,
+                                ui.make_persistent_id("dashboard_persisted"),
+                                self.stats.persisted_events,
+                            );
+                            let dropped = ui_kit::animated_count(
+                                ui,
+                                ui.make_persistent_id("dashboard_dropped"),
+                                self.stats.dropped_events,
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                hero_metric(ui, "已提交", &submitted, palette.text);
+                                hero_metric(ui, "已持久化", &persisted, palette.text);
+                                hero_metric(
+                                    ui,
+                                    "已丢弃",
+                                    &dropped,
+                                    if self.stats.dropped_events > 0 {
+                                        palette.warning
+                                    } else {
+                                        palette.text
+                                    },
+                                );
+                            });
+                            ui.add_space(12.0);
+                            if active {
+                                let can_stop = self.session_action_reply.is_none();
+                                if ui
+                                    .add_enabled_ui(can_stop, |ui| {
+                                        secondary_button_icon(ui, IconKind::Stop, "停止采集")
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    stop_live_requested = live.as_ref().map(|s| s.session_id);
+                                }
+                            } else {
+                                let can_start =
+                                    self.has_service() && self.session_action_reply.is_none();
+                                if ui
+                                    .add_enabled_ui(can_start, |ui| {
+                                        primary_button_icon(ui, IconKind::Play, "开始实时采集")
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    start_live_requested = true;
+                                }
+                            }
+                        },
+                    );
+                    ui.add_space(24.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(rail_width, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            render_dashboard_rail(ui, live.as_ref(), &self.stats, palette);
+                        },
+                    );
+                });
+            });
+        if start_live_requested {
+            self.start_live();
+        }
+        if let Some(session_id) = stop_live_requested {
+            self.stop_live(session_id);
+        }
+
+        ui.add_space(20.0);
+        ui.horizontal(|ui| {
+            ui.add(Label::new(heading("最近会话").color(palette.text)));
+            ui.add(Label::new(
+                muted(format!("已加载 {} 个会话", self.sessions.len())).color(palette.text_muted),
             ));
         });
-        ui.add_space(16.0);
-        ui.horizontal(|ui| {
-            ui.heading("最近会话");
-            if ui.button("刷新").clicked() {
-                self.request_sessions();
-            }
-            if ui.button("浏览事件 →").clicked() {
-                self.set_page(Page::EventExplorer);
-                self.reset_event_page();
-            }
-        });
+        ui.add_space(8.0);
         if self.sessions.is_empty() {
-            ui.add_space(8.0);
-            ui.label("暂无会话。开始实时采集以创建真实的 ETW 追踪。");
+            if self.sessions_reply.is_some() {
+                loading_state(ui, "正在读取已存储会话…");
+            } else {
+                let can_start = self.has_service() && self.session_action_reply.is_none();
+                let mut start = false;
+                empty_state_with_action(
+                    ui,
+                    IconKind::Sessions,
+                    "暂无会话",
+                    "开始实时采集以创建真实的 ETW 追踪，或检查本地追踪存储。",
+                    |ui| {
+                        if ui
+                            .add_enabled_ui(can_start, |ui| {
+                                primary_button_icon(ui, IconKind::Play, "开始实时采集")
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            start = true;
+                        }
+                    },
+                );
+                if start {
+                    self.start_live();
+                }
+            }
         } else {
             let mut open_session = None;
-            egui::ScrollArea::vertical()
-                .id_salt("dashboard_sessions")
-                .max_height(260.0)
-                .show_rows(ui, 34.0, self.sessions.len().min(8), |ui, rows| {
-                    for index in rows {
-                        let session = &self.sessions[index];
-                        ui.horizontal(|ui| {
-                            state_pill(ui, session.state);
-                            ui.label(format!(
-                                "{}  ·  {} 个事件",
-                                session.name, session.event_count
-                            ));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.small_button("打开").clicked() {
-                                        open_session = Some(session.session_id);
-                                    }
-                                },
-                            );
+            let _ = Card::new()
+                .padding(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    egui::ScrollArea::vertical()
+                        .id_salt("dashboard_sessions")
+                        .max_height(260.0)
+                        .show_rows(ui, 42.0, self.sessions.len().min(8), |ui, rows| {
+                            for index in rows {
+                                let session = &self.sessions[index];
+                                let (response, _) = row_surface(ui, false, 36.0, |ui| {
+                                    let _ = state_badge(ui, session.state, reduce_motion);
+                                    let name_width =
+                                        (ui.available_width() - 420.0).clamp(96.0, 240.0);
+                                    truncated_cell(
+                                        ui,
+                                        name_width,
+                                        body_small(session_display_name(session))
+                                            .color(palette.text),
+                                    );
+                                    ui.add(Label::new(
+                                        mono(format!("#{}", session.session_id))
+                                            .color(palette.text_muted),
+                                    ));
+                                    ui.add(Label::new(
+                                        mono(format!("{} 个事件", session.event_count))
+                                            .color(palette.text_secondary),
+                                    ));
+                                    ui.add(Label::new(
+                                        muted(format_time(session.started_at))
+                                            .color(palette.text_muted),
+                                    ));
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ghost_button(ui, "打开").clicked() {
+                                                open_session = Some(session.session_id);
+                                            }
+                                        },
+                                    );
+                                });
+                                if response.clicked() {
+                                    open_session = Some(session.session_id);
+                                }
+                            }
                         });
-                    }
                 });
             if let Some(session_id) = open_session {
                 self.selected_session_id = Some(session_id);
@@ -3593,267 +3930,414 @@ impl TraceLensApp {
     }
 
     fn render_filters(&mut self, ui: &mut egui::Ui) {
+        let palette = Palette::for_ui(ui);
         let mut changed = false;
-        ui.horizontal_wrapped(|ui| {
-            ui.label("会话");
-            let selected_name = self
-                .selected_session_id
-                .and_then(|id| {
-                    self.sessions
-                        .iter()
-                        .find(|session| session.session_id == id)
-                })
-                .map(|session| session.name.clone())
-                .unwrap_or_else(|| "选择会话".to_owned());
-            egui::ComboBox::from_id_salt("selected_session")
-                .selected_text(selected_name)
-                .show_ui(ui, |ui| {
-                    for session in &self.sessions {
-                        let response = ui.selectable_value(
-                            &mut self.selected_session_id,
-                            Some(session.session_id),
-                            format!("{} · {}", session.name, state_text(session.state)),
-                        );
-                        changed |= response.changed();
+        let _ = Card::new()
+            .padding(egui::Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(Label::new(body_small("会话").color(palette.text_secondary)));
+                    let selected_name = self
+                        .selected_session_id
+                        .and_then(|id| {
+                            self.sessions
+                                .iter()
+                                .find(|session| session.session_id == id)
+                        })
+                        .map(session_display_name)
+                        .unwrap_or_else(|| "选择会话".to_owned());
+                    egui::ComboBox::from_id_salt("selected_session")
+                        .selected_text(selected_name)
+                        .show_ui(ui, |ui| {
+                            for session in &self.sessions {
+                                let response = ui.selectable_value(
+                                    &mut self.selected_session_id,
+                                    Some(session.session_id),
+                                    format!(
+                                        "{} · {}",
+                                        session_display_name(session),
+                                        state_text(session.state)
+                                    ),
+                                );
+                                changed |= response.changed();
+                            }
+                        });
+                    ui.add(Label::new(
+                        body_small("时间窗口").color(palette.text_secondary),
+                    ));
+                    egui::ComboBox::from_id_salt("time_window")
+                        .selected_text(
+                            TimeWindow::ALL
+                                .iter()
+                                .find(|(window, _)| *window == self.time_window)
+                                .map_or("最近 24 小时", |(_, label)| *label),
+                        )
+                        .show_ui(ui, |ui| {
+                            for (window, label) in TimeWindow::ALL {
+                                changed |= ui
+                                    .selectable_value(&mut self.time_window, window, label)
+                                    .changed();
+                            }
+                        });
+                    ui.add(Label::new(body_small("PID").color(palette.text_secondary)));
+                    let pid = ui.add(
+                        egui::TextEdit::singleline(&mut self.process_filter)
+                            .hint_text("任意进程")
+                            .desired_width(110.0),
+                    );
+                    changed |= pid.changed();
+                    if secondary_button(ui, "应用").clicked() {
+                        changed = true;
+                    }
+                    if ghost_button(ui, "清除 PID").clicked() && !self.process_filter.is_empty() {
+                        self.process_filter.clear();
+                        changed = true;
                     }
                 });
-            ui.label("时间窗口");
-            egui::ComboBox::from_id_salt("time_window")
-                .selected_text(
-                    TimeWindow::ALL
-                        .iter()
-                        .find(|(window, _)| *window == self.time_window)
-                        .map_or("最近 24 小时", |(_, label)| *label),
-                )
-                .show_ui(ui, |ui| {
-                    for (window, label) in TimeWindow::ALL {
-                        changed |= ui
-                            .selectable_value(&mut self.time_window, window, label)
-                            .changed();
-                    }
-                });
-            ui.label("PID");
-            let pid = ui.add(
-                egui::TextEdit::singleline(&mut self.process_filter)
-                    .hint_text("任意进程")
-                    .desired_width(110.0),
-            );
-            changed |= pid.changed();
-            if ui.button("应用").clicked() {
-                changed = true;
-            }
-            if ui.button("清除 PID").clicked() && !self.process_filter.is_empty() {
-                self.process_filter.clear();
-                changed = true;
-            }
-        });
+            });
         if changed {
             self.reset_event_page();
         }
     }
 
     fn render_event_explorer(&mut self, ui: &mut egui::Ui) {
-        ui.heading("事件浏览器");
-        ui.label("按会话、时间窗口和 PID 查询已存储的进程生命周期事件。");
+        let palette = Palette::for_ui(ui);
+        page_header(
+            ui,
+            "事件浏览器",
+            "按会话、时间窗口和 PID 查询已存储的进程生命周期事件。",
+            |_ui| {},
+        );
         self.render_filters(ui);
-        ui.add_space(8.0);
+        ui.add_space(12.0);
         if self.selected_session_id.is_none() {
-            ui.label("选择或创建会话以浏览事件。");
+            empty_state(
+                ui,
+                IconKind::Sessions,
+                "尚未选择会话",
+                "选择或创建会话以浏览事件。",
+            );
             return;
         }
         if self.events.is_empty() && self.events_reply.is_some() {
-            ui.spinner();
-            ui.label("正在查询有界事件页…");
+            loading_state(ui, "正在查询有界事件页…");
             return;
         }
         ui.horizontal(|ui| {
-            ui.label(format!(
-                "已加载 {} 个事件 · 每页 {} 条 · 最新优先",
-                self.events.len(),
-                EVENT_PAGE_SIZE
+            ui.add(Label::new(
+                muted(format!(
+                    "已加载 {} 个事件 · 每页 {} 条 · 最新优先",
+                    self.events.len(),
+                    EVENT_PAGE_SIZE
+                ))
+                .color(palette.text_secondary),
             ));
-            if ui.button("刷新最新").clicked() {
-                self.reset_event_page();
-            }
-            if ui
-                .add_enabled(
-                    self.has_more_events && self.events_reply.is_none(),
-                    egui::Button::new("加载更早事件"),
-                )
-                .clicked()
-            {
-                self.request_events(true);
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let can_load = self.has_more_events && self.events_reply.is_none();
+                if ui
+                    .add_enabled_ui(can_load, |ui| {
+                        secondary_button_icon(ui, IconKind::Clock, "加载更早事件")
+                    })
+                    .inner
+                    .clicked()
+                {
+                    self.request_events(true);
+                }
+                if secondary_button_icon(ui, IconKind::Refresh, "刷新最新").clicked() {
+                    self.reset_event_page();
+                }
+            });
         });
-        ui.add_space(8.0);
-        ui.columns(2, |columns| {
-            self.render_event_list(&mut columns[0], "event_explorer_rows");
-            self.render_event_detail(&mut columns[1]);
-        });
+        ui.add_space(10.0);
+        if ui.available_width() < 860.0 {
+            // Narrow windows: stack the list above the detail pane so event
+            // rows keep their mono timestamp/PID/image fields readable.
+            self.render_event_list(ui, "event_explorer_rows");
+            ui.add_space(12.0);
+            self.render_event_detail(ui);
+        } else {
+            ui.columns(2, |columns| {
+                self.render_event_list(&mut columns[0], "event_explorer_rows");
+                self.render_event_detail(&mut columns[1]);
+            });
+        }
     }
 
     fn render_event_list(&mut self, ui: &mut egui::Ui, id: &'static str) {
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            if self.events.is_empty() {
-                ui.label("没有符合此查询的事件。");
-                return;
-            }
-            egui::ScrollArea::vertical()
-                .id_salt(id)
-                .auto_shrink([false, false])
-                .show_rows(ui, 38.0, self.events.len(), |ui, rows| {
-                    for index in rows {
-                        let event = &self.events[index];
-                        let summary = event_summary(event);
-                        let selected = self.selected_event_id == Some(event.event_id);
-                        if ui.selectable_label(selected, summary).clicked() {
-                            self.selected_event_id = Some(event.event_id);
+        if self.events.is_empty() {
+            empty_state(
+                ui,
+                IconKind::EventExplorer,
+                "没有符合此查询的事件",
+                "调整会话、时间窗口或 PID 筛选后重试。",
+            );
+            return;
+        }
+        let _ = Card::new()
+            .padding(egui::Margin::symmetric(6, 8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                egui::ScrollArea::vertical()
+                    .id_salt(id)
+                    .auto_shrink([false, false])
+                    .show_rows(ui, 40.0, self.events.len(), |ui, rows| {
+                        for index in rows {
+                            let event = &self.events[index];
+                            let selected = self.selected_event_id == Some(event.event_id);
+                            let (response, _) = row_surface(ui, selected, 34.0, |ui| {
+                                event_row_contents(ui, event);
+                            });
+                            if response.clicked() {
+                                self.selected_event_id = Some(event.event_id);
+                            }
                         }
-                    }
-                });
-        });
+                    });
+            });
     }
 
     fn render_event_detail(&self, ui: &mut egui::Ui) {
-        ui.group(|ui| {
+        let palette = Palette::for_ui(ui);
+        let Some(event) = self
+            .selected_event_id
+            .and_then(|id| self.events.iter().find(|event| event.event_id == id))
+        else {
+            empty_state(
+                ui,
+                IconKind::EventExplorer,
+                "未选择事件",
+                "选择一个事件以查看其规范化字段。",
+            );
+            return;
+        };
+        let _ = Card::new().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(egui::RichText::new("事件详情").strong());
-            let Some(event) = self
-                .selected_event_id
-                .and_then(|id| self.events.iter().find(|event| event.event_id == id))
-            else {
-                ui.label("选择一个事件以查看其规范化字段。");
-                return;
-            };
-            ui.separator();
-            ui.label(format!("事件行 · {}", event.event_id));
-            ui.label(format!("会话 · {}", event.session_id));
-            ui.label(format!("时间戳 · {}", format_time(event.event.timestamp)));
+            ui.horizontal(|ui| {
+                ui.add(Label::new(heading("事件详情").color(palette.text)));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let TraceEventKind::Process(process) = &event.event.kind;
+                    let _ = action_badge(ui, process.action);
+                });
+            });
+            divider(ui);
+            kv_row(ui, "事件行", event.event_id.to_string());
+            kv_row(ui, "会话", event.session_id.to_string());
+            kv_row(ui, "时间戳", format_time(event.event.timestamp));
             match &event.event.kind {
                 TraceEventKind::Process(process) => {
-                    ui.label(format!("操作 · {}", action_text(process.action)));
-                    ui.label(format!("进程 ID · {}", process.process_id));
-                    ui.label(format!(
-                        "父进程 ID · {}",
+                    kv_row(ui, "操作", action_text(process.action));
+                    kv_row(ui, "进程 ID", process.process_id.to_string());
+                    kv_row(
+                        ui,
+                        "父进程 ID",
                         process
                             .parent_process_id
-                            .map_or_else(|| "—".to_owned(), |pid| pid.to_string())
-                    ));
-                    ui.label(format!(
-                        "映像 · {}",
-                        process.image_name.as_deref().unwrap_or("未知")
-                    ));
-                    ui.label(format!(
-                        "命令行 · {}",
-                        process.command_line.as_deref().unwrap_or("提供程序未提供")
-                    ));
+                            .map_or_else(|| "—".to_owned(), |pid| pid.to_string()),
+                    );
+                    kv_row(
+                        ui,
+                        "映像",
+                        process.image_name.as_deref().unwrap_or("未知").to_owned(),
+                    );
+                    kv_row(
+                        ui,
+                        "命令行",
+                        process
+                            .command_line
+                            .as_deref()
+                            .unwrap_or("提供程序未提供")
+                            .to_owned(),
+                    );
                 }
             }
         });
     }
 
     fn render_process_explorer(&mut self, ui: &mut egui::Ui) {
-        ui.heading("进程浏览器");
-        ui.label(
+        let palette = Palette::for_ui(ui);
+        page_header(
+            ui,
+            "进程浏览器",
             "当前有界事件窗口中每个 PID 的最新生命周期记录。加载更早页面会将窗口移向更早历史，因此这些行不代表当前系统状态。",
+            |_ui| {},
         );
         self.render_filters(ui);
-        ui.add_space(8.0);
+        ui.add_space(12.0);
+        if self.events.is_empty() && self.events_reply.is_some() {
+            loading_state(ui, "正在查询有界事件页…");
+            return;
+        }
         let latest = latest_process_events(&self.events);
         let mut process_ids = latest.keys().copied().collect::<Vec<_>>();
         process_ids.sort_unstable();
-        ui.label(format!(
-            "已加载的 {} 个事件中包含 {} 个进程 ID。加载更早页面以获取更多历史。",
-            process_ids.len(),
-            self.events.len()
+        ui.add(Label::new(
+            muted(format!(
+                "已加载的 {} 个事件中包含 {} 个进程 ID。加载更早页面以获取更多历史。",
+                process_ids.len(),
+                self.events.len()
+            ))
+            .color(palette.text_secondary),
         ));
+        ui.add_space(8.0);
         let mut selected_process = None;
-        egui::ScrollArea::vertical()
-            .id_salt("process_explorer_rows")
-            .auto_shrink([false, false])
-            .show_rows(ui, 42.0, process_ids.len(), |ui, rows| {
-                for index in rows {
-                    let process_id = process_ids[index];
-                    let Some((process, timestamp)) = latest.get(&process_id) else {
-                        continue;
-                    };
-                    ui.horizontal(|ui| {
-                        ui.monospace(format!("PID {:>7}", process.process_id));
-                        state_action_pill(ui, process.action);
-                        ui.label(process.image_name.as_deref().unwrap_or("未知映像"));
-                        ui.label(format!(
-                            "父进程 {}",
-                            process
-                                .parent_process_id
-                                .map_or_else(|| "—".to_owned(), |pid| pid.to_string())
-                        ));
-                        ui.label(format_time(*timestamp));
-                        if ui.small_button("事件").clicked() {
-                            selected_process = Some(process_id);
-                        }
-                    });
-                }
-            });
+        if process_ids.is_empty() {
+            empty_state(
+                ui,
+                IconKind::ProcessExplorer,
+                "此窗口没有进程事件",
+                "调整会话、时间窗口或 PID 筛选，或加载更早页面。",
+            );
+        } else {
+            let _ = Card::new()
+                .padding(egui::Margin::symmetric(6, 8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    egui::ScrollArea::vertical()
+                        .id_salt("process_explorer_rows")
+                        .auto_shrink([false, false])
+                        .show_rows(ui, 42.0, process_ids.len(), |ui, rows| {
+                            for index in rows {
+                                let process_id = process_ids[index];
+                                let Some((process, timestamp)) = latest.get(&process_id) else {
+                                    continue;
+                                };
+                                let (response, _) = row_surface(ui, false, 36.0, |ui| {
+                                    let _ = action_badge(ui, process.action);
+                                    ui.add(Label::new(
+                                        mono(format!("PID {:>7}", process.process_id))
+                                            .color(palette.text),
+                                    ));
+                                    let image_width =
+                                        (ui.available_width() - 330.0).clamp(60.0, 220.0);
+                                    truncated_cell(
+                                        ui,
+                                        image_width,
+                                        body_small(
+                                            process.image_name.as_deref().unwrap_or("未知映像"),
+                                        )
+                                        .color(palette.text),
+                                    );
+                                    ui.add(Label::new(
+                                        mono(format!(
+                                            "父进程 {}",
+                                            process.parent_process_id.map_or_else(
+                                                || "—".to_owned(),
+                                                |pid| pid.to_string()
+                                            )
+                                        ))
+                                        .color(palette.text_muted),
+                                    ));
+                                    ui.add(Label::new(
+                                        mono(format_time(*timestamp)).color(palette.text_muted),
+                                    ));
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ghost_button_icon(
+                                                ui,
+                                                IconKind::EventExplorer,
+                                                "事件",
+                                            )
+                                            .clicked()
+                                            {
+                                                selected_process = Some(process_id);
+                                            }
+                                        },
+                                    );
+                                });
+                                if response.clicked() {
+                                    selected_process = Some(process_id);
+                                }
+                            }
+                        });
+                });
+        }
         if let Some(process_id) = selected_process {
             self.process_filter = process_id.to_string();
             self.set_page(Page::EventExplorer);
             self.reset_event_page();
         }
-        if self.has_more_events && ui.button("加载更早的进程活动").clicked() {
-            self.request_events(true);
-        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let can_load = self.has_more_events && self.events_reply.is_none();
+            if ui
+                .add_enabled_ui(can_load, |ui| {
+                    secondary_button_icon(ui, IconKind::Clock, "加载更早的进程活动")
+                })
+                .inner
+                .clicked()
+            {
+                self.request_events(true);
+            }
+        });
     }
 
     fn render_advanced_analysis(&mut self, ui: &mut egui::Ui) {
-        ui.heading("高级分析");
-        ui.label("基于事件、针对单个已持久化会话的进程生命周期与父子关系。");
+        let palette = Palette::for_ui(ui);
+        let reduce_motion = self.reduce_motion;
+        page_header(
+            ui,
+            "高级分析",
+            "基于事件、针对单个已持久化会话的进程生命周期与父子关系。",
+            |_ui| {},
+        );
 
         let previous_session = self.selected_session_id;
         let previous_window = self.analysis_time_window;
         let previous_pid_filter = self.analysis_process_filter.clone();
-        ui.horizontal_wrapped(|ui| {
-            ui.label("会话");
-            let selected_name = self
-                .selected_session_id
-                .and_then(|id| {
-                    self.sessions
-                        .iter()
-                        .find(|session| session.session_id == id)
-                })
-                .map(|session| session.name.clone())
-                .unwrap_or_else(|| "选择会话".to_owned());
-            egui::ComboBox::from_id_salt("analysis_session")
-                .selected_text(selected_name)
-                .show_ui(ui, |ui| {
-                    for session in &self.sessions {
-                        ui.selectable_value(
-                            &mut self.selected_session_id,
-                            Some(session.session_id),
-                            format!("{} · {}", session.name, state_text(session.state)),
-                        );
-                    }
+        let _ = Card::new()
+            .padding(egui::Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(Label::new(body_small("会话").color(palette.text_secondary)));
+                    let selected_name = self
+                        .selected_session_id
+                        .and_then(|id| {
+                            self.sessions
+                                .iter()
+                                .find(|session| session.session_id == id)
+                        })
+                        .map(session_display_name)
+                        .unwrap_or_else(|| "选择会话".to_owned());
+                    egui::ComboBox::from_id_salt("analysis_session")
+                        .selected_text(selected_name)
+                        .show_ui(ui, |ui| {
+                            for session in &self.sessions {
+                                ui.selectable_value(
+                                    &mut self.selected_session_id,
+                                    Some(session.session_id),
+                                    format!(
+                                        "{} · {}",
+                                        session_display_name(session),
+                                        state_text(session.state)
+                                    ),
+                                );
+                            }
+                        });
+                    ui.add(Label::new(
+                        body_small("时间窗口").color(palette.text_secondary),
+                    ));
+                    egui::ComboBox::from_id_salt("analysis_time_window")
+                        .selected_text(
+                            TimeWindow::ALL
+                                .iter()
+                                .find(|(window, _)| *window == self.analysis_time_window)
+                                .map_or("最近 24 小时", |(_, label)| *label),
+                        )
+                        .show_ui(ui, |ui| {
+                            for (window, label) in TimeWindow::ALL {
+                                ui.selectable_value(&mut self.analysis_time_window, window, label);
+                            }
+                        });
+                    ui.add(Label::new(body_small("PID").color(palette.text_secondary)));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.analysis_process_filter)
+                            .desired_width(90.0)
+                            .hint_text("全部"),
+                    );
                 });
-            ui.label("时间窗口");
-            egui::ComboBox::from_id_salt("analysis_time_window")
-                .selected_text(
-                    TimeWindow::ALL
-                        .iter()
-                        .find(|(window, _)| *window == self.analysis_time_window)
-                        .map_or("最近 24 小时", |(_, label)| *label),
-                )
-                .show_ui(ui, |ui| {
-                    for (window, label) in TimeWindow::ALL {
-                        ui.selectable_value(&mut self.analysis_time_window, window, label);
-                    }
-                });
-            ui.label("PID");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.analysis_process_filter)
-                    .desired_width(90.0)
-                    .hint_text("全部"),
-            );
-        });
+            });
 
         if previous_session != self.selected_session_id {
             self.clear_analysis_state();
@@ -3864,13 +4348,14 @@ impl TraceLensApp {
             self.request_analysis_pages();
         }
 
-        ui.horizontal(|ui| {
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
             let running = self.process_analysis_reply.is_some();
             if ui
-                .add_enabled(
-                    self.selected_session_id.is_some() && !running,
-                    egui::Button::new("分析所选会话"),
-                )
+                .add_enabled_ui(self.selected_session_id.is_some() && !running, |ui| {
+                    primary_button_icon(ui, IconKind::Play, "分析所选会话")
+                })
+                .inner
                 .clicked()
             {
                 self.start_process_analysis();
@@ -3880,42 +4365,93 @@ impl TraceLensApp {
                 .as_ref()
                 .is_some_and(|flag| flag.load(Ordering::Relaxed));
             if ui
-                .add_enabled(running && !cancelling, egui::Button::new("取消"))
+                .add_enabled_ui(running && !cancelling, |ui| {
+                    secondary_button_icon(ui, IconKind::Stop, "取消")
+                })
+                .inner
                 .clicked()
             {
                 self.cancel_process_analysis();
             }
             if running {
-                ui.label(if cancelling {
-                    "已请求取消…"
-                } else {
-                    "正在后台分析已持久化事件…"
-                });
+                ui.add(Label::new(
+                    body_small(if cancelling {
+                        "已请求取消…"
+                    } else {
+                        "正在后台分析已持久化事件…"
+                    })
+                    .color(palette.text_secondary),
+                ));
             }
         });
 
-        ui.group(|ui| {
+        ui.add_space(12.0);
+        let _ = Card::new().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(egui::RichText::new("数据源能力").strong());
-            ui.label("进程事件来自所选 SQLite 追踪。每个观测到的启动都锚定到其源事件，因此即使无法确认实际 PID 复用，重复启动也会保留不同的实例 ID。");
-            ui.colored_label(egui::Color32::from_rgb(216, 174, 83),
-                "规范化事件存储中不提供文件活动和单个 TCP 连接事件。因此不会生成进程-文件或进程-连接边。");
-            ui.label("关系保留源事件 ID。仅凭时间接近不会报告为因果关系。");
+            ui.add(Label::new(
+                section_label("数据源能力").color(palette.text_muted),
+            ));
+            ui.add_space(4.0);
+            ui.add(
+                Label::new(
+                    body_small("进程事件来自所选 SQLite 追踪。每个观测到的启动都锚定到其源事件，因此即使无法确认实际 PID 复用，重复启动也会保留不同的实例 ID。")
+                        .color(palette.text_secondary),
+                )
+                .wrap(),
+            );
+            ui.add_space(6.0);
+            warning_banner(
+                ui,
+                "规范化事件存储中不提供文件活动和单个 TCP 连接事件。因此不会生成进程-文件或进程-连接边。",
+            );
+            ui.add_space(6.0);
+            ui.add(
+                Label::new(
+                    body_small("关系保留源事件 ID。仅凭时间接近不会报告为因果关系。")
+                        .color(palette.text_secondary),
+                )
+                .wrap(),
+            );
         });
-        ui.group(|ui| {
-            ui.label(egui::RichText::new("指标异常覆盖").strong());
-            ui.label("此处不提供 CPU、磁盘、网络和 GPU 异常聚类，因为当前指标运行与 ETW 会话分开存储，且没有事件级关联证据。");
-            ui.label("已实现的检测：进程启动突发。未实现的检测：高频文件活动、磁盘 I/O 突发、网络连接激增、系统资源异常，以及通用逐进程异常活动聚类。");
+        ui.add_space(12.0);
+        let _ = Card::new().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.add(Label::new(heading("指标异常覆盖").color(palette.text)));
+            ui.add_space(4.0);
+            ui.add(
+                Label::new(
+                    body_small("此处不提供 CPU、磁盘、网络和 GPU 异常聚类，因为当前指标运行与 ETW 会话分开存储，且没有事件级关联证据。")
+                        .color(palette.text_secondary),
+                )
+                .wrap(),
+            );
+            ui.add(
+                Label::new(
+                    body_small("已实现的检测：进程启动突发。未实现的检测：高频文件活动、磁盘 I/O 突发、网络连接激增、系统资源异常，以及通用逐进程异常活动聚类。")
+                        .color(palette.text_secondary),
+                )
+                .wrap(),
+            );
+            ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label("系统监控可显示真实的采样指标与采集状态。");
-                if ui.button("打开系统监控").clicked() {
+                ui.add(Label::new(
+                    body_small("系统监控可显示真实的采样指标与采集状态。")
+                        .color(palette.text_secondary),
+                ));
+                if secondary_button_icon(ui, IconKind::SystemMonitor, "打开系统监控").clicked() {
                     self.set_page(Page::SystemMonitor);
                 }
             });
         });
 
         let Some(session_id) = self.selected_session_id else {
-            ui.label("选择会话以查看基于事件的进程关系。");
+            ui.add_space(12.0);
+            empty_state(
+                ui,
+                IconKind::AdvancedAnalysis,
+                "尚未选择会话",
+                "选择会话以查看基于事件的进程关系。",
+            );
             self.render_source_event_detail(ui);
             return;
         };
@@ -3925,7 +4461,13 @@ impl TraceLensApp {
             .filter(|summary| summary.session_id == session_id)
         else {
             if self.process_analysis_reply.is_none() {
-                ui.label("此会话尚未加载分析。运行分析以根据已持久化事件构建进程关系视图。");
+                ui.add_space(12.0);
+                empty_state(
+                    ui,
+                    IconKind::AdvancedAnalysis,
+                    "此会话尚未加载分析",
+                    "运行分析以根据已持久化事件构建进程关系视图。",
+                );
             }
             // Source-event focus only needs the session and event ID, so it
             // remains visible even when no analysis summary is loaded.
@@ -3942,35 +4484,85 @@ impl TraceLensApp {
             .iter()
             .find(|session| session.session_id == session_id)
         {
-            ui.group(|ui| {
-                ui.label(egui::RichText::new("会话完整性与丢失情况").strong());
-                ui.label(format!(
-                    "已持久化 {} 个事件 · {} · 算法 {}",
-                    session.event_count,
-                    state_text(session.state),
-                    algorithm_version
+            ui.add_space(12.0);
+            let _ = Card::new().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.add(Label::new(
+                    heading("会话完整性与丢失情况").color(palette.text),
                 ));
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let _ = state_badge(ui, session.state, reduce_motion);
+                    ui.add(Label::new(
+                        mono(format!(
+                            "已持久化 {} 个事件 · 算法 {}",
+                            session.event_count, algorithm_version
+                        ))
+                        .color(palette.text_secondary),
+                    ));
+                });
+                ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
                     small_stat(ui, "ETW 丢失事件", session.etw_events_lost);
                     small_stat(ui, "采集器队列丢弃", session.collector_queue_drops);
                     small_stat(ui, "存储队列丢弃", session.storage_queue_drops);
                     small_stat(ui, "解码错误", session.decode_errors);
                 });
-                ui.small("这些计数器描述已知丢失。计数为零并不证明提供程序覆盖完整。");
+                ui.add_space(6.0);
+                ui.add(Label::new(
+                    muted("这些计数器描述已知丢失。计数为零并不证明提供程序覆盖完整。")
+                        .color(palette.text_muted),
+                ));
             });
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.label("汇总计数覆盖整个会话。所选时间窗口仅筛选下方分页明细记录。");
-        });
-        ui.horizontal_wrapped(|ui| {
-            metric_card(ui, "进程实例", &total_instances.to_string());
-            metric_card(ui, "基于事件的关系", &total_relations.to_string());
-            metric_card(ui, "未匹配退出", &unmatched_exits.to_string());
-            metric_card(ui, "会话", &session_id.to_string());
+        ui.add_space(10.0);
+        ui.add(Label::new(
+            body_small("汇总计数覆盖整个会话。所选时间窗口仅筛选下方分页明细记录。")
+                .color(palette.text_secondary),
+        ));
+        ui.add_space(6.0);
+        ui.columns(4, |columns| {
+            stat_tile(
+                &mut columns[0],
+                "进程实例",
+                total_instances.to_string(),
+                "整个会话的实例数",
+                Tone::Neutral,
+            );
+            stat_tile(
+                &mut columns[1],
+                "基于事件的关系",
+                total_relations.to_string(),
+                "已持久化的父子关系记录",
+                Tone::Neutral,
+            );
+            stat_tile(
+                &mut columns[2],
+                "未匹配退出",
+                unmatched_exits.to_string(),
+                "无法唯一归属的退出事件",
+                if unmatched_exits > 0 {
+                    Tone::Warning
+                } else {
+                    Tone::Neutral
+                },
+            );
+            stat_tile(
+                &mut columns[3],
+                "会话",
+                session_id.to_string(),
+                "当前分析的追踪会话",
+                Tone::Neutral,
+            );
         });
 
-        ui.heading("进程关系拓扑");
-        ui.label("该图使用有界的已加载节点集，且仅使用已持久化的父子关系记录。");
+        ui.add_space(16.0);
+        ui.add(Label::new(heading("进程关系拓扑").color(palette.text)));
+        ui.add(Label::new(
+            body_small("该图使用有界的已加载节点集，且仅使用已持久化的父子关系记录。")
+                .color(palette.text_secondary),
+        ));
+        ui.add_space(8.0);
         if let Some(instance_id) =
             render_process_topology(ui, &self.process_instances, &self.relations)
         {
@@ -3982,41 +4574,57 @@ impl TraceLensApp {
             }
         }
 
-        ui.heading("进程实例");
-        ui.label(format!(
-            "已缓存 {} 个实例 · 共 {} 个 · 最多保留 {} 行。",
-            self.process_instances.len(),
-            total_instances,
-            MAX_ANALYSIS_ROWS
+        ui.add_space(16.0);
+        ui.add(Label::new(heading("进程实例").color(palette.text)));
+        ui.add(Label::new(
+            muted(format!(
+                "已缓存 {} 个实例 · 共 {} 个 · 最多保留 {} 行。",
+                self.process_instances.len(),
+                total_instances,
+                MAX_ANALYSIS_ROWS
+            ))
+            .color(palette.text_secondary),
         ));
+        ui.add_space(6.0);
         let mut toggle_instance = None;
-        egui::ScrollArea::vertical()
-            .id_salt("analysis_process_instances")
-            .max_height(300.0)
-            .show_rows(ui, 36.0, self.process_instances.len(), |ui, rows| {
-                for instance in &self.process_instances[rows] {
-                    let id = instance.id.to_string();
-                    let expanded = self.expanded_process_instance_ids.first() == Some(&id);
-                    if ui
-                        .selectable_label(
-                            expanded,
-                            format!(
-                                "{}  PID {}  {}{}",
-                                if expanded { "▾" } else { "▸" },
-                                instance.process_id,
-                                instance.image_name.as_deref().unwrap_or("未知映像"),
+        let _ = Card::new()
+            .padding(egui::Margin::symmetric(6, 8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                egui::ScrollArea::vertical()
+                    .id_salt("analysis_process_instances")
+                    .max_height(300.0)
+                    .show_rows(ui, 40.0, self.process_instances.len(), |ui, rows| {
+                        for instance in &self.process_instances[rows] {
+                            let id = instance.id.to_string();
+                            let expanded = self.expanded_process_instance_ids.first() == Some(&id);
+                            let (response, _) = row_surface(ui, expanded, 34.0, |ui| {
+                                ui.add(Label::new(
+                                    mono(format!("PID {}", instance.process_id))
+                                        .color(palette.text),
+                                ));
+                                ui.add(
+                                    Label::new(
+                                        body_small(
+                                            instance.image_name.as_deref().unwrap_or("未知映像"),
+                                        )
+                                        .color(palette.text),
+                                    )
+                                    .truncate(),
+                                );
                                 if instance.superseded_without_observed_exit {
-                                    " · 后续出现同 PID 启动，未观测到退出"
-                                } else {
-                                    ""
+                                    let _ = badge(
+                                        ui,
+                                        "后续出现同 PID 启动，未观测到退出",
+                                        Tone::Warning,
+                                    );
                                 }
-                            ),
-                        )
-                        .clicked()
-                    {
-                        toggle_instance = Some(id);
-                    }
-                }
+                            });
+                            if response.clicked() {
+                                toggle_instance = Some(id);
+                            }
+                        }
+                    });
             });
         if let Some(instance_id) = toggle_instance {
             if self.expanded_process_instance_ids.first() == Some(&instance_id) {
@@ -4032,62 +4640,111 @@ impl TraceLensApp {
                 .is_some_and(|id| id == &instance.id.to_string())
         }) {
             let mut open_event = None;
-            ui.group(|ui| {
-                ui.label(egui::RichText::new(format!("进程实例 {}", instance.id)).strong());
-                ui.label(format!(
-                    "已启动 · {}",
-                    format_time(instance.start_timestamp)
-                ));
+            ui.add_space(8.0);
+            let _ = Card::new().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.add(Label::new(
+                        heading(format!("进程实例 {}", instance.id)).color(palette.text),
+                    ));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(end) = instance.end_timestamp {
+                            let runtime = end
+                                .duration_since(instance.start_timestamp)
+                                .unwrap_or_default();
+                            let _ = badge(
+                                ui,
+                                format!("观测运行时长 {}s", runtime.as_secs_f64()),
+                                Tone::Neutral,
+                            );
+                        } else if instance.superseded_without_observed_exit {
+                            let _ = badge(ui, "未观测到退出", Tone::Warning);
+                        } else {
+                            let _ = badge(ui, "退出未观测到", Tone::Neutral);
+                        }
+                    });
+                });
+                divider(ui);
+                kv_row(ui, "已启动", format_time(instance.start_timestamp));
                 if let Some(end) = instance.end_timestamp {
-                    ui.label(format!("已退出 · {}", format_time(end)));
+                    kv_row(ui, "已退出", format_time(end));
                     let runtime = end
                         .duration_since(instance.start_timestamp)
                         .unwrap_or_default();
-                    ui.label(format!("观测运行时长 · {}s", runtime.as_secs_f64()));
+                    kv_row(ui, "观测运行时长", format!("{}s", runtime.as_secs_f64()));
                 } else if instance.superseded_without_observed_exit {
-                    ui.label("观测到此 PID 的后续启动，但未观测到退出事件。未确认 PID 复用。");
-                    ui.label("观测运行时长 · 未知");
+                    ui.add(
+                        Label::new(
+                            body_small(
+                                "观测到此 PID 的后续启动，但未观测到退出事件。未确认 PID 复用。",
+                            )
+                            .color(palette.text_secondary),
+                        )
+                        .wrap(),
+                    );
+                    kv_row(ui, "观测运行时长", "未知");
                 } else {
-                    ui.label("退出 · 在所分析的会话中未观测到。");
-                    ui.label("观测运行时长 · 未知");
+                    ui.add(Label::new(
+                        body_small("退出 · 在所分析的会话中未观测到。")
+                            .color(palette.text_secondary),
+                    ));
+                    kv_row(ui, "观测运行时长", "未知");
                 }
-                ui.label(format!(
-                    "父 PID · {}",
+                kv_row(
+                    ui,
+                    "父 PID",
                     instance
                         .parent_process_id
-                        .map_or_else(|| "未知".to_owned(), |pid| pid.to_string())
-                ));
-                ui.label(format!("父进程解析 · {:?}", instance.parent_resolution));
-                ui.label(format!("子进程 · {}", instance.child_instance_ids.len()));
-                ui.label(format!(
-                    "异常退出 · {}",
+                        .map_or_else(|| "未知".to_owned(), |pid| pid.to_string()),
+                );
+                kv_row(
+                    ui,
+                    "父进程解析",
+                    format!("{:?}", instance.parent_resolution),
+                );
+                kv_row(ui, "子进程", instance.child_instance_ids.len().to_string());
+                kv_row(
+                    ui,
+                    "异常退出",
                     instance
                         .abnormal_exit
-                        .map_or("未知".to_owned(), |value| value.to_string())
-                ));
+                        .map_or("未知".to_owned(), |value| value.to_string()),
+                );
                 if let Some(command_line) = &instance.command_line {
-                    ui.label(format!("命令行 · {command_line}"));
+                    kv_row(ui, "命令行", command_line.clone());
                 }
-                ui.horizontal(|ui| {
-                    if ui
-                        .small_button(format!("启动事件 · {}", instance.start_event_id))
-                        .clicked()
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if secondary_button_icon(
+                        ui,
+                        IconKind::EventExplorer,
+                        format!("启动事件 · {}", instance.start_event_id),
+                    )
+                    .clicked()
                     {
                         open_event = Some(instance.start_event_id);
                     }
                     if let Some(event_id) = instance.end_event_id
-                        && ui.small_button(format!("退出事件 · {event_id}")).clicked()
+                        && secondary_button_icon(
+                            ui,
+                            IconKind::EventExplorer,
+                            format!("退出事件 · {event_id}"),
+                        )
+                        .clicked()
                     {
                         open_event = Some(event_id);
                     }
                 });
                 for child in instance.child_instance_ids.iter().take(16) {
-                    ui.small(format!("子实例 · {child}"));
+                    kv_row(ui, "子实例", child.to_string());
                 }
                 if instance.child_instance_ids.len() > 16 {
-                    ui.small(format!(
-                        "另有 {} 个子实例",
-                        instance.child_instance_ids.len() - 16
+                    ui.add(Label::new(
+                        muted(format!(
+                            "另有 {} 个子实例",
+                            instance.child_instance_ids.len() - 16
+                        ))
+                        .color(palette.text_muted),
                     ));
                 }
             });
@@ -4096,13 +4753,16 @@ impl TraceLensApp {
             }
         }
         if self.process_instances_has_more {
-            ui.horizontal(|ui| {
-                ui.label("存储中还有更多进程实例。");
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add(Label::new(
+                    body_small("存储中还有更多进程实例。").color(palette.text_secondary),
+                ));
                 if ui
-                    .add_enabled(
-                        self.process_instances_reply.is_none(),
-                        egui::Button::new("加载下一页实例"),
-                    )
+                    .add_enabled_ui(self.process_instances_reply.is_none(), |ui| {
+                        secondary_button_icon(ui, IconKind::Clock, "加载下一页实例")
+                    })
+                    .inner
                     .clicked()
                 {
                     self.request_process_instance_page(true);
@@ -4110,9 +4770,16 @@ impl TraceLensApp {
             });
         }
 
+        ui.add_space(16.0);
+        ui.add(Label::new(heading("进程活动时间线").color(palette.text)));
+        ui.add(
+            Label::new(
+                body_small("此有界视图绘制已加载实例页中观测到的进程启动与退出时间。它不表示文件、网络或指标事件。缺少退出时间时保持未知。")
+                    .color(palette.text_secondary),
+            )
+            .wrap(),
+        );
         ui.add_space(8.0);
-        ui.heading("进程活动时间线");
-        ui.label("此有界视图绘制已加载实例页中观测到的进程启动与退出时间。它不表示文件、网络或指标事件。缺少退出时间时保持未知。");
         if let Some(instance_id) = render_process_activity_timeline(ui, &self.process_instances) {
             if self.expanded_process_instance_ids.first() == Some(&instance_id) {
                 self.expanded_process_instance_ids.clear();
@@ -4122,12 +4789,14 @@ impl TraceLensApp {
             }
         }
 
-        ui.heading("关系证据");
-        ui.horizontal(|ui| {
+        ui.add_space(16.0);
+        ui.add(Label::new(heading("关系证据").color(palette.text)));
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.show_process_lifecycle_relations, "进程生命周期");
             ui.checkbox(&mut self.show_parent_child_relations, "父子关系");
-            ui.add_enabled(false, egui::Button::new("进程-文件 · 不可用"));
-            ui.add_enabled(false, egui::Button::new("进程-网络 · 不可用"));
+            let _ = ui.add_enabled_ui(false, |ui| secondary_button(ui, "进程-文件 · 不可用"));
+            let _ = ui.add_enabled_ui(false, |ui| secondary_button(ui, "进程-网络 · 不可用"));
         });
         let relation_visible = |relation: &Relation| match relation.relation_type {
             RelationType::ProcessLifecycle => self.show_process_lifecycle_relations,
@@ -4139,191 +4808,312 @@ impl TraceLensApp {
             .filter(|relation| relation_visible(relation))
             .count();
         let mut open_event = None;
-        egui::ScrollArea::vertical()
-            .id_salt("analysis_relations")
-            .max_height(300.0)
-            .show_rows(ui, 68.0, relation_count, |ui, rows| {
-                for relation in self
-                    .relations
-                    .iter()
-                    .filter(|relation| relation_visible(relation))
-                    .skip(rows.start)
-                    .take(rows.end - rows.start)
-                {
-                    ui.group(|ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.strong(relation.relation_type.to_string());
-                            ui.label(format!("置信度 {}", relation.confidence_level));
-                            ui.label(format!(
-                                "{} → {}",
-                                format_time(relation.start_timestamp),
-                                format_time(relation.end_timestamp)
-                            ));
-                            ui.small(format!(
-                                "{} · {}",
-                                relation.algorithm_version, relation.relation_id
-                            ));
-                        });
-                        ui.label(&relation.evidence_description);
-                        ui.label(format!("实体 · {}", relation.source_entity_ids.join(", ")));
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("源事件");
-                            for event_id in &relation.source_event_ids {
-                                if ui.small_button(event_id.to_string()).clicked() {
-                                    open_event = Some(*event_id);
-                                }
-                            }
-                        });
-                    });
-                }
-            });
         if relation_count == 0 {
-            ui.label("没有符合这些类型筛选的关系。源覆盖可能不完整。");
+            ui.add_space(8.0);
+            empty_state(
+                ui,
+                IconKind::AdvancedAnalysis,
+                "没有符合这些类型筛选的关系",
+                "源覆盖可能不完整。",
+            );
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("analysis_relations")
+                .max_height(380.0)
+                .show_rows(ui, 176.0, relation_count, |ui, rows| {
+                    for relation in self
+                        .relations
+                        .iter()
+                        .filter(|relation| relation_visible(relation))
+                        .skip(rows.start)
+                        .take(rows.end - rows.start)
+                    {
+                        let _ = panel(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add(Label::new(
+                                    display_text(relation.relation_type.to_string(), 14.0)
+                                        .strong()
+                                        .color(palette.text),
+                                ));
+                                let _ = badge(
+                                    ui,
+                                    format!("置信度 {}", relation.confidence_level),
+                                    Tone::Accent,
+                                );
+                                ui.add(Label::new(
+                                    mono(format!(
+                                        "{} → {}",
+                                        format_time(relation.start_timestamp),
+                                        format_time(relation.end_timestamp)
+                                    ))
+                                    .color(palette.text_muted),
+                                ));
+                                ui.add(Label::new(
+                                    mono(format!(
+                                        "{} · {}",
+                                        relation.algorithm_version, relation.relation_id
+                                    ))
+                                    .color(palette.text_muted),
+                                ));
+                            });
+                            ui.add(
+                                Label::new(
+                                    body_small(&relation.evidence_description)
+                                        .color(palette.text_secondary),
+                                )
+                                .wrap(),
+                            );
+                            kv_row(ui, "实体", relation.source_entity_ids.join(", "));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add(Label::new(body_small("源事件").color(palette.text_muted)));
+                                for event_id in &relation.source_event_ids {
+                                    if ghost_button(ui, event_id.to_string()).clicked() {
+                                        open_event = Some(*event_id);
+                                    }
+                                }
+                            });
+                        });
+                        ui.add_space(6.0);
+                    }
+                });
         }
         if self.relations_has_more {
-            ui.horizontal(|ui| {
-                ui.label("存储中还有更多关系记录。");
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add(Label::new(
+                    body_small("存储中还有更多关系记录。").color(palette.text_secondary),
+                ));
                 if ui
-                    .add_enabled(
-                        self.relations_reply.is_none(),
-                        egui::Button::new("加载下一页关系"),
-                    )
+                    .add_enabled_ui(self.relations_reply.is_none(), |ui| {
+                        secondary_button_icon(ui, IconKind::Clock, "加载下一页关系")
+                    })
+                    .inner
                     .clicked()
                 {
                     self.request_relation_page(true);
                 }
             });
         }
-        ui.heading("进程启动突发检测");
-        ui.label(format!(
-            "已持久化 {} 条突发记录 · 算法 {} · 证据仍关联到原始启动事件。",
-            summary.process_start_burst_count, summary.burst_algorithm_version
-        ));
+
+        ui.add_space(16.0);
+        ui.add(Label::new(heading("进程启动突发检测").color(palette.text)));
+        ui.add(
+            Label::new(
+                body_small(format!(
+                    "已持久化 {} 条突发记录 · 算法 {} · 证据仍关联到原始启动事件。",
+                    summary.process_start_burst_count, summary.burst_algorithm_version
+                ))
+                .color(palette.text_secondary),
+            )
+            .wrap(),
+        );
+        ui.add_space(6.0);
         if self.bursts.is_empty() {
-            ui.label("此时间窗口尚未加载进程启动突发检测。计数为零表示该规则未从已存储的会话证据中输出聚类。");
+            empty_state(
+                ui,
+                IconKind::AdvancedAnalysis,
+                "此时间窗口尚未加载进程启动突发检测",
+                "计数为零表示该规则未从已存储的会话证据中输出聚类。",
+            );
         } else {
             egui::ScrollArea::vertical()
                 .id_salt("analysis_start_bursts")
-                .max_height(260.0)
-                .show_rows(ui, 92.0, self.bursts.len(), |ui, rows| {
+                .max_height(360.0)
+                .show_rows(ui, 200.0, self.bursts.len(), |ui, rows| {
                     for burst in &self.bursts[rows] {
-                        ui.group(|ui| {
+                        let _ = panel(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
                             ui.horizontal_wrapped(|ui| {
-                                ui.strong(&burst.rule_id);
-                                ui.small(format!("规则 v{}", burst.rule_version));
-                                ui.label(format!("置信度 {}", burst.confidence_level));
-                                ui.label(format!(
-                                    "{} 次启动 · 峰值窗口 {} · {} 个达标窗口 · 阈值 {}",
-                                    burst.observed_count,
-                                    burst.peak_window_count,
-                                    burst.qualifying_window_count,
-                                    burst.threshold
+                                ui.add(Label::new(
+                                    display_text(burst.rule_id.clone(), 14.0)
+                                        .strong()
+                                        .color(palette.text),
                                 ));
+                                let _ = badge(
+                                    ui,
+                                    format!("规则 v{}", burst.rule_version),
+                                    Tone::Neutral,
+                                );
+                                let _ = badge(
+                                    ui,
+                                    format!("置信度 {}", burst.confidence_level),
+                                    Tone::Signal,
+                                );
                             });
-                            ui.label(format!(
-                                "{} → {} · {} ms 窗口 · {}",
-                                format_time(burst.start_timestamp),
-                                format_time(burst.end_timestamp),
-                                burst.window_millis,
-                                burst.completeness
-                            ));
-                            ui.label(&burst.evidence_description);
+                            ui.add(
+                                Label::new(
+                                    mono(format!(
+                                        "{} 次启动 · 峰值窗口 {} · {} 个达标窗口 · 阈值 {}",
+                                        burst.observed_count,
+                                        burst.peak_window_count,
+                                        burst.qualifying_window_count,
+                                        burst.threshold
+                                    ))
+                                    .color(palette.text_secondary),
+                                )
+                                .wrap(),
+                            );
+                            ui.add(
+                                Label::new(
+                                    mono(format!(
+                                        "{} → {} · {} ms 窗口 · {}",
+                                        format_time(burst.start_timestamp),
+                                        format_time(burst.end_timestamp),
+                                        burst.window_millis,
+                                        burst.completeness
+                                    ))
+                                    .color(palette.text_muted),
+                                )
+                                .wrap(),
+                            );
+                            ui.add(
+                                Label::new(
+                                    body_small(&burst.evidence_description)
+                                        .color(palette.text_secondary),
+                                )
+                                .wrap(),
+                            );
                             ui.horizontal_wrapped(|ui| {
-                                ui.label("证据事件");
+                                ui.add(Label::new(
+                                    body_small("证据事件").color(palette.text_muted),
+                                ));
                                 for event_id in burst.source_event_ids.iter().take(8) {
-                                    if ui.small_button(event_id.to_string()).clicked() {
+                                    if ghost_button(ui, event_id.to_string()).clicked() {
                                         open_event = Some(*event_id);
                                     }
                                 }
                                 if burst.source_event_ids.len() > 8 {
-                                    ui.small(format!(
-                                        "另有 {} 个",
-                                        burst.source_event_ids.len() - 8
+                                    ui.add(Label::new(
+                                        muted(format!(
+                                            "另有 {} 个",
+                                            burst.source_event_ids.len() - 8
+                                        ))
+                                        .color(palette.text_muted),
                                     ));
                                 }
                             });
                         });
+                        ui.add_space(6.0);
                     }
                 });
         }
         if self.bursts_has_more {
-            ui.horizontal(|ui| {
-                ui.label("还有更多进程启动突发记录。");
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add(Label::new(
+                    body_small("还有更多进程启动突发记录。").color(palette.text_secondary),
+                ));
                 if ui
-                    .add_enabled(
-                        self.bursts_reply.is_none(),
-                        egui::Button::new("加载下一页突发记录"),
-                    )
+                    .add_enabled_ui(self.bursts_reply.is_none(), |ui| {
+                        secondary_button_icon(ui, IconKind::Clock, "加载下一页突发记录")
+                    })
+                    .inner
                     .clicked()
                 {
                     self.request_burst_page(true);
                 }
             });
         }
-        ui.heading("未匹配进程退出");
-        ui.label("整个会话中找不到唯一活动进程实例的退出记录将保持未分配。不会仅凭 PID 猜测归属。");
+
+        ui.add_space(16.0);
+        ui.add(Label::new(heading("未匹配进程退出").color(palette.text)));
+        ui.add(
+            Label::new(
+                body_small("整个会话中找不到唯一活动进程实例的退出记录将保持未分配。不会仅凭 PID 猜测归属。")
+                    .color(palette.text_secondary),
+            )
+            .wrap(),
+        );
+        ui.add_space(6.0);
         if self.unmatched_exits.is_empty() {
             if unmatched_exits == 0 {
-                ui.label("本次分析未记录到未匹配的退出事件 ID。");
+                ui.add(Label::new(
+                    body_small("本次分析未记录到未匹配的退出事件 ID。")
+                        .color(palette.text_secondary),
+                ));
             } else {
-                ui.label(format!("正在加载 {} 个未匹配退出 ID…", unmatched_exits));
+                ui.add(Label::new(
+                    body_small(format!("正在加载 {} 个未匹配退出 ID…", unmatched_exits))
+                        .color(palette.text_secondary),
+                ));
             }
         } else {
             let mut open_unmatched_event = None;
-            egui::ScrollArea::vertical()
-                .id_salt("analysis_unmatched_exits")
-                .max_height(160.0)
-                .show_rows(ui, 46.0, self.unmatched_exits.len(), |ui, rows| {
-                    for unmatched in &self.unmatched_exits[rows] {
-                        ui.horizontal_wrapped(|ui| {
-                            if ui
-                                .small_button(format!(
-                                    "打开 PID {} 的退出事件 {}",
-                                    unmatched.process_id, unmatched.event_id
-                                ))
-                                .clicked()
-                            {
-                                open_unmatched_event = Some(unmatched.event_id);
-                            }
-                            match &unmatched.reason {
-                                UnmatchedExitReason::NoUniqueActiveInstance {
-                                    candidate_process_instance_ids,
-                                } if candidate_process_instance_ids.is_empty() => {
-                                    ui.small("未观测到候选进程实例。");
-                                }
-                                UnmatchedExitReason::NoUniqueActiveInstance {
-                                    candidate_process_instance_ids,
-                                } => {
-                                    let candidates = candidate_process_instance_ids
-                                        .iter()
-                                        .take(4)
-                                        .map(ToString::to_string)
-                                        .collect::<Vec<_>>()
-                                        .join(", ");
-                                    ui.small(format!("候选实例 · {candidates}"));
-                                    if candidate_process_instance_ids.len() > 4 {
-                                        ui.small(format!(
-                                            "另有 {} 个候选",
-                                            candidate_process_instance_ids.len() - 4
-                                        ));
+            let _ = Card::new()
+                .padding(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("analysis_unmatched_exits")
+                        .max_height(160.0)
+                        .show_rows(ui, 50.0, self.unmatched_exits.len(), |ui, rows| {
+                            for unmatched in &self.unmatched_exits[rows] {
+                                ui.horizontal_wrapped(|ui| {
+                                    if secondary_button_icon(
+                                        ui,
+                                        IconKind::EventExplorer,
+                                        format!(
+                                            "打开 PID {} 的退出事件 {}",
+                                            unmatched.process_id, unmatched.event_id
+                                        ),
+                                    )
+                                    .clicked()
+                                    {
+                                        open_unmatched_event = Some(unmatched.event_id);
                                     }
-                                }
+                                    match &unmatched.reason {
+                                        UnmatchedExitReason::NoUniqueActiveInstance {
+                                            candidate_process_instance_ids,
+                                        } if candidate_process_instance_ids.is_empty() => {
+                                            ui.add(Label::new(
+                                                body_small("未观测到候选进程实例。")
+                                                    .color(palette.text_muted),
+                                            ));
+                                        }
+                                        UnmatchedExitReason::NoUniqueActiveInstance {
+                                            candidate_process_instance_ids,
+                                        } => {
+                                            let candidates = candidate_process_instance_ids
+                                                .iter()
+                                                .take(4)
+                                                .map(ToString::to_string)
+                                                .collect::<Vec<_>>()
+                                                .join(", ");
+                                            ui.add(Label::new(
+                                                body_small(format!("候选实例 · {candidates}"))
+                                                    .color(palette.text_secondary),
+                                            ));
+                                            if candidate_process_instance_ids.len() > 4 {
+                                                ui.add(Label::new(
+                                                    body_small(format!(
+                                                        "另有 {} 个候选",
+                                                        candidate_process_instance_ids.len() - 4
+                                                    ))
+                                                    .color(palette.text_muted),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                });
                             }
                         });
-                    }
                 });
             if self.unmatched_exits_has_more {
-                ui.horizontal(|ui| {
-                    ui.label(format!(
-                        "显示 {} / {} 个未匹配退出。",
-                        self.unmatched_exits.len(),
-                        unmatched_exits
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(Label::new(
+                        body_small(format!(
+                            "显示 {} / {} 个未匹配退出。",
+                            self.unmatched_exits.len(),
+                            unmatched_exits
+                        ))
+                        .color(palette.text_secondary),
                     ));
                     if ui
-                        .add_enabled(
-                            self.unmatched_exits_reply.is_none(),
-                            egui::Button::new("加载下一页未匹配退出"),
-                        )
+                        .add_enabled_ui(self.unmatched_exits_reply.is_none(), |ui| {
+                            secondary_button_icon(ui, IconKind::Clock, "加载下一页未匹配退出")
+                        })
+                        .inner
                         .clicked()
                     {
                         self.request_unmatched_exit_page(true);
@@ -4335,8 +5125,9 @@ impl TraceLensApp {
             }
         }
         if unmatched_exits > 0 {
-            ui.colored_label(
-                egui::Color32::from_rgb(216, 174, 83),
+            ui.add_space(8.0);
+            warning_banner(
+                ui,
                 format!("此会话中有 {unmatched_exits} 个退出事件没有唯一的活动进程实例。"),
             );
         }
@@ -4345,45 +5136,60 @@ impl TraceLensApp {
         }
         self.render_source_event_detail(ui);
     }
+
     fn render_source_event_detail(&mut self, ui: &mut egui::Ui) {
         if let Some(event_id) = self.selected_source_event_id
             && self.event_lookup_reply.is_some()
             && self.source_event_detail.is_none()
         {
-            ui.label(format!("正在从 SQLite 加载原始事件 {event_id}…"));
+            ui.add_space(8.0);
+            loading_state(ui, format!("正在从 SQLite 加载原始事件 {event_id}…"));
         }
-        let Some((session_id, event)) = self.source_event_detail.as_ref() else {
+        let Some((session_id, event)) = self.source_event_detail.clone() else {
             return;
         };
-        ui.add_space(8.0);
+        let palette = Palette::for_ui(ui);
+        ui.add_space(12.0);
         let mut close_details = false;
-        ui.group(|ui| {
+        let _ = Card::new().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.strong(format!("原始事件 {}", event.event_id));
-                if ui.small_button("关闭详情").clicked() {
-                    close_details = true;
-                }
+                ui.add(Label::new(
+                    heading(format!("原始事件 {}", event.event_id)).color(palette.text),
+                ));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ghost_button_icon(ui, IconKind::Close, "关闭详情").clicked() {
+                        close_details = true;
+                    }
+                });
             });
-            ui.label(format!("会话 · {session_id}"));
-            ui.label(format!("时间戳 · {}", format_time(event.event.timestamp)));
+            divider(ui);
+            kv_row(ui, "会话", session_id.to_string());
+            kv_row(ui, "时间戳", format_time(event.event.timestamp));
             let TraceEventKind::Process(process) = &event.event.kind;
-            ui.label(format!("操作 · {}", action_text(process.action)));
-            ui.label(format!("PID · {}", process.process_id));
-            ui.label(format!(
-                "父 PID · {}",
+            kv_row(ui, "操作", action_text(process.action));
+            kv_row(ui, "PID", process.process_id.to_string());
+            kv_row(
+                ui,
+                "父 PID",
                 process
                     .parent_process_id
-                    .map_or_else(|| "未知".to_owned(), |pid| pid.to_string())
-            ));
-            ui.label(format!(
-                "映像 · {}",
-                process.image_name.as_deref().unwrap_or("未知")
-            ));
-            ui.label(format!(
-                "命令行 · {}",
-                process.command_line.as_deref().unwrap_or("提供程序未提供")
-            ));
+                    .map_or_else(|| "未知".to_owned(), |pid| pid.to_string()),
+            );
+            kv_row(
+                ui,
+                "映像",
+                process.image_name.as_deref().unwrap_or("未知").to_owned(),
+            );
+            kv_row(
+                ui,
+                "命令行",
+                process
+                    .command_line
+                    .as_deref()
+                    .unwrap_or("提供程序未提供")
+                    .to_owned(),
+            );
         });
         if close_details {
             self.selected_source_event_id = None;
@@ -4392,26 +5198,48 @@ impl TraceLensApp {
     }
 
     fn render_timeline(&mut self, ui: &mut egui::Ui) {
-        ui.heading("时间线");
-        ui.label("共享时间轴上的进程生命周期事件。每一页均有界并使用游标分页。");
+        let palette = Palette::for_ui(ui);
+        page_header(
+            ui,
+            "时间线",
+            "共享时间轴上的进程生命周期事件。每一页均有界并使用游标分页。",
+            |_ui| {},
+        );
         self.render_filters(ui);
+        ui.add_space(10.0);
         ui.horizontal(|ui| {
-            ui.label(format!("{} 条可见时间线记录", self.events.len()));
-            if ui.button("刷新最新").clicked() {
-                self.reset_event_page();
-            }
-            if ui
-                .add_enabled(
-                    self.has_more_events && self.events_reply.is_none(),
-                    egui::Button::new("加载更早"),
-                )
-                .clicked()
-            {
-                self.request_events(true);
-            }
+            ui.add(Label::new(
+                muted(format!("{} 条可见时间线记录", self.events.len()))
+                    .color(palette.text_secondary),
+            ));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let can_load = self.has_more_events && self.events_reply.is_none();
+                if ui
+                    .add_enabled_ui(can_load, |ui| {
+                        secondary_button_icon(ui, IconKind::Clock, "加载更早")
+                    })
+                    .inner
+                    .clicked()
+                {
+                    self.request_events(true);
+                }
+                if secondary_button_icon(ui, IconKind::Refresh, "刷新最新").clicked() {
+                    self.reset_event_page();
+                }
+            });
         });
+        ui.add_space(10.0);
         if self.events.is_empty() {
-            ui.label("此时间窗口内没有事件。");
+            if self.events_reply.is_some() {
+                loading_state(ui, "正在查询有界事件页…");
+            } else {
+                empty_state(
+                    ui,
+                    IconKind::Timeline,
+                    "此时间窗口内没有事件",
+                    "调整会话、时间窗口或加载更早页面以查看历史事件。",
+                );
+            }
             return;
         }
         let times = self.events.iter().map(|event| event.event.timestamp);
@@ -4422,225 +5250,385 @@ impl TraceLensApp {
             .unwrap_or_default()
             .as_secs_f64()
             .max(1.0);
-        let width = ui.available_width().max(1.0);
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 86.0), egui::Sense::hover());
-        let painter = ui.painter_at(rect);
-        let y = rect.center().y;
-        painter.line_segment(
-            [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
-            egui::Stroke::new(2.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
-        );
-        for event in &self.events {
-            let offset = event
-                .event
-                .timestamp
-                .duration_since(earliest)
-                .unwrap_or_default()
-                .as_secs_f64();
-            let x = rect.left() + (offset / span) as f32 * rect.width();
-            let color = match event.event.kind {
-                TraceEventKind::Process(ProcessEvent {
-                    action: ProcessAction::Started,
-                    ..
-                }) => egui::Color32::from_rgb(66, 198, 128),
-                TraceEventKind::Process(ProcessEvent {
-                    action: ProcessAction::Exited,
-                    ..
-                }) => egui::Color32::from_rgb(244, 120, 109),
-            };
-            painter.circle_filled(egui::pos2(x, y), 4.0, color);
-        }
-        ui.horizontal(|ui| {
-            ui.label(format_time(earliest));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(format_time(latest));
+        let _ = Card::new()
+            .padding(egui::Margin::symmetric(16, 12))
+            .show(ui, |ui| {
+                let palette = Palette::for_ui(ui);
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.add(Label::new(
+                        section_label("进程生命周期时间轴").color(palette.text_muted),
+                    ));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.horizontal(|ui| {
+                            timeline_legend_item(ui, palette.success, "进程启动");
+                            timeline_legend_item(ui, palette.signal, "进程退出");
+                        });
+                    });
+                });
+                ui.add_space(8.0);
+                let width = ui.available_width().max(1.0);
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(width, 82.0), egui::Sense::hover());
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(
+                    rect,
+                    egui::CornerRadius::same(RADIUS_CONTROL),
+                    palette.code_bg,
+                );
+                let y = rect.center().y;
+                let left = rect.left() + 14.0;
+                let right = rect.right() - 14.0;
+                painter.line_segment(
+                    [egui::pos2(left, y), egui::pos2(right, y)],
+                    egui::Stroke::new(1.0, palette.border_strong),
+                );
+                for event in &self.events {
+                    let offset = event
+                        .event
+                        .timestamp
+                        .duration_since(earliest)
+                        .unwrap_or_default()
+                        .as_secs_f64();
+                    let x = left + (offset / span) as f32 * (right - left);
+                    let color = match event.event.kind {
+                        TraceEventKind::Process(ProcessEvent {
+                            action: ProcessAction::Started,
+                            ..
+                        }) => palette.success,
+                        TraceEventKind::Process(ProcessEvent {
+                            action: ProcessAction::Exited,
+                            ..
+                        }) => palette.signal,
+                    };
+                    painter.line_segment(
+                        [egui::pos2(x, y - 10.0), egui::pos2(x, y + 10.0)],
+                        egui::Stroke::new(1.0, with_alpha(color, 120)),
+                    );
+                    painter.circle_filled(egui::pos2(x, y), 4.0, color);
+                    painter.circle_stroke(
+                        egui::pos2(x, y),
+                        4.0,
+                        egui::Stroke::new(1.0, palette.code_bg),
+                    );
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add(Label::new(
+                        mono(format_time(earliest)).color(palette.text_muted),
+                    ));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add(Label::new(
+                            mono(format_time(latest)).color(palette.text_muted),
+                        ));
+                    });
+                });
             });
-        });
+        ui.add_space(12.0);
         self.render_event_list(ui, "timeline_event_rows");
     }
 
     fn render_sessions(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.heading("会话");
-            if ui.button("刷新会话").clicked() {
-                self.request_sessions();
-            }
-            if let Some(session) = self.live_session() {
-                let id = session.session_id;
-                if ui
-                    .add_enabled(
-                        self.session_action_reply.is_none(),
-                        egui::Button::new("停止实时会话"),
-                    )
+        let palette = Palette::for_ui(ui);
+        let reduce_motion = self.reduce_motion;
+        let live_id = self.live_session().map(|session| session.session_id);
+        let can_stop = self.session_action_reply.is_none();
+        let has_service = self.has_service();
+        let mut refresh_sessions = false;
+        let mut start_live = false;
+        let mut stop_live = None;
+        page_header(
+            ui,
+            "会话",
+            "已录制的 ETW 与 ETL 会话。会话记录来自 SQLite 历史。",
+            |ui| {
+                if let Some(id) = live_id {
+                    if ui
+                        .add_enabled_ui(can_stop, |ui| {
+                            secondary_button_icon(ui, IconKind::Stop, "停止实时会话")
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        stop_live = Some(id);
+                    }
+                } else if ui
+                    .add_enabled_ui(has_service, |ui| {
+                        primary_button_icon(ui, IconKind::Play, "开始实时会话")
+                    })
+                    .inner
                     .clicked()
                 {
-                    self.stop_live(id);
+                    start_live = true;
                 }
-            } else if ui
-                .add_enabled(self.has_service(), egui::Button::new("开始实时会话"))
-                .clicked()
-            {
-                self.start_live();
-            }
-        });
-        ui.label("已录制的 ETW 与 ETL 会话。会话记录来自 SQLite 历史。");
-        ui.label(format!(
-            "已加载 {} 个会话 · 页面使用稳定的开始时间游标从 SQLite 获取。",
-            self.sessions.len()
+                if secondary_button_icon(ui, IconKind::Refresh, "刷新会话").clicked() {
+                    refresh_sessions = true;
+                }
+            },
+        );
+        if refresh_sessions {
+            self.request_sessions();
+        }
+        if let Some(id) = stop_live {
+            self.stop_live(id);
+        }
+        if start_live {
+            self.start_live();
+        }
+        ui.add(Label::new(
+            muted(format!(
+                "已加载 {} 个会话 · 页面使用稳定的开始时间游标从 SQLite 获取。",
+                self.sessions.len()
+            ))
+            .color(palette.text_secondary),
         ));
         ui.add_space(10.0);
         if self.sessions.is_empty() {
-            ui.label("暂无已存储会话。");
+            if self.sessions_reply.is_some() {
+                loading_state(ui, "正在读取已存储会话…");
+                return;
+            }
+            let mut start = false;
+            empty_state_with_action(
+                ui,
+                IconKind::Sessions,
+                "暂无已存储会话",
+                "开始实时采集以创建真实的 ETW 追踪，或检查本地追踪存储。",
+                |ui| {
+                    if ui
+                        .add_enabled_ui(has_service, |ui| {
+                            primary_button_icon(ui, IconKind::Play, "开始实时采集")
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        start = true;
+                    }
+                },
+            );
+            if start {
+                self.start_live();
+            }
             return;
         }
         let mut open_session = None;
-        egui::ScrollArea::vertical()
-            .id_salt("session_rows")
-            .auto_shrink([false, false])
-            .show_rows(ui, 78.0, self.sessions.len(), |ui, rows| {
-                for index in rows {
-                    let session = &self.sessions[index];
-                    ui.group(|ui| {
-                        ui.horizontal(|ui| {
-                            state_pill(ui, session.state);
-                            ui.strong(&session.name);
-                            ui.label(format!("#{}", session.session_id));
-                            if ui.button("打开事件").clicked() {
-                                open_session = Some(session.session_id);
+        let _ = Card::new()
+            .padding(egui::Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                egui::ScrollArea::vertical()
+                    .id_salt("session_rows")
+                    .auto_shrink([false, false])
+                    .show_rows(ui, 136.0, self.sessions.len(), |ui, rows| {
+                        for index in rows {
+                            let session = &self.sessions[index];
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                let _ = state_badge(ui, session.state, reduce_motion);
+                                let name_width = (ui.available_width() - 230.0).clamp(120.0, 360.0);
+                                truncated_cell(
+                                    ui,
+                                    name_width,
+                                    display_text(session_display_name(session), 15.0)
+                                        .strong()
+                                        .color(palette.text),
+                                );
+                                ui.add(Label::new(
+                                    mono(format!("#{}", session.session_id))
+                                        .color(palette.text_muted),
+                                ));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ghost_button_icon(
+                                            ui,
+                                            IconKind::EventExplorer,
+                                            "打开事件",
+                                        )
+                                        .clicked()
+                                        {
+                                            open_session = Some(session.session_id);
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(2.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add(Label::new(
+                                    mono(format!("开始于 {}", format_time(session.started_at)))
+                                        .color(palette.text_secondary),
+                                ));
+                                ui.add(Label::new(
+                                    mono(format!("{} 个事件", session.event_count))
+                                        .color(palette.text_secondary),
+                                ));
+                                small_stat(ui, "ETW 丢失", session.etw_events_lost);
+                                small_stat(ui, "采集器丢弃", session.collector_queue_drops);
+                                small_stat(ui, "存储丢弃", session.storage_queue_drops);
+                            });
+                            if let Some(path) = &session.etl_path {
+                                ui.add(
+                                    Label::new(
+                                        mono(format!("ETL · {}", path.display()))
+                                            .color(palette.text_muted),
+                                    )
+                                    .truncate(),
+                                );
                             }
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(format!("开始于 {}", format_time(session.started_at)));
-                            ui.label(format!("{} 个事件", session.event_count));
-                            small_stat(ui, "ETW 丢失", session.etw_events_lost);
-                            small_stat(ui, "采集器丢弃", session.collector_queue_drops);
-                            small_stat(ui, "存储丢弃", session.storage_queue_drops);
-                        });
-                        if let Some(path) = &session.etl_path {
-                            ui.small(format!("ETL · {}", path.display()));
-                        }
-                        if let Some(error) = &session.last_error {
-                            ui.colored_label(egui::Color32::LIGHT_RED, error);
+                            if let Some(error) = &session.last_error {
+                                error_line(ui, error);
+                            }
+                            divider(ui);
                         }
                     });
-                }
             });
         if let Some(session_id) = open_session {
             self.selected_session_id = Some(session_id);
             self.set_page(Page::EventExplorer);
             self.reset_event_page();
         }
-        if self.has_more_sessions
-            && ui
-                .add_enabled(
-                    self.sessions_reply.is_none(),
-                    egui::Button::new("加载更早会话"),
-                )
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let can_load = self.has_more_sessions && self.sessions_reply.is_none();
+            if ui
+                .add_enabled_ui(can_load, |ui| {
+                    secondary_button_icon(ui, IconKind::Clock, "加载更早会话")
+                })
+                .inner
                 .clicked()
-        {
-            self.request_older_sessions();
-        }
+            {
+                self.request_older_sessions();
+            }
+        });
     }
 
     fn render_system_monitor(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.heading("系统监控");
-            if let Some(run) = self.selected_monitor_run() {
-                let active = run.state == MonitorRunState::Recording;
-                let label = if active {
-                    format!("● 录制中 · 运行 {}", run.run_id)
-                } else {
-                    format!("● {} · 运行 {}", monitor_state_text(run.state), run.run_id)
-                };
-                let color = if active {
-                    egui::Color32::from_rgb(84, 204, 137)
-                } else {
-                    ui.visuals().weak_text_color()
-                };
-                ui.colored_label(color, label);
-            } else {
-                ui.label("● 未选择监控运行");
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let active_run_id = self
-                    .selected_monitor_run()
-                    .filter(|run| run.state == MonitorRunState::Recording)
-                    .map(|run| run.run_id);
+        let palette = Palette::for_ui(ui);
+        let reduce_motion = self.reduce_motion;
+        let selected_run = self
+            .selected_monitor_run()
+            .map(|run| (run.run_id, run.state));
+        let active_run_id = selected_run
+            .filter(|(_, state)| *state == MonitorRunState::Recording)
+            .map(|(run_id, _)| run_id);
+        let can_monitor_action = self.monitor_action_reply.is_none();
+        let has_service = self.has_service();
+        let mut start_monitoring = false;
+        let mut stop_monitoring = None;
+        page_header(
+            ui,
+            "系统监控",
+            "实时 Windows 系统指标与有界历史查询。浏览其他页面时采样仍持续进行。",
+            |ui| {
                 if let Some(run_id) = active_run_id {
                     if ui
-                        .add_enabled(
-                            self.monitor_action_reply.is_none(),
-                            egui::Button::new("停止监控"),
-                        )
+                        .add_enabled_ui(can_monitor_action, |ui| {
+                            secondary_button_icon(ui, IconKind::Stop, "停止监控")
+                        })
+                        .inner
                         .clicked()
                     {
-                        self.stop_monitoring(run_id);
+                        stop_monitoring = Some(run_id);
                     }
                 } else if ui
-                    .add_enabled(
-                        self.has_service() && self.monitor_action_reply.is_none(),
-                        egui::Button::new("开始监控"),
-                    )
+                    .add_enabled_ui(has_service && can_monitor_action, |ui| {
+                        primary_button_icon(ui, IconKind::Play, "开始监控")
+                    })
+                    .inner
                     .clicked()
                 {
-                    self.start_monitoring();
+                    start_monitoring = true;
                 }
-            });
+            },
+        );
+        if let Some(run_id) = stop_monitoring {
+            self.stop_monitoring(run_id);
+        }
+        if start_monitoring {
+            self.start_monitoring();
+        }
+
+        ui.horizontal_wrapped(|ui| match self.selected_monitor_run() {
+            Some(run) => {
+                let recording = run.state == MonitorRunState::Recording;
+                let _ = live_dot(ui, recording, reduce_motion);
+                let _ = badge(
+                    ui,
+                    monitor_state_text(run.state),
+                    monitor_state_tone(run.state),
+                );
+                ui.add(Label::new(
+                    mono(format!("运行 {}", run.run_id)).color(palette.text_secondary),
+                ));
+            }
+            None => {
+                let _ = badge(ui, "未选择监控运行", Tone::Neutral);
+            }
         });
-        ui.label("实时 Windows 系统指标与有界历史查询。浏览其他页面时采样仍持续进行。");
         ui.add_space(8.0);
 
         let mut selected_run_changed = false;
-        ui.horizontal(|ui| {
-            ui.label("监控运行");
-            let selected_text = self.selected_monitor_run().map_or_else(
-                || "暂无已录制监控运行".to_owned(),
-                |run| format!("{} · {}", run.name, monitor_state_text(run.state)),
-            );
-            egui::ComboBox::from_id_salt("monitor_run_selector")
-                .selected_text(selected_text)
-                .show_ui(ui, |ui| {
-                    for run in &self.monitor_runs {
-                        selected_run_changed |= ui
-                            .selectable_value(
-                                &mut self.selected_monitor_run_id,
-                                Some(run.run_id),
-                                format!("{} · {}", run.name, monitor_state_text(run.state)),
-                            )
-                            .changed();
+        let _ = Card::new()
+            .padding(egui::Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(Label::new(
+                        body_small("监控运行").color(palette.text_secondary),
+                    ));
+                    let selected_text = self.selected_monitor_run().map_or_else(
+                        || "暂无已录制监控运行".to_owned(),
+                        |run| format!("{} · {}", run.name, monitor_state_text(run.state)),
+                    );
+                    egui::ComboBox::from_id_salt("monitor_run_selector")
+                        .selected_text(selected_text)
+                        .show_ui(ui, |ui| {
+                            for run in &self.monitor_runs {
+                                selected_run_changed |= ui
+                                    .selectable_value(
+                                        &mut self.selected_monitor_run_id,
+                                        Some(run.run_id),
+                                        format!("{} · {}", run.name, monitor_state_text(run.state)),
+                                    )
+                                    .changed();
+                            }
+                        });
+                    ui.add(Label::new(
+                        body_small("时间范围").color(palette.text_secondary),
+                    ));
+                    egui::ComboBox::from_id_salt("monitor_time_window")
+                        .selected_text(
+                            TimeWindow::ALL
+                                .iter()
+                                .find(|(window, _)| *window == self.metric_time_window)
+                                .map_or("最近 15 分钟", |(_, label)| *label),
+                        )
+                        .show_ui(ui, |ui| {
+                            for (window, label) in TimeWindow::ALL {
+                                selected_run_changed |= ui
+                                    .selectable_value(&mut self.metric_time_window, window, label)
+                                    .changed();
+                            }
+                        });
+                    ui.add(Label::new(body_small("PID").color(palette.text_secondary)));
+                    selected_run_changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.metric_process_filter)
+                                .hint_text("所有进程")
+                                .desired_width(105.0),
+                        )
+                        .changed();
+                    if secondary_button_icon(ui, IconKind::Refresh, "刷新").clicked() {
+                        self.request_monitor_runs();
+                        self.request_metric_samples();
+                    }
+                    if self.metric_samples_reply.is_some() {
+                        ui.add(Label::new(
+                            body_small("正在刷新…").color(palette.text_muted),
+                        ));
                     }
                 });
-            ui.label("时间范围");
-            egui::ComboBox::from_id_salt("monitor_time_window")
-                .selected_text(
-                    TimeWindow::ALL
-                        .iter()
-                        .find(|(window, _)| *window == self.metric_time_window)
-                        .map_or("最近 15 分钟", |(_, label)| *label),
-                )
-                .show_ui(ui, |ui| {
-                    for (window, label) in TimeWindow::ALL {
-                        selected_run_changed |= ui
-                            .selectable_value(&mut self.metric_time_window, window, label)
-                            .changed();
-                    }
-                });
-            ui.label("PID");
-            selected_run_changed |= ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.metric_process_filter)
-                        .hint_text("所有进程")
-                        .desired_width(105.0),
-                )
-                .changed();
-            if ui.button("刷新").clicked() {
-                self.request_monitor_runs();
-                self.request_metric_samples();
-            }
-            if self.metric_samples_reply.is_some() {
-                ui.spinner();
-            }
-        });
+            });
         if selected_run_changed {
             self.metric_samples_reply = None;
             self.process_metric_samples_reply = None;
@@ -4652,35 +5640,67 @@ impl TraceLensApp {
             self.request_metric_samples();
         }
 
-        if let Some(run) = self.selected_monitor_run() {
-            ui.horizontal_wrapped(|ui| {
-                ui.small(format!("开始于 {}", format_time(run.started_at)));
-                ui.small(format!("{} 个已持久化样本", run.sample_count));
-                ui.small(format!("{} 个丢弃样本", run.dropped_samples));
-                ui.small(format!("此窗口内 {} 个样本", self.metric_samples.len()));
-            });
-            ui.small(format!(
-                "原始样本 · 2 s UI 刷新 · 每次查询最多返回最新 {METRIC_QUERY_LIMIT} 行"
-            ));
-            if self.metric_samples.len() == METRIC_QUERY_LIMIT {
-                ui.colored_label(
-                    egui::Color32::from_rgb(235, 166, 73),
-                    "已达到样本上限。缩小时间范围以获得更完整的视图。",
+        let Some(run) = self.selected_monitor_run().cloned() else {
+            if self.monitor_runs_reply.is_some() {
+                loading_state(ui, "正在加载已持久化的监控运行…");
+            } else {
+                let mut start = false;
+                empty_state_with_action(
+                    ui,
+                    IconKind::SystemMonitor,
+                    "暂无监控历史",
+                    "开始监控以采集真实的系统测量数据。",
+                    |ui| {
+                        if ui
+                            .add_enabled_ui(has_service && can_monitor_action, |ui| {
+                                primary_button_icon(ui, IconKind::Play, "开始监控")
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            start = true;
+                        }
+                    },
                 );
+                if start {
+                    self.start_monitoring();
+                }
             }
-            if let Some(error) = &run.last_error {
-                ui.colored_label(egui::Color32::LIGHT_RED, format!("采集器错误 · {error}"));
-            }
-        } else if self.monitor_runs_reply.is_some() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("正在加载已持久化的监控运行…");
-            });
-        } else {
-            ui.label("暂无监控历史。开始监控以采集真实的系统测量数据。");
+            return;
+        };
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.add(Label::new(
+                mono(format!("开始于 {}", format_time(run.started_at)))
+                    .color(palette.text_secondary),
+            ));
+            ui.add(Label::new(
+                mono(format!("{} 个已持久化样本", run.sample_count)).color(palette.text_secondary),
+            ));
+            ui.add(Label::new(
+                mono(format!("{} 个丢弃样本", run.dropped_samples)).color(palette.text_secondary),
+            ));
+            ui.add(Label::new(
+                mono(format!("此窗口内 {} 个样本", self.metric_samples.len())).color(palette.text),
+            ));
+        });
+        ui.add(Label::new(
+            muted(format!(
+                "原始样本 · 2 s UI 刷新 · 每次查询最多返回最新 {METRIC_QUERY_LIMIT} 行"
+            ))
+            .color(palette.text_muted),
+        ));
+        if self.metric_samples.len() == METRIC_QUERY_LIMIT {
+            ui.add_space(6.0);
+            warning_banner(ui, "已达到样本上限。缩小时间范围以获得更完整的视图。");
+        }
+        if let Some(error) = &run.last_error {
+            ui.add_space(6.0);
+            error_banner(ui, format!("采集器错误 · {error}"));
         }
 
-        ui.add_space(8.0);
+        ui.add_space(12.0);
         let cpu = self.metric_card_value(MetricType::SystemCpuUtilizationPercent);
         let memory = self.metric_card_value(MetricType::PhysicalMemoryUsedBytes);
         let disk_read = self.metric_card_value(MetricType::DiskReadBytesPerSecond);
@@ -4692,20 +5712,38 @@ impl TraceLensApp {
         .iter()
         .filter(|(_, value, _)| value.is_some())
         .count();
-        ui.horizontal_wrapped(|ui| {
-            metric_card(ui, "CPU 利用率", &cpu);
-            metric_card(ui, "已用物理内存", &memory);
-            metric_card(ui, "磁盘读取", &disk_read);
-            metric_card(ui, "网络下载", &network_down);
-            metric_card(
-                ui,
-                "GPU 引擎",
-                &if gpu_engines == 0 {
-                    self.metric_card_value(MetricType::GpuEngineUtilizationPercent)
-                } else {
-                    format!("{gpu_engines} 个引擎作用域")
-                },
+        let gpu_value = if gpu_engines == 0 {
+            self.metric_card_value(MetricType::GpuEngineUtilizationPercent)
+        } else {
+            format!("{gpu_engines} 个引擎作用域")
+        };
+        ui.columns(3, |columns| {
+            stat_tile(
+                &mut columns[0],
+                "CPU 利用率",
+                cpu,
+                "系统作用域最新样本",
+                Tone::Neutral,
             );
+            stat_tile(
+                &mut columns[1],
+                "已用物理内存",
+                memory,
+                "最新物理内存样本",
+                Tone::Neutral,
+            );
+            stat_tile(
+                &mut columns[2],
+                "网络下载",
+                network_down,
+                "最新网络下载吞吐量",
+                Tone::Neutral,
+            );
+        });
+        ui.add_space(12.0);
+        ui.horizontal_wrapped(|ui| {
+            metric_card(ui, "磁盘读取", &disk_read);
+            metric_card(ui, "GPU 引擎", &gpu_value);
         });
         ui.add_space(12.0);
 
@@ -4749,16 +5787,21 @@ impl TraceLensApp {
         ui.add_space(8.0);
         render_disk_activity(ui, &self.metric_samples);
 
-        ui.add_space(10.0);
-        ui.group(|ui| {
-            ui.label(egui::RichText::new("CPU 核心").strong());
+        ui.add_space(12.0);
+        let _ = Card::new().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.add(Label::new(heading("CPU 核心").color(palette.text)));
+            ui.add_space(6.0);
             let cores = self
                 .metric_samples
                 .iter()
                 .filter(|item| item.sample.metric_type == MetricType::CpuCoreUtilizationPercent)
                 .collect::<Vec<_>>();
             if cores.is_empty() {
-                ui.label(self.metric_status_message(MetricType::CpuCoreUtilizationPercent));
+                ui.add(Label::new(
+                    body_small(self.metric_status_message(MetricType::CpuCoreUtilizationPercent))
+                        .color(palette.text_secondary),
+                ));
             } else {
                 let latest_time = cores.iter().map(|item| item.sample.timestamp).max();
                 let latest_cores = latest_time.map_or_else(Vec::new, |latest| {
@@ -4769,36 +5812,61 @@ impl TraceLensApp {
                 });
                 egui::ScrollArea::vertical()
                     .id_salt("metric_cpu_cores")
-                    .max_height(190.0)
-                    .show_rows(ui, 27.0, latest_cores.len(), |ui, rows| {
+                    .max_height(196.0)
+                    .show_rows(ui, 30.0, latest_cores.len(), |ui, rows| {
                         for index in rows {
                             let sample = &latest_cores[index].sample;
+                            let ratio = sample.metric_value.unwrap_or_default().clamp(0.0, 100.0)
+                                as f32
+                                / 100.0;
                             ui.horizontal(|ui| {
-                                ui.monospace(sample.scope.as_deref().unwrap_or("CPU 核心"));
                                 ui.add(
-                                    egui::ProgressBar::new(
-                                        sample.metric_value.unwrap_or_default().clamp(0.0, 100.0)
-                                            as f32
-                                            / 100.0,
+                                    Label::new(
+                                        mono(sample.scope.as_deref().unwrap_or("CPU 核心"))
+                                            .color(palette.text),
                                     )
-                                    .desired_width(170.0),
+                                    .truncate(),
                                 );
-                                ui.label(format_metric_value(sample.metric_value, &sample.unit));
-                                ui.small(status_text(sample.collection_status));
+                                inline_meter(
+                                    ui,
+                                    ratio,
+                                    if ratio >= 0.9 {
+                                        Tone::Danger
+                                    } else if ratio >= 0.75 {
+                                        Tone::Warning
+                                    } else {
+                                        Tone::Accent
+                                    },
+                                    170.0,
+                                );
+                                ui.add(Label::new(mono(format_metric_value(
+                                    sample.metric_value,
+                                    &sample.unit,
+                                ))));
+                                ui.add(Label::new(
+                                    body_small(status_text(sample.collection_status))
+                                        .color(palette.text_muted),
+                                ));
                             });
                         }
                     });
             }
         });
 
-        ui.add_space(10.0);
-        ui.group(|ui| {
-            ui.label(egui::RichText::new("进程内存排行").strong());
-            ui.label(if self.metric_process_filter.trim().is_empty() {
-                "每个进程实例最新观测到的工作集与私有内存。"
-            } else {
-                "按 PID 查询筛选后的进程内存样本。保留 PID 创建标识以区分复用。"
-            });
+        ui.add_space(12.0);
+        let _ = Card::new().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.add(Label::new(heading("进程内存排行").color(palette.text)));
+            ui.add_space(4.0);
+            ui.add(Label::new(
+                body_small(if self.metric_process_filter.trim().is_empty() {
+                    "每个进程实例最新观测到的工作集与私有内存。"
+                } else {
+                    "按 PID 查询筛选后的进程内存样本。保留 PID 创建标识以区分复用。"
+                })
+                .color(palette.text_secondary),
+            ));
+            ui.add_space(6.0);
             let samples = if self.metric_process_filter.trim().is_empty() {
                 &self.metric_samples
             } else {
@@ -4806,139 +5874,185 @@ impl TraceLensApp {
             };
             let ranking = process_memory_ranking(samples);
             if ranking.is_empty() {
-                ui.label(if self.metric_query_loaded {
-                    "此时间窗口内没有进程内存样本。"
-                } else {
-                    "正在等待进程内存样本…"
-                });
+                ui.add(Label::new(
+                    body_small(if self.metric_query_loaded {
+                        "此时间窗口内没有进程内存样本。"
+                    } else {
+                        "正在等待进程内存样本…"
+                    })
+                    .color(palette.text_secondary),
+                ));
             } else {
                 egui::ScrollArea::vertical()
                     .id_salt("metric_process_memory_rows")
                     .max_height(220.0)
-                    .show_rows(ui, 29.0, ranking.len(), |ui, rows| {
+                    .show_rows(ui, 30.0, ranking.len(), |ui, rows| {
                         for index in rows {
                             let row = &ranking[index];
                             ui.horizontal(|ui| {
-                                ui.monospace(format!("PID {}", row.process.process_id));
-                                ui.small(format!("实例 {}", row.process.creation_time_100ns));
-                                ui.label(format!(
+                                ui.add(Label::new(
+                                    mono(format!("PID {}", row.process.process_id))
+                                        .color(palette.text),
+                                ));
+                                ui.add(Label::new(
+                                    mono(format!("实例 {}", row.process.creation_time_100ns))
+                                        .color(palette.text_muted),
+                                ));
+                                ui.add(Label::new(mono(format!(
                                     "工作集 · {}",
                                     format_metric_value(row.working_set_bytes, "bytes")
-                                ));
-                                ui.label(format!(
+                                ))));
+                                ui.add(Label::new(mono(format!(
                                     "私有内存 · {}",
                                     format_metric_value(row.private_bytes, "bytes")
+                                ))));
+                                ui.add(Label::new(
+                                    mono(format_time(row.timestamp)).color(palette.text_muted),
                                 ));
-                                ui.small(format_time(row.timestamp));
                             });
                         }
                     });
             }
         });
 
-        ui.add_space(10.0);
-        ui.group(|ui| {
-            ui.label(egui::RichText::new("GPU 引擎活动").strong());
+        ui.add_space(12.0);
+        let _ = Card::new().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.add(Label::new(heading("GPU 引擎活动").color(palette.text)));
+            ui.add_space(6.0);
             let gpu = latest_scoped_values(
                 &self.metric_samples,
                 MetricType::GpuEngineUtilizationPercent,
             );
             if gpu.is_empty() {
-                ui.label(self.metric_status_message(MetricType::GpuEngineUtilizationPercent));
+                ui.add(Label::new(
+                    body_small(self.metric_status_message(MetricType::GpuEngineUtilizationPercent))
+                        .color(palette.text_secondary),
+                ));
             } else {
                 egui::ScrollArea::vertical()
                     .id_salt("metric_gpu_engines")
                     .max_height(150.0)
-                    .show_rows(ui, 28.0, gpu.len(), |ui, rows| {
+                    .show_rows(ui, 30.0, gpu.len(), |ui, rows| {
                         for index in rows {
                             let (scope, value, status) = &gpu[index];
                             ui.horizontal(|ui| {
-                                ui.label(scope);
+                                ui.add(Label::new(mono(scope).color(palette.text)).truncate());
                                 if let Some(value) = value {
-                                    ui.add(
-                                        egui::ProgressBar::new(
-                                            value.clamp(0.0, 100.0) as f32 / 100.0,
-                                        )
-                                        .desired_width(190.0),
+                                    inline_meter(
+                                        ui,
+                                        value.clamp(0.0, 100.0) as f32 / 100.0,
+                                        if *value >= 90.0 {
+                                            Tone::Danger
+                                        } else if *value >= 75.0 {
+                                            Tone::Warning
+                                        } else {
+                                            Tone::Accent
+                                        },
+                                        180.0,
                                     );
-                                    ui.label(format!("{value:.1}%"));
+                                    ui.add(Label::new(mono(format!("{value:.1}%"))));
                                 } else {
-                                    ui.label("—");
+                                    ui.add(Label::new(mono("—").color(palette.text_muted)));
                                 }
-                                ui.small(*status);
+                                ui.add(Label::new(body_small(*status).color(palette.text_muted)));
                             });
                         }
                     });
             }
+            ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label(format!(
+                ui.add(Label::new(mono(format!(
                     "专用内存 · {}",
                     self.metric_card_scoped_value(MetricType::GpuDedicatedMemoryBytes, "adapter")
-                ));
-                ui.label(format!(
+                ))));
+                ui.add(Label::new(mono(format!(
                     "共享内存 · {}",
                     self.metric_card_scoped_value(MetricType::GpuSharedMemoryBytes, "adapter")
-                ));
-                ui.label(format!(
+                ))));
+                ui.add(Label::new(mono(format!(
                     "温度 · {}",
                     self.metric_card_value(MetricType::TemperatureCelsius)
-                ));
-                ui.label(format!(
+                ))));
+                ui.add(Label::new(mono(format!(
                     "功耗 · {}",
                     self.metric_card_value(MetricType::PowerWatts)
-                ));
+                ))));
             });
         });
 
-        ui.add_space(10.0);
-        ui.group(|ui| {
-            ui.label(egui::RichText::new("指标详情").strong());
-            ui.label("原始样本保留来源、作用域、状态、单位以及可用时的进程标识。");
+        ui.add_space(12.0);
+        let _ = Card::new().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.add(Label::new(heading("指标详情").color(palette.text)));
+            ui.add_space(4.0);
+            ui.add(Label::new(
+                body_small("原始样本保留来源、作用域、状态、单位以及可用时的进程标识。")
+                    .color(palette.text_secondary),
+            ));
+            ui.add_space(8.0);
             if self.metric_samples.is_empty() {
-                ui.label(if self.metric_query_loaded {
-                    "此时间窗口内没有指标样本。"
-                } else {
-                    "正在等待指标历史…"
-                });
+                ui.add(Label::new(
+                    body_small(if self.metric_query_loaded {
+                        "此时间窗口内没有指标样本。"
+                    } else {
+                        "正在等待指标历史…"
+                    })
+                    .color(palette.text_secondary),
+                ));
                 return;
             }
             ui.horizontal(|ui| {
-                ui.strong("时间");
-                ui.add_space(58.0);
-                ui.strong("指标");
-                ui.add_space(120.0);
-                ui.strong("数值");
-                ui.add_space(50.0);
-                ui.strong("作用域 / 来源 / 状态");
+                ui.add(Label::new(section_label("时间").color(palette.text_muted)));
+                ui.add_space(56.0);
+                ui.add(Label::new(section_label("指标").color(palette.text_muted)));
+                ui.add_space(112.0);
+                ui.add(Label::new(section_label("数值").color(palette.text_muted)));
+                ui.add_space(42.0);
+                ui.add(Label::new(
+                    section_label("作用域 / 来源 / 状态").color(palette.text_muted),
+                ));
             });
+            divider(ui);
             egui::ScrollArea::vertical()
                 .id_salt("metric_details_rows")
                 .max_height(300.0)
                 .auto_shrink([false, false])
-                .show_rows(ui, 29.0, self.metric_samples.len(), |ui, rows| {
+                .show_rows(ui, 48.0, self.metric_samples.len(), |ui, rows| {
                     for index in rows {
                         let stored = &self.metric_samples[index];
                         let sample = &stored.sample;
                         ui.horizontal(|ui| {
-                            ui.monospace(format_time(sample.timestamp));
+                            ui.add(Label::new(
+                                mono(format_time(sample.timestamp)).color(palette.text_muted),
+                            ));
                             ui.add_space(8.0);
-                            ui.label(metric_type_label(sample.metric_type));
+                            ui.add(Label::new(
+                                body_small(metric_type_label(sample.metric_type))
+                                    .color(palette.text),
+                            ));
                             ui.add_space(8.0);
-                            ui.monospace(format_metric_value(sample.metric_value, &sample.unit));
+                            ui.add(Label::new(mono(format_metric_value(
+                                sample.metric_value,
+                                &sample.unit,
+                            ))));
                             let scope = sample.scope.as_deref().unwrap_or("系统");
                             let process = sample
                                 .process_instance_id
                                 .map_or_else(String::new, |identity| {
                                     format!(" · PID {}", identity.process_id)
                                 });
-                            ui.small(format!(
-                                "{scope}{process} · {} · {}",
-                                sample.source,
-                                status_text(sample.collection_status)
+                            ui.add(Label::new(
+                                body_small(format!(
+                                    "{scope}{process} · {} · {}",
+                                    sample.source,
+                                    status_text(sample.collection_status)
+                                ))
+                                .color(palette.text_secondary),
                             ));
                         });
                         if let Some(error) = &sample.error_message {
-                            ui.colored_label(egui::Color32::LIGHT_RED, error);
+                            error_line(ui, error);
                         }
                     }
                 });
@@ -4946,90 +6060,128 @@ impl TraceLensApp {
     }
 
     fn render_network_lab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("网络实验台");
-        ui.label("网络接口测量与已存储的 TCP 连接证据。");
-        ui.small("不会采集数据包载荷。接口流量始终不会归属到进程。");
+        let palette = Palette::for_ui(ui);
+        let reduce_motion = self.reduce_motion;
+        page_header(
+            ui,
+            "网络实验台",
+            "网络接口测量与已存储的 TCP 连接证据。",
+            |_ui| {},
+        );
+        ui.add(Label::new(
+            body_small("不会采集数据包载荷。接口流量始终不会归属到进程。")
+                .color(palette.text_secondary),
+        ));
+        ui.add_space(10.0);
 
         let mut selection_changed = false;
-        ui.horizontal_wrapped(|ui| {
-            ui.label("追踪会话");
-            let session_text = self
-                .network_lab
-                .session_id
-                .and_then(|id| {
-                    self.sessions
-                        .iter()
-                        .find(|session| session.session_id == id)
-                })
-                .map_or_else(
-                    || "所有追踪会话".to_owned(),
-                    |session| format!("{} · {}", session.name, session.session_id),
-                );
-            egui::ComboBox::from_id_salt("network_lab_trace_session")
-                .selected_text(session_text)
-                .show_ui(ui, |ui| {
+        let _ = Card::new()
+            .padding(egui::Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(Label::new(
+                        body_small("追踪会话").color(palette.text_secondary),
+                    ));
+                    let session_text = self
+                        .network_lab
+                        .session_id
+                        .and_then(|id| {
+                            self.sessions
+                                .iter()
+                                .find(|session| session.session_id == id)
+                        })
+                        .map_or_else(
+                            || "所有追踪会话".to_owned(),
+                            |session| {
+                                format!(
+                                    "{} · {}",
+                                    session_display_name(session),
+                                    session.session_id
+                                )
+                            },
+                        );
+                    egui::ComboBox::from_id_salt("network_lab_trace_session")
+                        .selected_text(session_text)
+                        .show_ui(ui, |ui| {
+                            selection_changed |= ui
+                                .selectable_value(
+                                    &mut self.network_lab.session_id,
+                                    None,
+                                    "所有追踪会话",
+                                )
+                                .changed();
+                            for session in &self.sessions {
+                                selection_changed |= ui
+                                    .selectable_value(
+                                        &mut self.network_lab.session_id,
+                                        Some(session.session_id),
+                                        format!(
+                                            "{} · {}",
+                                            session_display_name(session),
+                                            session.session_id
+                                        ),
+                                    )
+                                    .changed();
+                            }
+                        });
+
+                    ui.add(Label::new(
+                        body_small("监控运行").color(palette.text_secondary),
+                    ));
+                    let selected_text = self.selected_monitor_run().map_or_else(
+                        || "暂无已录制监控运行".to_owned(),
+                        |run| format!("{} · {}", run.name, monitor_state_text(run.state)),
+                    );
+                    egui::ComboBox::from_id_salt("network_lab_monitor_run")
+                        .selected_text(selected_text)
+                        .show_ui(ui, |ui| {
+                            for run in &self.monitor_runs {
+                                selection_changed |= ui
+                                    .selectable_value(
+                                        &mut self.selected_monitor_run_id,
+                                        Some(run.run_id),
+                                        format!("{} · {}", run.name, monitor_state_text(run.state)),
+                                    )
+                                    .changed();
+                            }
+                        });
+
+                    ui.add(Label::new(
+                        body_small("时间范围").color(palette.text_secondary),
+                    ));
+                    egui::ComboBox::from_id_salt("network_lab_time_window")
+                        .selected_text(
+                            TimeWindow::ALL
+                                .iter()
+                                .find(|(window, _)| *window == self.metric_time_window)
+                                .map_or("最近 15 分钟", |(_, label)| *label),
+                        )
+                        .show_ui(ui, |ui| {
+                            for (window, label) in TimeWindow::ALL {
+                                selection_changed |= ui
+                                    .selectable_value(&mut self.metric_time_window, window, label)
+                                    .changed();
+                            }
+                        });
+
+                    ui.add(Label::new(
+                        body_small("进程 ID").color(palette.text_secondary),
+                    ));
                     selection_changed |= ui
-                        .selectable_value(&mut self.network_lab.session_id, None, "所有追踪会话")
+                        .add(
+                            egui::TextEdit::singleline(&mut self.metric_process_filter)
+                                .hint_text("所有进程")
+                                .desired_width(115.0),
+                        )
                         .changed();
-                    for session in &self.sessions {
-                        selection_changed |= ui
-                            .selectable_value(
-                                &mut self.network_lab.session_id,
-                                Some(session.session_id),
-                                format!("{} · {}", session.name, session.session_id),
-                            )
-                            .changed();
+                    if secondary_button_icon(ui, IconKind::Refresh, "刷新网络数据").clicked()
+                    {
+                        self.request_monitor_runs();
+                        selection_changed = true;
                     }
                 });
-
-            ui.label("监控运行");
-            let selected_text = self.selected_monitor_run().map_or_else(
-                || "暂无已录制监控运行".to_owned(),
-                |run| format!("{} · {}", run.name, monitor_state_text(run.state)),
-            );
-            egui::ComboBox::from_id_salt("network_lab_monitor_run")
-                .selected_text(selected_text)
-                .show_ui(ui, |ui| {
-                    for run in &self.monitor_runs {
-                        selection_changed |= ui
-                            .selectable_value(
-                                &mut self.selected_monitor_run_id,
-                                Some(run.run_id),
-                                format!("{} · {}", run.name, monitor_state_text(run.state)),
-                            )
-                            .changed();
-                    }
-                });
-
-            ui.label("时间范围");
-            egui::ComboBox::from_id_salt("network_lab_time_window")
-                .selected_text(
-                    TimeWindow::ALL
-                        .iter()
-                        .find(|(window, _)| *window == self.metric_time_window)
-                        .map_or("最近 15 分钟", |(_, label)| *label),
-                )
-                .show_ui(ui, |ui| {
-                    for (window, label) in TimeWindow::ALL {
-                        selection_changed |= ui
-                            .selectable_value(&mut self.metric_time_window, window, label)
-                            .changed();
-                    }
-                });
-
-            ui.label("进程 ID");
-            selection_changed |= ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.metric_process_filter)
-                        .hint_text("所有进程")
-                        .desired_width(115.0),
-                )
-                .changed();
-            if ui.button("刷新网络数据").clicked() {
-                self.request_monitor_runs();
-                selection_changed = true;
-            }
-        });
+            });
 
         if selection_changed {
             // The existing metric receivers are storage-worker queries. Dropping
@@ -5045,53 +6197,62 @@ impl TraceLensApp {
             self.reset_network_lab_queries();
         }
 
+        ui.add_space(8.0);
         if let Some(run) = self.selected_monitor_run().cloned() {
             let active_run_id = (run.state == MonitorRunState::Recording).then_some(run.run_id);
             ui.horizontal_wrapped(|ui| {
-                let color = if active_run_id.is_some() {
-                    egui::Color32::from_rgb(84, 204, 137)
-                } else {
-                    ui.visuals().weak_text_color()
-                };
-                ui.colored_label(
-                    color,
-                    format!("{} · 运行 {}", monitor_state_text(run.state), run.run_id),
+                let _ = live_dot(ui, active_run_id.is_some(), reduce_motion);
+                let _ = badge(
+                    ui,
+                    monitor_state_text(run.state),
+                    monitor_state_tone(run.state),
                 );
-                ui.small(format!(
-                    "{} 个已持久化样本 · {} 个丢弃",
-                    run.sample_count, run.dropped_samples
+                ui.add(Label::new(
+                    mono(format!("运行 {}", run.run_id)).color(palette.text_secondary),
+                ));
+                ui.add(Label::new(
+                    mono(format!(
+                        "{} 个已持久化样本 · {} 个丢弃",
+                        run.sample_count, run.dropped_samples
+                    ))
+                    .color(palette.text_muted),
                 ));
                 if let Some(run_id) = active_run_id {
                     if ui
-                        .add_enabled(
-                            self.monitor_action_reply.is_none(),
-                            egui::Button::new("停止监控"),
-                        )
+                        .add_enabled_ui(self.monitor_action_reply.is_none(), |ui| {
+                            secondary_button_icon(ui, IconKind::Stop, "停止监控")
+                        })
+                        .inner
                         .clicked()
                     {
                         self.stop_monitoring(run_id);
                     }
                 } else if ui
-                    .add_enabled(
+                    .add_enabled_ui(
                         self.has_service() && self.monitor_action_reply.is_none(),
-                        egui::Button::new("开始监控"),
+                        |ui| primary_button_icon(ui, IconKind::Play, "开始监控"),
                     )
+                    .inner
                     .clicked()
                 {
                     self.start_monitoring();
                 }
             });
             if let Some(error) = &run.last_error {
-                ui.colored_label(egui::Color32::LIGHT_RED, format!("采集器错误 · {error}"));
+                ui.add_space(6.0);
+                error_banner(ui, format!("采集器错误 · {error}"));
             }
         } else {
-            ui.horizontal(|ui| {
-                ui.label("未选择已持久化的监控运行。");
+            ui.horizontal_wrapped(|ui| {
+                ui.add(Label::new(
+                    body_small("未选择已持久化的监控运行。").color(palette.text_secondary),
+                ));
                 if ui
-                    .add_enabled(
+                    .add_enabled_ui(
                         self.has_service() && self.monitor_action_reply.is_none(),
-                        egui::Button::new("开始监控"),
+                        |ui| primary_button_icon(ui, IconKind::Play, "开始监控"),
                     )
+                    .inner
                     .clicked()
                 {
                     self.start_monitoring();
@@ -5099,28 +6260,33 @@ impl TraceLensApp {
             });
         }
 
+        ui.add_space(8.0);
+        let live_session_id = self.live_session().map(|session| session.session_id);
         ui.horizontal_wrapped(|ui| {
-            if let Some(session) = self.live_session() {
-                ui.colored_label(
-                    egui::Color32::from_rgb(84, 204, 137),
-                    format!("实时网络 ETW 采集 · 会话 {}", session.session_id),
-                );
+            if let Some(session_id) = live_session_id {
+                let _ = live_dot(ui, true, reduce_motion);
+                let _ = badge(ui, "实时网络 ETW 采集", Tone::Success);
+                ui.add(Label::new(
+                    mono(format!("会话 {}", session_id)).color(palette.text_secondary),
+                ));
                 if ui
-                    .add_enabled(
-                        self.session_action_reply.is_none(),
-                        egui::Button::new("停止网络 ETW 采集"),
-                    )
+                    .add_enabled_ui(self.session_action_reply.is_none(), |ui| {
+                        secondary_button_icon(ui, IconKind::Stop, "停止网络 ETW 采集")
+                    })
+                    .inner
                     .clicked()
                 {
-                    self.stop_live(session.session_id);
+                    self.stop_live(session_id);
                 }
             } else {
-                ui.colored_label(ui.visuals().weak_text_color(), "网络 ETW 采集已停止");
+                let _ = live_dot(ui, false, reduce_motion);
+                let _ = badge(ui, "网络 ETW 采集已停止", Tone::Neutral);
                 if ui
-                    .add_enabled(
+                    .add_enabled_ui(
                         self.has_service() && self.session_action_reply.is_none(),
-                        egui::Button::new("开始网络 ETW 采集"),
+                        |ui| secondary_button_icon(ui, IconKind::Play, "开始网络 ETW 采集"),
                     )
+                    .inner
                     .clicked()
                 {
                     self.start_live();
@@ -5140,97 +6306,177 @@ impl TraceLensApp {
             } else {
                 "提供程序已停止"
             };
-            ui.small(format!("{} · 会话 {:?} · Kernel-Network 回调 {} · TCPIP 回调 {} · ETW 丢失事件 {} · 队列丢弃 {} · 解码错误 {}",
-                collector_state, status.session_id,
-                status.collector.kernel_network_callbacks_seen,
-                status.collector.tcpip_callbacks_seen, status.collector.etw_events_lost,
-                status.collector.queue_dropped_events, status.collector.decode_errors));
-            ui.small(format!(
-                "存储已接受 {} · 已持久化 {} · 队列丢弃 {} · 写入失败 {} · 写错误 {}",
-                status.storage.submitted_events,
-                status.storage.persisted_events,
-                status.storage.dropped_events,
-                status.storage.write_failed_events,
-                status.storage.write_errors
-            ));
-            if let Some(error) = &status.last_error {
-                ui.colored_label(
-                    egui::Color32::LIGHT_RED,
-                    format!("网络提供程序状态 · {error}"),
-                );
-            }
-            if let Some(error) = &status.collector.last_decode_error {
-                ui.colored_label(
-                    egui::Color32::LIGHT_RED,
-                    format!("最近网络解码错误 · {error}"),
-                );
-            }
-            if let Some(error) = &status.storage.last_error {
-                ui.colored_label(
-                    egui::Color32::LIGHT_RED,
-                    format!("最近网络存储错误 · {error}"),
-                );
-            }
-            if let Some(updated_at) = status.updated_at {
-                ui.small(format!("实时网络计数器更新于 {}", format_time(updated_at)));
-            }
+            let _ = Card::new()
+                .padding(egui::Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.add(Label::new(
+                        section_label("实时网络采集状态").color(palette.text_muted),
+                    ));
+                    ui.add_space(4.0);
+                    ui.add(
+                        Label::new(
+                            body_small(format!(
+                                "{} · 会话 {:?} · Kernel-Network 回调 {} · TCPIP 回调 {} · ETW 丢失事件 {} · 队列丢弃 {} · 解码错误 {}",
+                                collector_state,
+                                status.session_id,
+                                status.collector.kernel_network_callbacks_seen,
+                                status.collector.tcpip_callbacks_seen,
+                                status.collector.etw_events_lost,
+                                status.collector.queue_dropped_events,
+                                status.collector.decode_errors
+                            ))
+                            .color(palette.text_secondary),
+                        )
+                        .wrap(),
+                    );
+                    ui.add(
+                        Label::new(
+                            body_small(format!(
+                                "存储已接受 {} · 已持久化 {} · 队列丢弃 {} · 写入失败 {} · 写错误 {}",
+                                status.storage.submitted_events,
+                                status.storage.persisted_events,
+                                status.storage.dropped_events,
+                                status.storage.write_failed_events,
+                                status.storage.write_errors
+                            ))
+                            .color(palette.text_secondary),
+                        )
+                        .wrap(),
+                    );
+                    if let Some(error) = &status.last_error {
+                        ui.add_space(6.0);
+                        error_banner(ui, format!("网络提供程序状态 · {error}"));
+                    }
+                    if let Some(error) = &status.collector.last_decode_error {
+                        ui.add_space(6.0);
+                        error_banner(ui, format!("最近网络解码错误 · {error}"));
+                    }
+                    if let Some(error) = &status.storage.last_error {
+                        ui.add_space(6.0);
+                        error_banner(ui, format!("最近网络存储错误 · {error}"));
+                    }
+                    if let Some(updated_at) = status.updated_at {
+                        ui.add(Label::new(
+                            mono(format!("实时网络计数器更新于 {}", format_time(updated_at)))
+                                .color(palette.text_muted),
+                        ));
+                    }
+                });
         }
         if let Some(statistics) = &self.network_lab.collection_stats {
-            ui.small(format!("网络采集器 · 回调 {} · ETW 丢失事件 {} · 日志缓冲区丢失 {} · 实时缓冲区丢失 {} · 队列丢弃 {} · 解码错误 {} · 存储写入失败 {}",
-                statistics.callbacks_seen, statistics.etw_events_lost,
-                statistics.etw_log_buffers_lost, statistics.etw_realtime_buffers_lost,
-                statistics.queue_dropped_events, statistics.decode_errors,
-                statistics.storage_write_failed_events));
-            ui.small(format!(
-                "队列饱和 {} · 消费者断开丢弃 {} · 存储队列丢弃 {} · 写入失败 {} · 回调崩溃 {}",
-                statistics.queue_saturated_events,
-                statistics.consumer_disconnected_drops,
-                statistics.storage_queue_drops,
-                statistics.storage_write_failed_events,
-                statistics.callback_panics
-            ));
-            if let Some(error) = &statistics.last_decode_error {
-                ui.colored_label(egui::Color32::LIGHT_RED, format!("最近解码错误 · {error}"));
-            }
-            if let Some(error) = &statistics.last_storage_error {
-                ui.colored_label(egui::Color32::LIGHT_RED, format!("最近存储错误 · {error}"));
-            }
+            let _ = Card::new()
+                .padding(egui::Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.add(Label::new(
+                        section_label("网络采集器统计").color(palette.text_muted),
+                    ));
+                    ui.add_space(4.0);
+                    ui.add(
+                        Label::new(
+                            body_small(format!(
+                                "网络采集器 · 回调 {} · ETW 丢失事件 {} · 日志缓冲区丢失 {} · 实时缓冲区丢失 {} · 队列丢弃 {} · 解码错误 {} · 存储写入失败 {}",
+                                statistics.callbacks_seen,
+                                statistics.etw_events_lost,
+                                statistics.etw_log_buffers_lost,
+                                statistics.etw_realtime_buffers_lost,
+                                statistics.queue_dropped_events,
+                                statistics.decode_errors,
+                                statistics.storage_write_failed_events
+                            ))
+                            .color(palette.text_secondary),
+                        )
+                        .wrap(),
+                    );
+                    ui.add(
+                        Label::new(
+                            body_small(format!(
+                                "队列饱和 {} · 消费者断开丢弃 {} · 存储队列丢弃 {} · 写入失败 {} · 回调崩溃 {}",
+                                statistics.queue_saturated_events,
+                                statistics.consumer_disconnected_drops,
+                                statistics.storage_queue_drops,
+                                statistics.storage_write_failed_events,
+                                statistics.callback_panics
+                            ))
+                            .color(palette.text_secondary),
+                        )
+                        .wrap(),
+                    );
+                    if let Some(error) = &statistics.last_decode_error {
+                        ui.add_space(6.0);
+                        error_banner(ui, format!("最近解码错误 · {error}"));
+                    }
+                    if let Some(error) = &statistics.last_storage_error {
+                        ui.add_space(6.0);
+                        error_banner(ui, format!("最近存储错误 · {error}"));
+                    }
+                });
         } else if self.network_lab.session_id.is_some()
             && self.network_lab.collection_stats_reply.is_none()
             && self.network_lab.query_loaded
         {
-            ui.small("所选会话没有已持久化的网络采集器统计。无法从空事件列表推断提供程序可用性或事件覆盖。");
+            ui.add(Label::new(
+                body_small("所选会话没有已持久化的网络采集器统计。无法从空事件列表推断提供程序可用性或事件覆盖。")
+                    .color(palette.text_secondary),
+            ));
         }
 
         if self.metric_samples_reply.is_some() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("正在从 SQLite 加载有界网络指标历史…");
-            });
+            loading_state(ui, "正在从 SQLite 加载有界网络指标历史…");
         }
-        if let Some(run) = self.selected_monitor_run() {
-            ui.small(format!(
-                "窗口包含 {} 个样本（每次查询最多 {} 个最新指标样本）· 运行 {} · 查询时间戳在 SQLite 中筛选",
-                self.metric_samples.len(), METRIC_QUERY_LIMIT, run.run_id
+        if let Some(run) = self.selected_monitor_run().cloned() {
+            ui.add(Label::new(
+                muted(format!(
+                    "窗口包含 {} 个样本（每次查询最多 {} 个最新指标样本）· 运行 {} · 查询时间戳在 SQLite 中筛选",
+                    self.metric_samples.len(),
+                    METRIC_QUERY_LIMIT,
+                    run.run_id
+                ))
+                .color(palette.text_secondary),
             ));
             if self.metric_samples.len() == METRIC_QUERY_LIMIT {
-                ui.colored_label(
-                    egui::Color32::from_rgb(235, 166, 73),
-                    "已达到样本上限。缩小时间范围以获得更完整的视图。",
-                );
+                ui.add_space(6.0);
+                warning_banner(ui, "已达到样本上限。缩小时间范围以获得更完整的视图。");
             }
         }
 
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         let download = self.metric_card_value(MetricType::NetworkTotalDownloadBytesPerSecond);
         let upload = self.metric_card_value(MetricType::NetworkTotalUploadBytesPerSecond);
         let connections = self.metric_card_value(MetricType::TcpConnectionCount);
-        ui.horizontal_wrapped(|ui| {
-            metric_card(ui, "接口下载", &download);
-            metric_card(ui, "接口上传", &upload);
-            metric_card(ui, "TCP 连接数", &connections);
+        ui.columns(3, |columns| {
+            stat_tile(
+                &mut columns[0],
+                "接口下载",
+                download,
+                "最新接口总下载吞吐量",
+                Tone::Neutral,
+            );
+            stat_tile(
+                &mut columns[1],
+                "接口上传",
+                upload,
+                "最新接口总上传吞吐量",
+                Tone::Neutral,
+            );
+            stat_tile(
+                &mut columns[2],
+                "TCP 连接数",
+                connections,
+                "GetExtendedTcpTable 所有者 PID 快照",
+                Tone::Neutral,
+            );
         });
-        ui.small("来源：GetIfTable2 累计接口字节数与 GetExtendedTcpTable 所有者 PID 快照。这些是 Windows 接口与 TCP 表测量，而非应用层遥测。");
+        ui.add_space(6.0);
+        ui.add(
+            Label::new(
+                muted("来源：GetIfTable2 累计接口字节数与 GetExtendedTcpTable 所有者 PID 快照。这些是 Windows 接口与 TCP 表测量，而非应用层遥测。")
+                    .color(palette.text_muted),
+            )
+            .wrap(),
+        );
+        ui.add_space(10.0);
 
         ui.columns(2, |columns| {
             render_metric_chart(
@@ -5254,360 +6500,834 @@ impl TraceLensApp {
                 "bytes/s",
             );
         });
+        ui.add_space(8.0);
 
-        ui.collapsing("逐接口流量", |ui| {
-            let mut interfaces = BTreeMap::<
-                String,
-                (Option<&StoredMetricSample>, Option<&StoredMetricSample>),
-            >::new();
-            for stored in &self.metric_samples {
-                let Some(scope) = stored.sample.scope.clone() else {
-                    continue;
-                };
-                let pair = interfaces.entry(scope).or_default();
-                let target = match stored.sample.metric_type {
-                    MetricType::NetworkDownloadBytesPerSecond => &mut pair.0,
-                    MetricType::NetworkUploadBytesPerSecond => &mut pair.1,
-                    _ => continue,
-                };
-                if target.is_none_or(|current| stored.sample.timestamp >= current.sample.timestamp)
-                {
-                    *target = Some(stored);
-                }
-            }
-            if interfaces.is_empty() {
-                ui.label(if self.metric_query_loaded {
-                    "此运行与时间窗口内没有逐接口网络测量。"
-                } else {
-                    "正在等待已持久化的接口测量…"
-                });
-            } else {
-                egui::ScrollArea::vertical()
-                    .id_salt("network_interface_rows")
-                    .max_height(220.0)
-                    .show_rows(ui, 56.0, interfaces.len(), |ui, rows| {
-                        for (index, (scope, (download, upload))) in interfaces.iter().enumerate() {
-                            if !rows.contains(&index) {
-                                continue;
-                            }
-                            ui.group(|ui| {
-                                ui.strong(scope);
-                                ui.horizontal_wrapped(|ui| {
-                                    render_network_metric_observation(ui, "下载", *download);
-                                    render_network_metric_observation(ui, "上传", *upload);
-                                });
-                            });
-                        }
-                    });
-            }
-        });
-
-        ui.collapsing("进程 TCP 连接数排行", |ui| {
-            ui.small("GetExtendedTcpTable 所有者 PID 行是采样的连接数视图。不会根据接口计数器推断进程字节吞吐量。");
-            let process_samples = if self.metric_process_filter.trim().is_empty() {
-                &self.metric_samples
-            } else {
-                &self.process_metric_samples
-            };
-            let rows = latest_process_tcp_connection_counts(process_samples);
-            if rows.is_empty() {
-                ui.label(if !self.metric_process_filter.trim().is_empty()
-                    && !self.process_metric_query_loaded
-                {
-                    "正在等待筛选后的进程快照查询…"
-                } else {
-                    "此窗口内没有进程范围的 TCP 连接数样本。未知归属保持未分配。"
-                });
-            } else {
-                egui::ScrollArea::vertical()
-                    .id_salt("network_process_rankings")
-                    .max_height(240.0)
-                    .show_rows(ui, 34.0, rows.len(), |ui, visible_rows| {
-                        for index in visible_rows {
-                            let row = &rows[index];
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(format!("PID {}", row.process_id));
-                                ui.label(format!("实例创建于 {}", row.creation_time_100ns));
-                                let sample = &row.sample.sample;
-                                ui.strong(sample.metric_value.map_or_else(
-                                    || status_text(sample.collection_status).to_owned(),
-                                    |value| format!("{value:.0} 个 TCP 连接"),
-                                ));
-                                ui.small(format!(
-                                    "{} · {}",
-                                    format_time(sample.timestamp),
-                                    sample.source
-                                ));
-                            });
-                            if let Some(error) = &row.sample.sample.error_message {
-                                ui.small(error);
-                            }
-                        }
-                    });
-            }
-        });
-
-        ui.collapsing("已存储的 ETW 进程网络活动", |ui| {
-            ui.small("此排行仅汇总 TCP/IP ETW 中明确观测到的字节与连接事件。连接数表示提供程序键连接代次。来自不同提供程序的相同四元组不会合并。接口计数器与采样的 TCP 表行不计入。一个代次不保证等于一个唯一应用层连接。");
-            if self.network_lab.ranking_reply.is_some() {
-                ui.horizontal(|ui| { ui.spinner(); ui.label("正在加载归属到进程的网络证据…"); });
-            }
-            if self.network_lab.ranking.is_empty() {
-                ui.label(if self.network_lab.query_loaded { "此窗口内没有归属到进程的 TCP/IP ETW 活动。" } else { "正在等待进程活动排行…" });
-            } else {
-                let process_filter = self.metric_process_filter.trim().parse::<u32>().ok();
-                let ranking = self
-                    .network_lab
-                    .ranking
-                    .iter()
-                    .filter(|row| process_filter.is_none_or(|pid| row.process_id == Some(pid)))
-                    .collect::<Vec<_>>();
-                if ranking.is_empty() {
-                    ui.label(if let Some(pid) = process_filter {
-                        format!("此窗口内未观测到 PID {pid} 的归属到进程的 TCP/IP ETW 活动。")
-                    } else {
-                        "没有符合当前进程筛选的归属到进程的 TCP/IP ETW 活动。".to_owned()
-                    });
-                } else {
-                    if process_filter.is_none() {
-                        ui.small(format!("排行仅包含此窗口内前 {NETWORK_RANKING_LIMIT} 个进程。"));
+        collapsible(
+            ui,
+            "network_interface_traffic",
+            "逐接口流量",
+            false,
+            |ui| {
+                let mut interfaces = BTreeMap::<
+                    String,
+                    (Option<&StoredMetricSample>, Option<&StoredMetricSample>),
+                >::new();
+                for stored in &self.metric_samples {
+                    let Some(scope) = stored.sample.scope.clone() else {
+                        continue;
+                    };
+                    let pair = interfaces.entry(scope).or_default();
+                    let target = match stored.sample.metric_type {
+                        MetricType::NetworkDownloadBytesPerSecond => &mut pair.0,
+                        MetricType::NetworkUploadBytesPerSecond => &mut pair.1,
+                        _ => continue,
+                    };
+                    if target
+                        .is_none_or(|current| stored.sample.timestamp >= current.sample.timestamp)
+                    {
+                        *target = Some(stored);
                     }
-                    egui::ScrollArea::vertical().id_salt("network_etw_process_rankings").max_height(240.0)
-                        .show_rows(ui, 48.0, ranking.len(), |ui, rows| {
-                            for index in rows {
-                                let row = ranking[index];
-                                ui.group(|ui| {
+                }
+                if interfaces.is_empty() {
+                    ui.add(Label::new(
+                        body_small(if self.metric_query_loaded {
+                            "此运行与时间窗口内没有逐接口网络测量。"
+                        } else {
+                            "正在等待已持久化的接口测量…"
+                        })
+                        .color(palette.text_secondary),
+                    ));
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("network_interface_rows")
+                        .max_height(220.0)
+                        .show_rows(ui, 90.0, interfaces.len(), |ui, rows| {
+                            for (index, (scope, (download, upload))) in
+                                interfaces.iter().enumerate()
+                            {
+                                if !rows.contains(&index) {
+                                    continue;
+                                }
+                                let _ = panel(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.add(Label::new(mono(scope).color(palette.text)));
+                                    ui.add_space(2.0);
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.strong(row.process_id.map_or_else(|| "未知进程".to_owned(), |pid| format!("PID {pid}")));
-                                        ui.label(format!("{} 个提供程序键连接代次 · {} 个网络事件", row.connection_count, row.event_count));
-                                        ui.label(format!("失败 {} · 重置 {}", row.failed_connections, row.reset_connections));
+                                        render_network_metric_observation(ui, "下载", *download);
+                                        render_network_metric_observation(ui, "上传", *upload);
                                     });
-                                    ui.small(format!("发送 {} B · 接收 {} B · 重传 {} B · {}", row.transmitted_bytes, row.received_bytes, row.retransmitted_bytes, format_network_process_attribution(&row.process_attribution)));
                                 });
                             }
                         });
                 }
-            }
-        });
+            },
+        );
 
-        ui.collapsing("TCP 连接历史与生命周期", |ui| {
-            if self.network_lab.connection_reply.is_some() {
-                ui.horizontal(|ui| { ui.spinner(); ui.label("正在从 SQLite 加载 ETW 支撑的 TCP 生命周期记录…"); });
-            }
-            if self.network_lab.connections.is_empty() {
-                ui.label(if self.network_lab.query_loaded {
-                    "此追踪会话与时间窗口不存在 TCP 生命周期记录。提供程序可用性与事件覆盖随采集一同记录。"
-                } else { "正在等待已持久化的 TCP 生命周期记录…" });
-            } else {
-                ui.small(format!("已加载 {} 个连接生命周期 · 四元组不作为标识 · 每条记录是一个提供程序键代次", self.network_lab.connections.len()));
-                let abnormal = self.network_lab.connections.iter().filter(|connection| matches!(
-                    connection.lifecycle,
-                    tracelens_network::ConnectionLifecycle::Failed
-                        | tracelens_network::ConnectionLifecycle::TimedOut
-                        | tracelens_network::ConnectionLifecycle::Reset
-                        | tracelens_network::ConnectionLifecycle::IdentityReusedWithoutClose
-                        | tracelens_network::ConnectionLifecycle::Unknown
-                )).collect::<Vec<_>>();
-                ui.collapsing(format!("异常或不完整结果 · {}", abnormal.len()), |ui| {
-                    if abnormal.is_empty() {
-                        ui.label("已加载页面中没有失败、超时、重置或未关闭即键复用的生命周期。");
+        collapsible(
+            ui,
+            "network_process_tcp_rankings",
+            "进程 TCP 连接数排行",
+            false,
+            |ui| {
+                ui.add(Label::new(
+                    body_small("GetExtendedTcpTable 所有者 PID 行是采样的连接数视图。不会根据接口计数器推断进程字节吞吐量。")
+                        .color(palette.text_secondary),
+                ));
+                let process_samples = if self.metric_process_filter.trim().is_empty() {
+                    &self.metric_samples
+                } else {
+                    &self.process_metric_samples
+                };
+                let rows = latest_process_tcp_connection_counts(process_samples);
+                if rows.is_empty() {
+                    ui.add(Label::new(
+                        body_small(
+                            if !self.metric_process_filter.trim().is_empty()
+                                && !self.process_metric_query_loaded
+                            {
+                                "正在等待筛选后的进程快照查询…"
+                            } else {
+                                "此窗口内没有进程范围的 TCP 连接数样本。未知归属保持未分配。"
+                            },
+                        )
+                        .color(palette.text_secondary),
+                    ));
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("network_process_rankings")
+                        .max_height(240.0)
+                        .show_rows(ui, 66.0, rows.len(), |ui, visible_rows| {
+                            for index in visible_rows {
+                                let row = &rows[index];
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add(Label::new(
+                                        mono(format!("PID {}", row.process_id)).color(palette.text),
+                                    ));
+                                    ui.add(Label::new(
+                                        mono(format!("实例创建于 {}", row.creation_time_100ns))
+                                            .color(palette.text_muted),
+                                    ));
+                                    let sample = &row.sample.sample;
+                                    let value_text = sample.metric_value.map_or_else(
+                                        || status_text(sample.collection_status).to_owned(),
+                                        |value| format!("{value:.0} 个 TCP 连接"),
+                                    );
+                                    let _ = badge(
+                                        ui,
+                                        value_text,
+                                        collection_tone(sample.collection_status),
+                                    );
+                                    ui.add(Label::new(
+                                        body_small(format!(
+                                            "{} · {}",
+                                            format_time(sample.timestamp),
+                                            sample.source
+                                        ))
+                                        .color(palette.text_secondary),
+                                    ));
+                                });
+                                if let Some(error) = &row.sample.sample.error_message {
+                                    error_line(ui, error);
+                                }
+                            }
+                        });
+                }
+            },
+        );
+
+        collapsible(
+            ui,
+            "network_etw_process_activity",
+            "已存储的 ETW 进程网络活动",
+            false,
+            |ui| {
+                ui.add(
+                    Label::new(
+                        body_small("此排行仅汇总 TCP/IP ETW 中明确观测到的字节与连接事件。连接数表示提供程序键连接代次。来自不同提供程序的相同四元组不会合并。接口计数器与采样的 TCP 表行不计入。一个代次不保证等于一个唯一应用层连接。")
+                            .color(palette.text_secondary),
+                    )
+                    .wrap(),
+                );
+                if self.network_lab.ranking_reply.is_some() {
+                    loading_state(ui, "正在加载归属到进程的网络证据…");
+                }
+                if self.network_lab.ranking.is_empty() {
+                    ui.add(Label::new(
+                        body_small(if self.network_lab.query_loaded {
+                            "此窗口内没有归属到进程的 TCP/IP ETW 活动。"
+                        } else {
+                            "正在等待进程活动排行…"
+                        })
+                        .color(palette.text_secondary),
+                    ));
+                } else {
+                    let process_filter = self.metric_process_filter.trim().parse::<u32>().ok();
+                    let ranking = self
+                        .network_lab
+                        .ranking
+                        .iter()
+                        .filter(|row| process_filter.is_none_or(|pid| row.process_id == Some(pid)))
+                        .collect::<Vec<_>>();
+                    if ranking.is_empty() {
+                        ui.add(Label::new(
+                            body_small(if let Some(pid) = process_filter {
+                                format!(
+                                    "此窗口内未观测到 PID {pid} 的归属到进程的 TCP/IP ETW 活动。"
+                                )
+                            } else {
+                                "没有符合当前进程筛选的归属到进程的 TCP/IP ETW 活动。".to_owned()
+                            })
+                            .color(palette.text_secondary),
+                        ));
                     } else {
-                        egui::ScrollArea::vertical().id_salt("network_abnormal_connections").max_height(180.0)
-                            .show_rows(ui, 58.0, abnormal.len(), |ui, rows| {
+                        if process_filter.is_none() {
+                            ui.add(Label::new(
+                                muted(format!(
+                                    "排行仅包含此窗口内前 {NETWORK_RANKING_LIMIT} 个进程。"
+                                ))
+                                .color(palette.text_muted),
+                            ));
+                        }
+                        egui::ScrollArea::vertical()
+                            .id_salt("network_etw_process_rankings")
+                            .max_height(240.0)
+                            .show_rows(ui, 104.0, ranking.len(), |ui, rows| {
                                 for index in rows {
-                                    let connection = abnormal[index];
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.strong(format!("{:?}", connection.lifecycle));
-                                        ui.label(connection.tuple.as_ref().map_or_else(|| "未知四元组".to_owned(), format_network_tuple));
-                                        ui.label(format!("PID {}", connection.process_id.map_or_else(|| "未知".to_owned(), |pid| pid.to_string())));
+                                    let row = ranking[index];
+                                    let _ = panel(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.add(Label::new(
+                                                display_text(
+                                                    row.process_id.map_or_else(
+                                                        || "未知进程".to_owned(),
+                                                        |pid| format!("PID {pid}"),
+                                                    ),
+                                                    14.0,
+                                                )
+                                                .strong()
+                                                .color(palette.text),
+                                            ));
+                                            let _ = badge(
+                                                ui,
+                                                format!("{} 个连接代次", row.connection_count),
+                                                Tone::Neutral,
+                                            );
+                                            let _ = badge(
+                                                ui,
+                                                format!("{} 个网络事件", row.event_count),
+                                                Tone::Accent,
+                                            );
+                                            if row.failed_connections > 0
+                                                || row.reset_connections > 0
+                                            {
+                                                let _ = badge(
+                                                    ui,
+                                                    format!(
+                                                        "失败 {} · 重置 {}",
+                                                        row.failed_connections,
+                                                        row.reset_connections
+                                                    ),
+                                                    Tone::Warning,
+                                                );
+                                            } else {
+                                                ui.add(Label::new(
+                                                    body_small(format!(
+                                                        "失败 {} · 重置 {}",
+                                                        row.failed_connections,
+                                                        row.reset_connections
+                                                    ))
+                                                    .color(palette.text_secondary),
+                                                ));
+                                            }
+                                        });
+                                        ui.add(Label::new(
+                                            mono(format!(
+                                                "发送 {} B · 接收 {} B · 重传 {} B · {}",
+                                                row.transmitted_bytes,
+                                                row.received_bytes,
+                                                row.retransmitted_bytes,
+                                                format_network_process_attribution(
+                                                    &row.process_attribution
+                                                )
+                                            ))
+                                            .color(palette.text_secondary),
+                                        ));
                                     });
-                                    ui.small(format!("提供程序 {:032x} · 键 {} · 代次 {} · {} · {} 次观测",
-                                        connection.id.provider_guid, connection.id.source_key,
-                                        connection.id.generation, format_network_process_attribution(&connection.process_attribution),
-                                        connection.observation_count));
                                 }
                             });
                     }
-                });
-                egui::ScrollArea::vertical().id_salt("network_connection_rows").max_height(360.0)
-                    .show_rows(ui, 88.0, self.network_lab.connections.len(), |ui, rows| {
-                        for index in rows {
-                            let connection = &self.network_lab.connections[index];
-                            ui.group(|ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.strong(format!("{:?}", connection.lifecycle));
-                                    ui.label(connection.tuple.as_ref().map_or_else(|| "未知四元组".to_owned(), format_network_tuple));
-                                    ui.label(format!("PID {}", connection.process_id.map_or_else(|| "未知".to_owned(), |pid| pid.to_string())));
-                                });
-                                ui.small(format!("{} · {}{} · {} 次观测 · 发送 {} B / 接收 {} B · 观测重传 {} · 提供程序报告 {:?}",
-                                    format_time(connection.first_observed_at),
-                                    connection.ended_at.map_or_else(|| "在最后一次观测时仍活动".to_owned(), |ended| format!("结束于 {}", format_time(ended))),
-                                    format_network_process_attribution(&connection.process_attribution),
-                                    connection.observation_count, connection.transmitted_bytes,
-                                    connection.received_bytes, connection.retransmission_count,
-                                    connection.provider_reported_retransmission_count));
-                                ui.small(format!("连接标识 · 会话 {} · 提供程序 {:032x} · 源键 {} · 代次 {}",
-                                    connection.id.trace_session_id, connection.id.provider_guid,
-                                    connection.id.source_key, connection.id.generation));
-                                let loaded_evidence_ids = self.network_lab.events.iter()
-                                    .filter(|event| event.connection_id.as_ref() == Some(&connection.id))
-                                    .map(|event| event.network_event_id)
-                                    .collect::<Vec<_>>();
-                                ui.small(if loaded_evidence_ids.is_empty() {
-                                    "当前已加载事件页中没有此连接的源事件行。".to_owned()
-                                } else {
-                                    format!("已加载的原始网络事件 ID {loaded_evidence_ids:?}")
-                                });
-                            });
-                        }
-                    });
-                if self.network_lab.connections_has_more && ui.button("加载更早连接生命周期").clicked() {
-                    self.request_network_lab_data(true);
                 }
-            }
-        });
-        ui.collapsing("网络事件时间线与异常", |ui| {
-            ui.strong("规则发现");
-            if self.network_lab.session_id.is_none() {
-                ui.label("选择一个追踪会话以运行规则分析。上方仍可查看跨会话的连接与事件历史。");
-            } else if self.network_lab.anomaly_reply.is_some() {
-                ui.horizontal(|ui| { ui.spinner(); ui.label("正在分析有界已存储网络事件证据…"); });
-            } else if let Some(page) = &self.network_lab.anomalies {
-                ui.small(network_anomaly_coverage_summary(page));
-                if page.anomalies.is_empty() {
-                    ui.label("此窗口内没有已配置的网络规则越过阈值。这并不表示网络完全无误。");
+            },
+        );
+
+        collapsible(
+            ui,
+            "network_tcp_connection_history",
+            "TCP 连接历史与生命周期",
+            false,
+            |ui| {
+                if self.network_lab.connection_reply.is_some() {
+                    loading_state(ui, "正在从 SQLite 加载 ETW 支撑的 TCP 生命周期记录…");
                 }
-                let mut findings = page.anomalies.clone();
-                let temporal_evidence = self.metric_samples.iter().filter_map(|stored| {
-                    let sample = &stored.sample;
-                    let relevant = matches!(sample.metric_type,
-                        MetricType::SystemCpuUtilizationPercent
-                        | MetricType::PhysicalMemoryUsedBytes
-                        | MetricType::DiskReadBytesPerSecond
-                        | MetricType::DiskWriteBytesPerSecond);
-                    (relevant && sample.metric_value.is_some() && sample.collection_status == CollectionStatus::Available)
-                        .then(|| TemporalEvidence {
-                            label: format!("{} · {}", metric_type_label(sample.metric_type), sample.source),
-                            start: sample.timestamp,
-                            end: sample.timestamp,
-                            source_evidence_ids: vec![stored.metric_id.max(0) as u64],
+                if self.network_lab.connections.is_empty() {
+                    ui.add(Label::new(
+                        body_small(if self.network_lab.query_loaded {
+                            "此追踪会话与时间窗口不存在 TCP 生命周期记录。提供程序可用性与事件覆盖随采集一同记录。"
+                        } else {
+                            "正在等待已持久化的 TCP 生命周期记录…"
                         })
-                }).collect::<Vec<_>>();
-                attach_temporal_evidence(&mut findings, &temporal_evidence);
-                egui::ScrollArea::vertical().id_salt("network_anomaly_rows").max_height(330.0)
-                    .show_rows(ui, 100.0, findings.len(), |ui, rows| {
-                        for index in rows {
-                            let finding = &findings[index];
-                            ui.group(|ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.strong(network_anomaly_label(finding.kind));
-                                    ui.label(format!("{} – {}", format_time(finding.start), format_time(finding.end)));
-                                    ui.label(format!("置信度 {}", network_confidence_text(finding.confidence)));
-                                });
-                                ui.label(format!(
-                                    "规则 {} · 观测 {} / 阈值 {}",
-                                    finding.rule_id,
-                                    format_network_anomaly_value(
-                                        finding.kind,
-                                        finding.observed_value,
-                                    ),
-                                    format_network_anomaly_value(finding.kind, finding.threshold),
-                                ));
-                                ui.small(&finding.evidence_description);
-                                ui.small(format!("事件证据 ID {:?}", finding.evidence_event_ids));
-                                ui.small(format!("连接 ID {:?}", finding.connection_ids));
-                                ui.small(format!("涉及进程归属 {:?}", finding.process_attributions.iter().map(format_network_process_attribution).collect::<Vec<_>>()));
-                                ui.small(&finding.interpretation_limit);
-                                for association in &finding.temporal_associations {
-                                    ui.label(format!("时间重叠 · {} · 指标 ID {:?}。{}", association.label, association.source_evidence_ids, association.explanation));
-                                }
-                            });
-                        }
-                    });
-            } else {
-                ui.label("在所选追踪会话存在已存储的 TCP/IP ETW 事件之前，无法使用规则分析。");
-            }
-
-            ui.add_space(8.0);
-            ui.strong("已存储网络事件时间线");
-            if self.network_lab.event_reply.is_some() {
-                ui.horizontal(|ui| { ui.spinner(); ui.label("正在加载事件窗口…"); });
-            }
-            if self.network_lab.events.is_empty() {
-                ui.label(if self.network_lab.query_loaded { "此时间窗口未记录到规范化网络 ETW 事件。" } else { "正在等待规范化网络事件…" });
-            } else {
-                egui::ScrollArea::vertical().id_salt("network_event_timeline").max_height(380.0)
-                    .show_rows(ui, 62.0, self.network_lab.events.len(), |ui, rows| {
-                        for index in rows {
-                            let stored = &self.network_lab.events[index];
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(format_time(stored.event.timestamp));
-                                ui.strong(network_event_kind_label(stored.event.kind));
-                                ui.label(format!("event:{} · {} · 提供程序事件 {} v{}", stored.network_event_id, stored.event.provider.name, stored.event.provider_event_id, stored.event.provider_event_version));
-                                ui.label(format!("PID {}", stored.event.process_id.map_or_else(|| "未知".to_owned(), |pid| pid.to_string())));
-                            });
-                            ui.small(format!("{} · {} · {} · 连接源键 {:?} · 状态 {:?} · 超时 {:?} · 结果 {:?} · 字节 {:?} · 报告重传次数 {:?}",
-                                stored.event.protocol.map_or_else(|| "协议未知".to_owned(), |protocol| format!("{protocol:?}")),
-                                format_network_process_attribution(&stored.process_attribution),
-                                stored.event.tuple.as_ref().map_or_else(|| "元组不可用".to_owned(), format_network_tuple),
-                                stored.event.connection_source_key, stored.event.connection_state,
-                                stored.event.timeout_kind,
-                                stored.event.status, stored.event.bytes, stored.event.reported_retransmission_count));
-                        }
-                    });
-                if self.network_lab.events_has_more && ui.button("加载更早网络事件").clicked() {
-                    self.request_network_lab_data(true);
-                }
-            }
-        });
-
-        ui.collapsing("指标证据与采集状态", |ui| {
-            ui.label("指标样本与 TCP/IP ETW 记录作为独立数据源查询和显示。接口计数器从不归属到进程。不会采集数据包载荷。");
-            let network_samples = self
-                .metric_samples
-                .iter()
-                .filter(|stored| is_network_metric(stored.sample.metric_type))
-                .collect::<Vec<_>>();
-            if network_samples.is_empty() {
-                ui.label(if self.metric_query_loaded {
-                    "所选运行与时间窗口内没有网络指标样本。"
+                        .color(palette.text_secondary),
+                    ));
                 } else {
-                    "尚未加载网络指标样本。"
-                });
-            } else {
-                egui::ScrollArea::vertical()
-                    .id_salt("network_metric_evidence_rows")
-                    .max_height(240.0)
-                    .show_rows(ui, 44.0, network_samples.len(), |ui, rows| {
-                        for index in rows {
-                            let stored = network_samples[index];
-                            let sample = &stored.sample;
-                            ui.group(|ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(format!("metric:{}", stored.metric_id));
-                                    ui.label(format_time(sample.timestamp));
-                                    ui.strong(metric_type_label(sample.metric_type));
-                                    ui.label(format_metric_value(sample.metric_value, &sample.unit));
-                                    ui.label(status_text(sample.collection_status));
-                                });
-                                ui.small(format!(
-                                    "{} · {} · 作用域 {} · 进程 {}",
-                                    sample.source,
-                                    sample.unit,
-                                    sample.scope.as_deref().unwrap_or("系统/接口聚合"),
-                                    sample.process_instance_id.map_or_else(
-                                        || "未知/不适用".to_owned(),
-                                        |identity| format!("PID {} @ {}", identity.process_id, identity.creation_time_100ns),
-                                    )
+                    ui.add(Label::new(
+                        muted(format!(
+                            "已加载 {} 个连接生命周期 · 四元组不作为标识 · 每条记录是一个提供程序键代次",
+                            self.network_lab.connections.len()
+                        ))
+                        .color(palette.text_muted),
+                    ));
+                    let abnormal = self
+                        .network_lab
+                        .connections
+                        .iter()
+                        .filter(|connection| {
+                            matches!(
+                                connection.lifecycle,
+                                tracelens_network::ConnectionLifecycle::Failed
+                                    | tracelens_network::ConnectionLifecycle::TimedOut
+                                    | tracelens_network::ConnectionLifecycle::Reset
+                                    | tracelens_network::ConnectionLifecycle::IdentityReusedWithoutClose
+                                    | tracelens_network::ConnectionLifecycle::Unknown
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    collapsible(
+                        ui,
+                        "network_abnormal_connections",
+                        format!("异常或不完整结果 · {}", abnormal.len()),
+                        false,
+                        |ui| {
+                            if abnormal.is_empty() {
+                                ui.add(Label::new(
+                                    body_small("已加载页面中没有失败、超时、重置或未关闭即键复用的生命周期。")
+                                        .color(palette.text_secondary),
                                 ));
-                                if let Some(error) = &sample.error_message {
-                                    ui.small(error);
-                                }
-                            });
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("network_abnormal_connections_rows")
+                                    .max_height(180.0)
+                                    .show_rows(ui, 58.0, abnormal.len(), |ui, rows| {
+                                        for index in rows {
+                                            let connection = abnormal[index];
+                                            ui.horizontal_wrapped(|ui| {
+                                                let _ = badge(
+                                                    ui,
+                                                    format!("{:?}", connection.lifecycle),
+                                                    Tone::Warning,
+                                                );
+                                                ui.add(Label::new(
+                                                    mono(connection.tuple.as_ref().map_or_else(
+                                                        || "未知四元组".to_owned(),
+                                                        format_network_tuple,
+                                                    ))
+                                                    .color(palette.text),
+                                                ));
+                                                ui.add(Label::new(
+                                                    mono(format!(
+                                                        "PID {}",
+                                                        connection.process_id.map_or_else(
+                                                            || "未知".to_owned(),
+                                                            |pid| pid.to_string()
+                                                        )
+                                                    ))
+                                                    .color(palette.text_secondary),
+                                                ));
+                                            });
+                                            ui.add(Label::new(
+                                                mono(format!(
+                                                    "提供程序 {:032x} · 键 {} · 代次 {} · {} · {} 次观测",
+                                                    connection.id.provider_guid,
+                                                    connection.id.source_key,
+                                                    connection.id.generation,
+                                                    format_network_process_attribution(
+                                                        &connection.process_attribution
+                                                    ),
+                                                    connection.observation_count
+                                                ))
+                                                .color(palette.text_muted),
+                                            ));
+                                        }
+                                    });
+                            }
+                        },
+                    );
+                    egui::ScrollArea::vertical()
+                        .id_salt("network_connection_rows")
+                        .max_height(360.0)
+                        .show_rows(ui, 150.0, self.network_lab.connections.len(), |ui, rows| {
+                            for index in rows {
+                                let connection = &self.network_lab.connections[index];
+                                let _ = panel(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        let _ = badge(
+                                            ui,
+                                            format!("{:?}", connection.lifecycle),
+                                            Tone::Neutral,
+                                        );
+                                        ui.add(Label::new(
+                                            mono(connection.tuple.as_ref().map_or_else(
+                                                || "未知四元组".to_owned(),
+                                                format_network_tuple,
+                                            ))
+                                            .color(palette.text),
+                                        ));
+                                        ui.add(Label::new(
+                                            mono(format!(
+                                                "PID {}",
+                                                connection.process_id.map_or_else(
+                                                    || "未知".to_owned(),
+                                                    |pid| pid.to_string()
+                                                )
+                                            ))
+                                            .color(palette.text_secondary),
+                                        ));
+                                    });
+                                    ui.add(
+                                        Label::new(
+                                            mono(format!(
+                                                "{} · {}{} · {} 次观测 · 发送 {} B / 接收 {} B · 观测重传 {} · 提供程序报告 {:?}",
+                                                format_time(connection.first_observed_at),
+                                                connection.ended_at.map_or_else(
+                                                    || "在最后一次观测时仍活动".to_owned(),
+                                                    |ended| format!("结束于 {}", format_time(ended))
+                                                ),
+                                                format_network_process_attribution(
+                                                    &connection.process_attribution
+                                                ),
+                                                connection.observation_count,
+                                                connection.transmitted_bytes,
+                                                connection.received_bytes,
+                                                connection.retransmission_count,
+                                                connection.provider_reported_retransmission_count
+                                            ))
+                                            .color(palette.text_secondary),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.add(
+                                        Label::new(
+                                            mono(format!(
+                                                "连接标识 · 会话 {} · 提供程序 {:032x} · 源键 {} · 代次 {}",
+                                                connection.id.trace_session_id,
+                                                connection.id.provider_guid,
+                                                connection.id.source_key,
+                                                connection.id.generation
+                                            ))
+                                            .color(palette.text_muted),
+                                        )
+                                        .truncate(),
+                                    );
+                                    let loaded_evidence_ids = self
+                                        .network_lab
+                                        .events
+                                        .iter()
+                                        .filter(|event| {
+                                            event.connection_id.as_ref() == Some(&connection.id)
+                                        })
+                                        .map(|event| event.network_event_id)
+                                        .collect::<Vec<_>>();
+                                    ui.add(Label::new(
+                                        body_small(if loaded_evidence_ids.is_empty() {
+                                            "当前已加载事件页中没有此连接的源事件行。".to_owned()
+                                        } else {
+                                            format!(
+                                                "已加载的原始网络事件 ID {loaded_evidence_ids:?}"
+                                            )
+                                        })
+                                        .color(palette.text_muted),
+                                    ));
+                                });
+                            }
+                        });
+                    if self.network_lab.connections_has_more {
+                        ui.add_space(6.0);
+                        if secondary_button_icon(ui, IconKind::Clock, "加载更早连接生命周期")
+                            .clicked()
+                        {
+                            self.request_network_lab_data(true);
                         }
-                    });
-            }
-        });
+                    }
+                }
+            },
+        );
+
+        collapsible(
+            ui,
+            "network_timeline_and_anomalies",
+            "网络事件时间线与异常",
+            false,
+            |ui| {
+                ui.add(Label::new(heading("规则发现").color(palette.text)));
+                ui.add_space(6.0);
+                if self.network_lab.session_id.is_none() {
+                    ui.add(Label::new(
+                        body_small(
+                            "选择一个追踪会话以运行规则分析。上方仍可查看跨会话的连接与事件历史。",
+                        )
+                        .color(palette.text_secondary),
+                    ));
+                } else if self.network_lab.anomaly_reply.is_some() {
+                    loading_state(ui, "正在分析有界已存储网络事件证据…");
+                } else if let Some(page) = &self.network_lab.anomalies {
+                    ui.add(Label::new(
+                        body_small(network_anomaly_coverage_summary(page))
+                            .color(palette.text_secondary),
+                    ));
+                    if page.anomalies.is_empty() {
+                        ui.add(Label::new(
+                            body_small(
+                                "此窗口内没有已配置的网络规则越过阈值。这并不表示网络完全无误。",
+                            )
+                            .color(palette.text_secondary),
+                        ));
+                    }
+                    let mut findings = page.anomalies.clone();
+                    let temporal_evidence = self
+                        .metric_samples
+                        .iter()
+                        .filter_map(|stored| {
+                            let sample = &stored.sample;
+                            let relevant = matches!(
+                                sample.metric_type,
+                                MetricType::SystemCpuUtilizationPercent
+                                    | MetricType::PhysicalMemoryUsedBytes
+                                    | MetricType::DiskReadBytesPerSecond
+                                    | MetricType::DiskWriteBytesPerSecond
+                            );
+                            (relevant
+                                && sample.metric_value.is_some()
+                                && sample.collection_status == CollectionStatus::Available)
+                                .then(|| TemporalEvidence {
+                                    label: format!(
+                                        "{} · {}",
+                                        metric_type_label(sample.metric_type),
+                                        sample.source
+                                    ),
+                                    start: sample.timestamp,
+                                    end: sample.timestamp,
+                                    source_evidence_ids: vec![stored.metric_id.max(0) as u64],
+                                })
+                        })
+                        .collect::<Vec<_>>();
+                    attach_temporal_evidence(&mut findings, &temporal_evidence);
+                    egui::ScrollArea::vertical()
+                        .id_salt("network_anomaly_rows")
+                        .max_height(420.0)
+                        .show(ui, |ui| {
+                            for finding in &findings {
+                                let _ = panel(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add(Label::new(
+                                            display_text(network_anomaly_label(finding.kind), 14.0)
+                                                .strong()
+                                                .color(palette.text),
+                                        ));
+                                        let tone = match finding.confidence {
+                                            NetworkConfidence::Direct
+                                            | NetworkConfidence::Strong => Tone::Signal,
+                                            NetworkConfidence::Temporal
+                                            | NetworkConfidence::Inferred => Tone::Warning,
+                                        };
+                                        let _ = badge(
+                                            ui,
+                                            format!(
+                                                "置信度 {}",
+                                                network_confidence_text(finding.confidence)
+                                            ),
+                                            tone,
+                                        );
+                                        ui.add(Label::new(
+                                            mono(format!(
+                                                "{} – {}",
+                                                format_time(finding.start),
+                                                format_time(finding.end)
+                                            ))
+                                            .color(palette.text_muted),
+                                        ));
+                                    });
+                                    ui.add(Label::new(
+                                        mono(format!(
+                                            "规则 {} · 观测 {} / 阈值 {}",
+                                            finding.rule_id,
+                                            format_network_anomaly_value(
+                                                finding.kind,
+                                                finding.observed_value,
+                                            ),
+                                            format_network_anomaly_value(
+                                                finding.kind,
+                                                finding.threshold,
+                                            ),
+                                        ))
+                                        .color(palette.text_secondary),
+                                    ));
+                                    ui.add(
+                                        Label::new(
+                                            body_small(&finding.evidence_description)
+                                                .color(palette.text_secondary),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.add(
+                                        Label::new(
+                                            mono(format!(
+                                                "事件证据 ID {:?}",
+                                                finding.evidence_event_ids
+                                            ))
+                                            .color(palette.text_muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.add(
+                                        Label::new(
+                                            mono(format!("连接 ID {:?}", finding.connection_ids))
+                                                .color(palette.text_muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.add(
+                                        Label::new(
+                                            body_small(format!(
+                                                "涉及进程归属 {:?}",
+                                                finding
+                                                    .process_attributions
+                                                    .iter()
+                                                    .map(format_network_process_attribution)
+                                                    .collect::<Vec<_>>()
+                                            ))
+                                            .color(palette.text_secondary),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.add(
+                                        Label::new(
+                                            body_small(&finding.interpretation_limit)
+                                                .color(palette.text_muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                    for association in &finding.temporal_associations {
+                                        ui.add(
+                                            Label::new(
+                                                body_small(format!(
+                                                    "时间重叠 · {} · 指标 ID {:?}。{}",
+                                                    association.label,
+                                                    association.source_evidence_ids,
+                                                    association.explanation
+                                                ))
+                                                .color(palette.text_secondary),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                });
+                                ui.add_space(6.0);
+                            }
+                        });
+                } else {
+                    ui.add(Label::new(
+                        body_small(
+                            "在所选追踪会话存在已存储的 TCP/IP ETW 事件之前，无法使用规则分析。",
+                        )
+                        .color(palette.text_secondary),
+                    ));
+                }
+
+                ui.add_space(10.0);
+                ui.add(Label::new(
+                    heading("已存储网络事件时间线").color(palette.text),
+                ));
+                ui.add_space(6.0);
+                if self.network_lab.event_reply.is_some() {
+                    loading_state(ui, "正在加载事件窗口…");
+                }
+                if self.network_lab.events.is_empty() {
+                    ui.add(Label::new(
+                        body_small(if self.network_lab.query_loaded {
+                            "此时间窗口未记录到规范化网络 ETW 事件。"
+                        } else {
+                            "正在等待规范化网络事件…"
+                        })
+                        .color(palette.text_secondary),
+                    ));
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("network_event_timeline")
+                        .max_height(380.0)
+                        .show_rows(ui, 74.0, self.network_lab.events.len(), |ui, rows| {
+                            for index in rows {
+                                let stored = &self.network_lab.events[index];
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add(Label::new(
+                                        mono(format_time(stored.event.timestamp))
+                                            .color(palette.text_muted),
+                                    ));
+                                    let _ = badge(
+                                        ui,
+                                        network_event_kind_label(stored.event.kind),
+                                        Tone::Neutral,
+                                    );
+                                    ui.add(Label::new(
+                                        mono(format!(
+                                            "event:{} · {} · 提供程序事件 {} v{}",
+                                            stored.network_event_id,
+                                            stored.event.provider.name,
+                                            stored.event.provider_event_id,
+                                            stored.event.provider_event_version
+                                        ))
+                                        .color(palette.text_secondary),
+                                    ));
+                                    ui.add(Label::new(
+                                        mono(format!(
+                                            "PID {}",
+                                            stored.event.process_id.map_or_else(
+                                                || "未知".to_owned(),
+                                                |pid| pid.to_string()
+                                            )
+                                        ))
+                                        .color(palette.text_secondary),
+                                    ));
+                                });
+                                ui.add(
+                                    Label::new(
+                                        mono(format!(
+                                            "{} · {} · {} · 连接源键 {:?} · 状态 {:?} · 超时 {:?} · 结果 {:?} · 字节 {:?} · 报告重传次数 {:?}",
+                                            stored.event.protocol.map_or_else(
+                                                || "协议未知".to_owned(),
+                                                |protocol| format!("{protocol:?}")
+                                            ),
+                                            format_network_process_attribution(
+                                                &stored.process_attribution
+                                            ),
+                                            stored.event.tuple.as_ref().map_or_else(
+                                                || "元组不可用".to_owned(),
+                                                format_network_tuple
+                                            ),
+                                            stored.event.connection_source_key,
+                                            stored.event.connection_state,
+                                            stored.event.timeout_kind,
+                                            stored.event.status,
+                                            stored.event.bytes,
+                                            stored.event.reported_retransmission_count
+                                        ))
+                                        .color(palette.text_muted),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        });
+                    if self.network_lab.events_has_more {
+                        ui.add_space(6.0);
+                        if secondary_button_icon(ui, IconKind::Clock, "加载更早网络事件").clicked()
+                        {
+                            self.request_network_lab_data(true);
+                        }
+                    }
+                }
+            },
+        );
+
+        collapsible(
+            ui,
+            "network_metric_evidence",
+            "指标证据与采集状态",
+            false,
+            |ui| {
+                ui.add(
+                    Label::new(
+                        body_small("指标样本与 TCP/IP ETW 记录作为独立数据源查询和显示。接口计数器从不归属到进程。不会采集数据包载荷。")
+                            .color(palette.text_secondary),
+                    )
+                    .wrap(),
+                );
+                let network_samples = self
+                    .metric_samples
+                    .iter()
+                    .filter(|stored| is_network_metric(stored.sample.metric_type))
+                    .collect::<Vec<_>>();
+                if network_samples.is_empty() {
+                    ui.add(Label::new(
+                        body_small(if self.metric_query_loaded {
+                            "所选运行与时间窗口内没有网络指标样本。"
+                        } else {
+                            "尚未加载网络指标样本。"
+                        })
+                        .color(palette.text_secondary),
+                    ));
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("network_metric_evidence_rows")
+                        .max_height(240.0)
+                        .show_rows(ui, 110.0, network_samples.len(), |ui, rows| {
+                            for index in rows {
+                                let stored = network_samples[index];
+                                let sample = &stored.sample;
+                                let _ = panel(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add(Label::new(
+                                            mono(format!("metric:{}", stored.metric_id))
+                                                .color(palette.text_muted),
+                                        ));
+                                        ui.add(Label::new(
+                                            mono(format_time(sample.timestamp))
+                                                .color(palette.text_muted),
+                                        ));
+                                        ui.add(Label::new(
+                                            body_small(metric_type_label(sample.metric_type))
+                                                .color(palette.text),
+                                        ));
+                                        ui.add(Label::new(mono(format_metric_value(
+                                            sample.metric_value,
+                                            &sample.unit,
+                                        ))));
+                                        let _ = badge(
+                                            ui,
+                                            status_text(sample.collection_status),
+                                            collection_tone(sample.collection_status),
+                                        );
+                                    });
+                                    ui.add(
+                                        Label::new(
+                                            mono(format!(
+                                                "{} · {} · 作用域 {} · 进程 {}",
+                                                sample.source,
+                                                sample.unit,
+                                                sample.scope.as_deref().unwrap_or("系统/接口聚合"),
+                                                sample.process_instance_id.map_or_else(
+                                                    || "未知/不适用".to_owned(),
+                                                    |identity| format!(
+                                                        "PID {} @ {}",
+                                                        identity.process_id,
+                                                        identity.creation_time_100ns
+                                                    )
+                                                )
+                                            ))
+                                            .color(palette.text_muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                    if let Some(error) = &sample.error_message {
+                                        error_line(ui, error);
+                                    }
+                                });
+                            }
+                        });
+                }
+            },
+        );
     }
 
     fn selected_monitor_run(&self) -> Option<&StoredMonitorRun> {
@@ -5616,65 +7336,94 @@ impl TraceLensApp {
     }
 
     fn render_performance_lab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("性能实验室");
-        ui.label("分析所选监控录制中真实的 Windows 采样指标。");
-        ui.small("此页面仅汇总当前从 SQLite 加载的有界样本窗口。它不代表完整的高分辨率追踪。");
+        let palette = Palette::for_ui(ui);
+        page_header(
+            ui,
+            "性能实验室",
+            "分析所选监控录制中真实的 Windows 采样指标。",
+            |_ui| {},
+        );
+        ui.add(
+            Label::new(
+                body_small(
+                    "此页面仅汇总当前从 SQLite 加载的有界样本窗口。它不代表完整的高分辨率追踪。",
+                )
+                .color(palette.text_secondary),
+            )
+            .wrap(),
+        );
+        ui.add_space(10.0);
 
         let mut selection_changed = false;
-        ui.horizontal_wrapped(|ui| {
-            ui.label("监控录制");
-            let selected_text = self.selected_monitor_run().map_or_else(
-                || "暂无监控录制".to_owned(),
-                |run| format!("{} · {}", run.name, monitor_state_text(run.state)),
-            );
-            egui::ComboBox::from_id_salt("performance_run_selector")
-                .selected_text(selected_text)
-                .show_ui(ui, |ui| {
-                    for run in &self.monitor_runs {
-                        selection_changed |= ui
-                            .selectable_value(
-                                &mut self.selected_monitor_run_id,
-                                Some(run.run_id),
-                                format!("{} · {}", run.name, monitor_state_text(run.state)),
-                            )
-                            .changed();
+        let _ = Card::new()
+            .padding(egui::Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(Label::new(
+                        body_small("监控录制").color(palette.text_secondary),
+                    ));
+                    let selected_text = self.selected_monitor_run().map_or_else(
+                        || "暂无监控录制".to_owned(),
+                        |run| format!("{} · {}", run.name, monitor_state_text(run.state)),
+                    );
+                    egui::ComboBox::from_id_salt("performance_run_selector")
+                        .selected_text(selected_text)
+                        .show_ui(ui, |ui| {
+                            for run in &self.monitor_runs {
+                                selection_changed |= ui
+                                    .selectable_value(
+                                        &mut self.selected_monitor_run_id,
+                                        Some(run.run_id),
+                                        format!("{} · {}", run.name, monitor_state_text(run.state)),
+                                    )
+                                    .changed();
+                            }
+                        });
+                    ui.add(Label::new(
+                        body_small("时间窗口").color(palette.text_secondary),
+                    ));
+                    egui::ComboBox::from_id_salt("performance_time_window")
+                        .selected_text(
+                            TimeWindow::ALL
+                                .iter()
+                                .find(|(window, _)| *window == self.metric_time_window)
+                                .map_or("最近 15 分钟", |(_, label)| *label),
+                        )
+                        .show_ui(ui, |ui| {
+                            for (window, label) in TimeWindow::ALL {
+                                selection_changed |= ui
+                                    .selectable_value(&mut self.metric_time_window, window, label)
+                                    .changed();
+                            }
+                        });
+                    ui.add(Label::new(
+                        body_small("进程 PID").color(palette.text_secondary),
+                    ));
+                    selection_changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.metric_process_filter)
+                                .hint_text("所有进程")
+                                .desired_width(110.0),
+                        )
+                        .changed();
+                    if secondary_button_icon(ui, IconKind::Refresh, "刷新").clicked() {
+                        self.metric_samples_reply = None;
+                        self.process_metric_samples_reply = None;
+                        self.performance_analysis_cancelled = None;
+                        self.request_monitor_runs();
+                        self.request_metric_samples();
+                        self.last_metric_refresh = Instant::now();
+                    }
+                    if self.metric_samples_reply.is_some()
+                        || self.process_metric_samples_reply.is_some()
+                    {
+                        ui.add(Label::new(
+                            body_small("正在刷新…").color(palette.text_muted),
+                        ));
                     }
                 });
-            ui.label("时间窗口");
-            egui::ComboBox::from_id_salt("performance_time_window")
-                .selected_text(
-                    TimeWindow::ALL
-                        .iter()
-                        .find(|(window, _)| *window == self.metric_time_window)
-                        .map_or("最近 15 分钟", |(_, label)| *label),
-                )
-                .show_ui(ui, |ui| {
-                    for (window, label) in TimeWindow::ALL {
-                        selection_changed |= ui
-                            .selectable_value(&mut self.metric_time_window, window, label)
-                            .changed();
-                    }
-                });
-            ui.label("进程 PID");
-            selection_changed |= ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.metric_process_filter)
-                        .hint_text("所有进程")
-                        .desired_width(110.0),
-                )
-                .changed();
-            if ui.button("刷新").clicked() {
-                self.metric_samples_reply = None;
-                self.process_metric_samples_reply = None;
-                self.performance_analysis_cancelled = None;
-                self.request_monitor_runs();
-                self.request_metric_samples();
-                self.last_metric_refresh = Instant::now();
-            }
-            if self.metric_samples_reply.is_some() || self.process_metric_samples_reply.is_some() {
-                ui.spinner();
-            }
-        });
+            });
 
         if selection_changed {
             self.metric_samples_reply = None;
@@ -5689,55 +7438,75 @@ impl TraceLensApp {
 
         let Some(run) = self.selected_monitor_run().cloned() else {
             if self.monitor_runs_reply.is_some() {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("正在加载监控录制…");
-                });
+                loading_state(ui, "正在加载监控录制…");
             } else {
-                ui.label("暂无监控录制。请开始一次真实的系统监控运行以采集性能样本。");
+                empty_state(
+                    ui,
+                    IconKind::PerformanceLab,
+                    "暂无监控录制",
+                    "请开始一次真实的系统监控运行以采集性能样本。",
+                );
             }
             return;
         };
 
+        ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            ui.small(format!(
-                "运行 {} · {}",
-                run.run_id,
-                monitor_state_text(run.state)
+            let _ = badge(
+                ui,
+                monitor_state_text(run.state),
+                monitor_state_tone(run.state),
+            );
+            ui.add(Label::new(
+                mono(format!("运行 {}", run.run_id)).color(palette.text_secondary),
             ));
-            ui.small(format!("开始于 {}", format_time(run.started_at)));
-            ui.small(format!(
-                "{} 个已存储样本 · {} 个丢弃",
-                run.sample_count, run.dropped_samples
+            ui.add(Label::new(
+                mono(format!("开始于 {}", format_time(run.started_at)))
+                    .color(palette.text_secondary),
             ));
-            ui.small(format!("所选窗口内 {} 个", self.metric_samples.len()));
+            ui.add(Label::new(
+                mono(format!(
+                    "{} 个已存储样本 · {} 个丢弃",
+                    run.sample_count, run.dropped_samples
+                ))
+                .color(palette.text_secondary),
+            ));
+            ui.add(Label::new(
+                mono(format!("所选窗口内 {} 个", self.metric_samples.len())).color(palette.text),
+            ));
         });
         if self.metric_samples.len() == METRIC_QUERY_LIMIT {
-            ui.colored_label(
-                egui::Color32::from_rgb(235, 166, 73),
+            ui.add_space(6.0);
+            warning_banner(
+                ui,
                 format!(
                     "查询已达到 {METRIC_QUERY_LIMIT} 个样本上限。在解读分布或趋势前请缩小时间窗口。"
                 ),
             );
         }
         if run.dropped_samples > 0 {
-            ui.colored_label(
-                egui::Color32::from_rgb(235, 166, 73),
+            ui.add_space(6.0);
+            warning_banner(
+                ui,
                 "此录制报告了丢弃样本。结果可能遗漏区间并被标记为不完整。",
             );
         }
         if let Some(error) = &run.last_error {
-            ui.colored_label(egui::Color32::LIGHT_RED, format!("采集错误 · {error}"));
+            ui.add_space(6.0);
+            error_banner(ui, format!("采集错误 · {error}"));
         }
 
-        ui.horizontal(|ui| {
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
             if self.performance_analysis_task.is_some() {
-                ui.spinner();
-                ui.label(format!(
-                    "正在后台分析最多 {} 个已存储样本…",
-                    METRIC_QUERY_LIMIT
+                ui.add(Label::new(
+                    body_small(format!(
+                        "正在后台分析最多 {} 个已存储样本…",
+                        METRIC_QUERY_LIMIT
+                    ))
+                    .color(palette.text_secondary),
                 ));
-                if ui.button("取消分析").clicked() {
+                if secondary_button_icon(ui, IconKind::Close, "取消分析").clicked() {
                     self.cancel_performance_analysis();
                 }
             } else if self
@@ -5748,43 +7517,55 @@ impl TraceLensApp {
                         .is_some_and(|key| key.same_inputs(cancelled))
                 })
             {
-                ui.label("分析已取消。刷新或更改输入窗口以重新开始。");
+                ui.add(Label::new(
+                    body_small("分析已取消。刷新或更改输入窗口以重新开始。")
+                        .color(palette.text_muted),
+                ));
             } else if self.metric_query_loaded {
-                ui.label("后台分析空闲。");
+                ui.add(Label::new(
+                    body_small("后台分析空闲。").color(palette.text_muted),
+                ));
             }
             if self.performance_export_reply.is_some() {
-                ui.spinner();
-                ui.label("正在写入本地 JSON 导出…");
+                ui.add(Label::new(
+                    body_small("正在写入本地 JSON 导出…").color(palette.text_secondary),
+                ));
             }
         });
 
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            metric_card(
-                ui,
+        ui.add_space(12.0);
+        let system_cpu = self.metric_card_value(MetricType::SystemCpuUtilizationPercent);
+        let process_cpu = self.metric_card_value(MetricType::ProcessCpuUtilizationPercent);
+        let physical_memory = self.metric_card_value(MetricType::PhysicalMemoryUsedBytes);
+        let disk_read = self.metric_card_value(MetricType::DiskReadBytesPerSecond);
+        let disk_write = self.metric_card_value(MetricType::DiskWriteBytesPerSecond);
+        ui.columns(3, |columns| {
+            stat_tile(
+                &mut columns[0],
                 "系统 CPU",
-                &self.metric_card_value(MetricType::SystemCpuUtilizationPercent),
+                system_cpu,
+                "系统作用域最新样本",
+                Tone::Neutral,
             );
-            metric_card(
-                ui,
+            stat_tile(
+                &mut columns[1],
                 "进程 CPU",
-                &self.metric_card_value(MetricType::ProcessCpuUtilizationPercent),
+                process_cpu,
+                "进程作用域最新样本",
+                Tone::Neutral,
             );
-            metric_card(
-                ui,
+            stat_tile(
+                &mut columns[2],
                 "物理内存",
-                &self.metric_card_value(MetricType::PhysicalMemoryUsedBytes),
+                physical_memory,
+                "已用物理内存最新样本",
+                Tone::Neutral,
             );
-            metric_card(
-                ui,
-                "磁盘读取",
-                &self.metric_card_value(MetricType::DiskReadBytesPerSecond),
-            );
-            metric_card(
-                ui,
-                "磁盘写入",
-                &self.metric_card_value(MetricType::DiskWriteBytesPerSecond),
-            );
+        });
+        ui.add_space(12.0);
+        ui.horizontal_wrapped(|ui| {
+            metric_card(ui, "磁盘读取", &disk_read);
+            metric_card(ui, "磁盘写入", &disk_write);
         });
 
         let performance_result_is_current =
@@ -5795,12 +7576,16 @@ impl TraceLensApp {
                         .is_some_and(|key| key.same_inputs(analysis_key))
                 });
         if performance_result_is_current {
+            ui.add_space(8.0);
             if let Some((_, result)) = &self.performance_analysis {
                 render_performance_summaries(ui, result);
             }
             let export_enabled = self.performance_export_reply.is_none();
             if ui
-                .add_enabled(export_enabled, egui::Button::new("导出分析 JSON"))
+                .add_enabled_ui(export_enabled, |ui| {
+                    secondary_button_icon(ui, IconKind::Download, "导出分析 JSON")
+                })
+                .inner
                 .clicked()
             {
                 let result_for_export = self
@@ -5819,8 +7604,15 @@ impl TraceLensApp {
             &self.process_metric_samples
         };
         ui.add_space(10.0);
-        ui.collapsing("CPU 分析", |ui| {
-            ui.label("系统与进程 CPU 数值是采样计数器。当 Windows 源公开时，进程标识包含其创建时间。");
+        collapsible(ui, "performance_cpu_analysis", "CPU 分析", false, |ui| {
+            ui.add(
+                Label::new(
+                    body_small("系统与进程 CPU 数值是采样计数器。当 Windows 源公开时，进程标识包含其创建时间。")
+                        .color(palette.text_secondary),
+                )
+                .wrap(),
+            );
+            ui.add_space(6.0);
             ui.columns(2, |columns| {
                 render_metric_chart(
                     &mut columns[0],
@@ -5865,76 +7657,137 @@ impl TraceLensApp {
                     "MHz · 来源报告作用域",
                 );
             });
-            ui.label("线程 CPU 与调度器等待时间分析不可用，因为持久化指标模式没有线程标识或逐线程调度记录。");
-            ui.label("函数热点、调用路径与火焰图不可用。不会采集堆栈样本或 PDB 符号解析结果。");
+            ui.add(Label::new(
+                body_small("线程 CPU 与调度器等待时间分析不可用，因为持久化指标模式没有线程标识或逐线程调度记录。")
+                    .color(palette.text_muted),
+            ));
+            ui.add(Label::new(
+                body_small(
+                    "函数热点、调用路径与火焰图不可用。不会采集堆栈样本或 PDB 符号解析结果。",
+                )
+                .color(palette.text_muted),
+            ));
         });
 
-        ui.collapsing("磁盘性能", |ui| {
-            ui.label("吞吐量与操作速率样本保留 Windows 报告的 PDH 物理磁盘或逻辑卷作用域。");
+        collapsible(ui, "performance_disk", "磁盘性能", false, |ui| {
+            ui.add(Label::new(
+                body_small("吞吐量与操作速率样本保留 Windows 报告的 PDH 物理磁盘或逻辑卷作用域。")
+                    .color(palette.text_secondary),
+            ));
+            ui.add_space(6.0);
             ui.columns(2, |columns| {
                 render_metric_chart(
                     &mut columns[0],
                     "读写吞吐量",
                     &self.metric_samples,
-                    &[MetricType::DiskReadBytesPerSecond, MetricType::DiskWriteBytesPerSecond],
+                    &[
+                        MetricType::DiskReadBytesPerSecond,
+                        MetricType::DiskWriteBytesPerSecond,
+                    ],
                     "bytes/s",
                 );
                 render_metric_chart(
                     &mut columns[1],
                     "读写操作数",
                     &self.metric_samples,
-                    &[MetricType::DiskReadOperationsPerSecond, MetricType::DiskWriteOperationsPerSecond],
+                    &[
+                        MetricType::DiskReadOperationsPerSecond,
+                        MetricType::DiskWriteOperationsPerSecond,
+                    ],
                     "操作/秒",
                 );
             });
             ui.horizontal_wrapped(|ui| {
-                metric_card(ui, "读取响应样本", &self.metric_card_value(MetricType::DiskAverageReadResponseMilliseconds));
-                metric_card(ui, "写入响应样本", &self.metric_card_value(MetricType::DiskAverageWriteResponseMilliseconds));
-                metric_card(ui, "队列样本", &self.metric_card_value(MetricType::DiskQueueLength));
+                metric_card(
+                    ui,
+                    "读取响应样本",
+                    &self.metric_card_value(MetricType::DiskAverageReadResponseMilliseconds),
+                );
+                metric_card(
+                    ui,
+                    "写入响应样本",
+                    &self.metric_card_value(MetricType::DiskAverageWriteResponseMilliseconds),
+                );
+                metric_card(
+                    ui,
+                    "队列样本",
+                    &self.metric_card_value(MetricType::DiskQueueLength),
+                );
             });
-            ui.small("数据源提供采样的平均响应计数器。无法根据这些平均值计算单个磁盘请求的 P50/P95/P99。对采样平均值的任何百分位描述的是采样窗口，而非请求延迟。");
+            ui.add(
+                Label::new(
+                    body_small("数据源提供采样的平均响应计数器。无法根据这些平均值计算单个磁盘请求的 P50/P95/P99。对采样平均值的任何百分位描述的是采样窗口，而非请求延迟。")
+                        .color(palette.text_muted),
+                )
+                .wrap(),
+            );
             render_metric_chart(
                 ui,
                 "进程 I/O 吞吐量",
                 process_samples,
-                &[MetricType::ProcessIoReadBytesPerSecond, MetricType::ProcessIoWriteBytesPerSecond],
+                &[
+                    MetricType::ProcessIoReadBytesPerSecond,
+                    MetricType::ProcessIoWriteBytesPerSecond,
+                ],
                 "字节/秒 · 进程 I/O，非物理磁盘归属",
             );
         });
 
-        ui.collapsing("应用启动分析", |ui| {
-            ui.label("监控运行与 ETW 追踪会话相互独立。它不包含与进程创建事件的可靠关联，因此无法在此测量启动时长与启动到首次活动时间。");
-            ui.label("当前进程 ETW 模式没有首次活动里程碑或应用内部阶段标记。启动子阶段与重复启动对比不可用。");
-        });
+        collapsible(
+            ui,
+            "performance_startup_analysis",
+            "应用启动分析",
+            false,
+            |ui| {
+                ui.add(
+                    Label::new(
+                        body_small("监控运行与 ETW 追踪会话相互独立。它不包含与进程创建事件的可靠关联，因此无法在此测量启动时长与启动到首次活动时间。")
+                            .color(palette.text_muted),
+                    )
+                    .wrap(),
+                );
+                ui.add(
+                    Label::new(
+                        body_small("当前进程 ETW 模式没有首次活动里程碑或应用内部阶段标记。启动子阶段与重复启动对比不可用。")
+                            .color(palette.text_muted),
+                    )
+                    .wrap(),
+                );
+            },
+        );
 
-        ui.collapsing("GPU 性能", |ui| {
+        collapsible(ui, "performance_gpu", "GPU 性能", false, |ui| {
             let engine_values = latest_scoped_values(
                 &self.metric_samples,
                 MetricType::GpuEngineUtilizationPercent,
             );
             if engine_values.is_empty() {
-                ui.label(format!(
-                    "GPU 引擎使用率 · {}",
-                    self.metric_status_message(MetricType::GpuEngineUtilizationPercent)
+                ui.add(Label::new(
+                    body_small(format!(
+                        "GPU 引擎使用率 · {}",
+                        self.metric_status_message(MetricType::GpuEngineUtilizationPercent)
+                    ))
+                    .color(palette.text_secondary),
                 ));
             } else {
                 egui::ScrollArea::vertical()
                     .id_salt("performance_gpu_engine_rows")
                     .max_height(145.0)
-                    .show_rows(ui, 25.0, engine_values.len(), |ui, rows| {
+                    .show_rows(ui, 28.0, engine_values.len(), |ui, rows| {
                         for index in rows {
                             let (scope, value, status) = &engine_values[index];
                             ui.horizontal(|ui| {
-                                ui.label(scope);
-                                ui.label(value.map_or_else(
+                                ui.add(Label::new(mono(scope).color(palette.text)).truncate());
+                                ui.add(Label::new(mono(value.map_or_else(
                                     || "—".to_owned(),
                                     |value| format!("{value:.1}%"),
-                                ));
-                                ui.small(*status);
+                                ))));
+                                ui.add(Label::new(body_small(*status).color(palette.text_muted)));
                             });
                         }
                     });
             }
+            ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 metric_card(
                     ui,
@@ -5947,11 +7800,24 @@ impl TraceLensApp {
                     &self.metric_card_scoped_value(MetricType::GpuSharedMemoryBytes, "adapter"),
                 );
             });
-            ui.small("仅当 Windows PDH/驱动源公开时，才显示 GPU 引擎与适配器内存数值。不会通过累加引擎计数器推断设备整体利用率。");
+            ui.add(
+                Label::new(
+                    body_small("仅当 Windows PDH/驱动源公开时，才显示 GPU 引擎与适配器内存数值。不会通过累加引擎计数器推断设备整体利用率。")
+                        .color(palette.text_muted),
+                )
+                .wrap(),
+            );
         });
 
-        ui.collapsing("内存分析", |ui| {
-            ui.label("工作集是驻留物理内存。私有字节表示进程私有已提交内存。两者都不能与系统提交大小互换。");
+        collapsible(ui, "performance_memory", "内存分析", false, |ui| {
+            ui.add(
+                Label::new(
+                    body_small("工作集是驻留物理内存。私有字节表示进程私有已提交内存。两者都不能与系统提交大小互换。")
+                        .color(palette.text_secondary),
+                )
+                .wrap(),
+            );
+            ui.add_space(6.0);
             ui.columns(2, |columns| {
                 render_metric_chart(
                     &mut columns[0],
@@ -5982,10 +7848,16 @@ impl TraceLensApp {
                     "字节 · 私有已提交内存",
                 );
             });
-            ui.label("设置 PID 筛选时，进程内存图表使用所选 PID 筛选。未设置 PID 筛选时，视图限于已加载的查询窗口，可能包含多个进程实例。");
+            ui.add(
+                Label::new(
+                    body_small("设置 PID 筛选时，进程内存图表使用所选 PID 筛选。未设置 PID 筛选时，视图限于已加载的查询窗口，可能包含多个进程实例。")
+                        .color(palette.text_muted),
+                )
+                .wrap(),
+            );
         });
 
-        ui.collapsing("录制对比", |ui| {
+        collapsible(ui, "performance_comparison", "录制对比", false, |ui| {
             let comparison_runs = self
                 .monitor_runs
                 .iter()
@@ -5994,13 +7866,18 @@ impl TraceLensApp {
                 .collect::<Vec<_>>();
             if comparison_runs.is_empty() {
                 self.comparison_baseline_run_id = None;
-                ui.label("对比需要第二个真实的监控录制。");
+                ui.add(Label::new(
+                    body_small("对比需要第二个真实的监控录制。").color(palette.text_secondary),
+                ));
                 return;
             }
             if !self.comparison_baseline_run_id.is_some_and(|run_id| {
-                comparison_runs.iter().any(|candidate| candidate.run_id == run_id)
+                comparison_runs
+                    .iter()
+                    .any(|candidate| candidate.run_id == run_id)
             }) {
-                self.comparison_baseline_run_id = comparison_runs.first().map(|candidate| candidate.run_id);
+                self.comparison_baseline_run_id =
+                    comparison_runs.first().map(|candidate| candidate.run_id);
             }
             let selected_baseline = self.comparison_baseline_run_id;
             egui::ComboBox::from_id_salt("performance_comparison_baseline")
@@ -6015,7 +7892,11 @@ impl TraceLensApp {
                         ui.selectable_value(
                             &mut self.comparison_baseline_run_id,
                             Some(candidate.run_id),
-                            format!("{} · {}", candidate.name, monitor_state_text(candidate.state)),
+                            format!(
+                                "{} · {}",
+                                candidate.name,
+                                monitor_state_text(candidate.state)
+                            ),
                         );
                     }
                 });
@@ -6023,56 +7904,101 @@ impl TraceLensApp {
                 .iter()
                 .find(|candidate| Some(candidate.run_id) == self.comparison_baseline_run_id)
             else {
-                ui.label("选择基线录制以检查其可比性。");
+                ui.add(Label::new(
+                    body_small("选择基线录制以检查其可比性。").color(palette.text_secondary),
+                ));
                 return;
             };
-            ui.small(format!(
-                "基线运行 {} · {} 个样本 · {} 个丢弃。当前运行 {} · {} 个样本 · {} 个丢弃。",
-                baseline.run_id,
-                baseline.sample_count,
-                baseline.dropped_samples,
-                run.run_id,
-                run.sample_count,
-                run.dropped_samples,
+            ui.add(Label::new(
+                mono(format!(
+                    "基线运行 {} · {} 个样本 · {} 个丢弃。当前运行 {} · {} 个样本 · {} 个丢弃。",
+                    baseline.run_id,
+                    baseline.sample_count,
+                    baseline.dropped_samples,
+                    run.run_id,
+                    run.sample_count,
+                    run.dropped_samples,
+                ))
+                .color(palette.text_secondary),
             ));
             let assessment = performance::assess_recording_comparability(
                 &recording_metadata(baseline),
                 &recording_metadata(&run),
             );
             if assessment.comparable {
-                ui.colored_label(
-                    egui::Color32::LIGHT_GREEN,
-                    "这些录制满足可用的可比性检查。",
-                );
-                ui.label("对齐后的指标差值仍暂不提供，因为持久化指标样本未记录稳定的对齐原点或逐指标采样节奏。");
+                success_banner(ui, "这些录制满足可用的可比性检查。");
+                ui.add(Label::new(
+                    body_small("对齐后的指标差值仍暂不提供，因为持久化指标样本未记录稳定的对齐原点或逐指标采样节奏。")
+                        .color(palette.text_secondary),
+                ));
             } else {
-                ui.colored_label(
-                    egui::Color32::from_rgb(235, 166, 73),
-                    "不可比 · 数值差值与回归分数暂不提供。",
-                );
+                warning_banner(ui, "不可比 · 数值差值与回归分数暂不提供。");
                 for issue in &assessment.issues {
-                    ui.small(comparison_issue_text(issue));
+                    ui.add(Label::new(
+                        body_small(comparison_issue_text(issue)).color(palette.text_secondary),
+                    ));
                 }
             }
-            ui.label("SQLite 已知：录制 ID、开始/结束状态、样本数和丢弃的指标样本数。未知：主机标识/型号、Windows 内部版本、处理器数量、采样节奏、对齐窗口、进程可执行文件版本、ETW 事件丢失和缺失样本区间计数。");
-            ui.small("不会仅凭时间戳推断对比。仅当所有必需的环境、节奏、对齐、进程版本和完整性元数据均可用时，才会对比运行。");
+            ui.add(
+                Label::new(
+                    body_small("SQLite 已知：录制 ID、开始/结束状态、样本数和丢弃的指标样本数。未知：主机标识/型号、Windows 内部版本、处理器数量、采样节奏、对齐窗口、进程可执行文件版本、ETW 事件丢失和缺失样本区间计数。")
+                        .color(palette.text_secondary),
+                )
+                .wrap(),
+            );
+            ui.add(
+                Label::new(
+                    body_small("不会仅凭时间戳推断对比。仅当所有必需的环境、节奏、对齐、进程版本和完整性元数据均可用时，才会对比运行。")
+                        .color(palette.text_muted),
+                )
+                .wrap(),
+            );
         });
 
-        ui.collapsing("证据与数据源", |ui| {
-            ui.label("每个可见点都来自带有 SQLite 指标 ID 的已持久化指标样本。样本详情仍可在系统监控中查看。");
-            if self.metric_samples.is_empty() {
-                ui.label(if self.metric_query_loaded {
-                    "此录制窗口内没有指标观测。"
+        collapsible(
+            ui,
+            "performance_evidence",
+            "证据与数据源",
+            false,
+            |ui| {
+                ui.add(
+                Label::new(
+                    body_small("每个可见点都来自带有 SQLite 指标 ID 的已持久化指标样本。样本详情仍可在系统监控中查看。")
+                        .color(palette.text_secondary),
+                )
+                .wrap(),
+            );
+                if self.metric_samples.is_empty() {
+                    ui.add(Label::new(
+                        body_small(if self.metric_query_loaded {
+                            "此录制窗口内没有指标观测。"
+                        } else {
+                            "正在等待存储线程加载所选时间窗口…"
+                        })
+                        .color(palette.text_secondary),
+                    ));
                 } else {
-                    "正在等待存储线程加载所选时间窗口…"
-                });
-            } else {
-                ui.small(format!("已从运行 {} 加载 {} 行有界数据 · 最新优先查询已反转为按时间顺序显示 · 窗口 {:?}", self.metric_samples.len(), run.run_id, self.metric_time_window));
-            }
-            if ui.button("在系统监控中打开样本详情").clicked() {
-                self.set_page(Page::SystemMonitor);
-            }
-        });
+                    ui.add(
+                    Label::new(
+                        mono(format!(
+                            "已从运行 {} 加载 {} 行有界数据 · 最新优先查询已反转为按时间顺序显示 · 窗口 {:?}",
+                            run.run_id,
+                            self.metric_samples.len(),
+                            self.metric_time_window
+                        ))
+                        .color(palette.text_muted),
+                    )
+                    .wrap(),
+                );
+                }
+                ui.add_space(6.0);
+                if secondary_button_icon(ui, IconKind::SystemMonitor, "在系统监控中打开样本详情")
+                    .clicked()
+                {
+                    self.set_page(Page::SystemMonitor);
+                }
+            },
+        );
     }
 
     fn metric_card_value(&self, metric_type: MetricType) -> String {
@@ -6145,12 +8071,19 @@ impl TraceLensApp {
     }
 
     fn render_file_system(&mut self, ui: &mut egui::Ui) {
-        ui.heading("文件系统");
-        ui.label("已持久化的实时 ETW 文件对象观测与历史 NTFS USN 变更记录。");
-        ui.colored_label(
-            egui::Color32::from_rgb(216, 174, 83),
+        let palette = Palette::for_ui(ui);
+        page_header(
+            ui,
+            "文件系统",
+            "已持久化的实时 ETW 文件对象观测与历史 NTFS USN 变更记录。",
+            |_ui| {},
+        );
+        ui.add_space(4.0);
+        warning_banner(
+            ui,
             "USN 日志记录是变更历史，而非完整的文件操作审计。它们不保证覆盖每次读写，也不标识责任进程。",
         );
+        ui.add_space(10.0);
 
         let previous_session = self.file_activity_session_id;
         let previous_window = self.file_activity_time_window;
@@ -6158,87 +8091,123 @@ impl TraceLensApp {
         let previous_search = self.file_activity_search.clone();
         let previous_kind = self.file_activity_type_filter.clone();
         let mut refresh = false;
-        ui.horizontal_wrapped(|ui| {
-            ui.label("会话");
-            let selected_name = self
-                .file_activity_session_id
-                .and_then(|id| {
-                    self.sessions
-                        .iter()
-                        .find(|session| session.session_id == id)
-                })
-                .map(|session| session.name.clone())
-                .unwrap_or_else(|| "所有会话".to_owned());
-            egui::ComboBox::from_id_salt("file_activity_session")
-                .selected_text(selected_name)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.file_activity_session_id, None, "所有会话");
-                    for session in &self.sessions {
-                        ui.selectable_value(
-                            &mut self.file_activity_session_id,
-                            Some(session.session_id),
-                            format!("{} · {}", session.name, state_text(session.state)),
-                        );
+        let _ = Card::new()
+            .padding(egui::Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(Label::new(body_small("会话").color(palette.text_secondary)));
+                    let selected_name = self
+                        .file_activity_session_id
+                        .and_then(|id| {
+                            self.sessions
+                                .iter()
+                                .find(|session| session.session_id == id)
+                        })
+                        .map(session_display_name)
+                        .unwrap_or_else(|| "所有会话".to_owned());
+                    egui::ComboBox::from_id_salt("file_activity_session")
+                        .selected_text(selected_name)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.file_activity_session_id,
+                                None,
+                                "所有会话",
+                            );
+                            for session in &self.sessions {
+                                ui.selectable_value(
+                                    &mut self.file_activity_session_id,
+                                    Some(session.session_id),
+                                    format!(
+                                        "{} · {}",
+                                        session_display_name(session),
+                                        state_text(session.state)
+                                    ),
+                                );
+                            }
+                        });
+                    ui.add(Label::new(
+                        body_small("时间范围").color(palette.text_secondary),
+                    ));
+                    egui::ComboBox::from_id_salt("file_activity_time_window")
+                        .selected_text(
+                            TimeWindow::ALL
+                                .iter()
+                                .find(|(window, _)| *window == self.file_activity_time_window)
+                                .map_or("最近 24 小时", |(_, label)| *label),
+                        )
+                        .show_ui(ui, |ui| {
+                            for (window, label) in TimeWindow::ALL {
+                                ui.selectable_value(
+                                    &mut self.file_activity_time_window,
+                                    window,
+                                    label,
+                                );
+                            }
+                        });
+                    ui.add(Label::new(body_small("PID").color(palette.text_secondary)));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.file_activity_process_filter)
+                            .desired_width(75.0)
+                            .hint_text("全部"),
+                    );
+                    ui.add(Label::new(
+                        body_small("路径、名称或文件类型").color(palette.text_secondary),
+                    ));
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(190.0, 34.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            let _ = search_input(
+                                ui,
+                                "file_activity_search",
+                                &mut self.file_activity_search,
+                                "文本或 .ext",
+                            );
+                        },
+                    );
+                    ui.add(Label::new(body_small("操作").color(palette.text_secondary)));
+                    egui::ComboBox::from_id_salt("file_activity_operation")
+                        .selected_text(file_activity_operation_label(
+                            &self.file_activity_type_filter,
+                        ))
+                        .show_ui(ui, |ui| {
+                            for kind in [
+                                "All",
+                                "Created",
+                                "Deleted",
+                                "Read",
+                                "Written",
+                                "Renamed",
+                                "Moved",
+                                "AttributesChanged",
+                                "MultipleChangeReasons",
+                            ] {
+                                ui.selectable_value(
+                                    &mut self.file_activity_type_filter,
+                                    if kind == "All" {
+                                        String::new()
+                                    } else {
+                                        kind.to_owned()
+                                    },
+                                    file_activity_operation_label(if kind == "All" {
+                                        ""
+                                    } else {
+                                        kind
+                                    }),
+                                );
+                            }
+                        });
+                    if secondary_button_icon(ui, IconKind::Refresh, "刷新").clicked() {
+                        refresh = true;
+                    }
+                    if self.file_activity_reply.is_some() {
+                        ui.add(Label::new(
+                            body_small("正在加载…").color(palette.text_muted),
+                        ));
                     }
                 });
-            ui.label("时间范围");
-            egui::ComboBox::from_id_salt("file_activity_time_window")
-                .selected_text(
-                    TimeWindow::ALL
-                        .iter()
-                        .find(|(window, _)| *window == self.file_activity_time_window)
-                        .map_or("最近 24 小时", |(_, label)| *label),
-                )
-                .show_ui(ui, |ui| {
-                    for (window, label) in TimeWindow::ALL {
-                        ui.selectable_value(&mut self.file_activity_time_window, window, label);
-                    }
-                });
-            ui.label("PID");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.file_activity_process_filter)
-                    .desired_width(75.0)
-                    .hint_text("全部"),
-            );
-            ui.label("路径、名称或文件类型");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.file_activity_search)
-                    .desired_width(165.0)
-                    .hint_text("文本或 .ext"),
-            );
-            ui.label("操作");
-            egui::ComboBox::from_id_salt("file_activity_operation")
-                .selected_text(file_activity_operation_label(
-                    &self.file_activity_type_filter,
-                ))
-                .show_ui(ui, |ui| {
-                    for kind in [
-                        "All",
-                        "Created",
-                        "Deleted",
-                        "Read",
-                        "Written",
-                        "Renamed",
-                        "Moved",
-                        "AttributesChanged",
-                        "MultipleChangeReasons",
-                    ] {
-                        ui.selectable_value(
-                            &mut self.file_activity_type_filter,
-                            if kind == "All" {
-                                String::new()
-                            } else {
-                                kind.to_owned()
-                            },
-                            file_activity_operation_label(if kind == "All" { "" } else { kind }),
-                        );
-                    }
-                });
-            refresh = ui.button("刷新").clicked();
-            if self.file_activity_reply.is_some() {
-                ui.spinner();
-            }
-        });
+            });
         if previous_session != self.file_activity_session_id
             || previous_window != self.file_activity_time_window
             || previous_kind != self.file_activity_type_filter
@@ -6251,15 +8220,28 @@ impl TraceLensApp {
             self.schedule_file_activity_filter_refresh();
         }
         if self.file_activity_session_id.is_none() && self.sessions.is_empty() {
-            ui.label("没有已持久化的会话。此页面不会合成文件活动。");
+            ui.add_space(6.0);
+            ui.add(Label::new(
+                body_small("没有已持久化的会话。此页面不会合成文件活动。")
+                    .color(palette.text_secondary),
+            ));
         }
 
-        ui.add_space(8.0);
-        ui.group(|ui| {
-            ui.label(egui::RichText::new("NTFS USN 日志").strong());
-            ui.label("每次点击从现有日志读取一个有界批次并持久化其恢复游标。TraceLens 不会创建、删除、重置或重建系统日志。");
-            ui.horizontal(|ui| {
-                ui.label("卷根目录");
+        ui.add_space(12.0);
+        let _ = Card::new().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.add(Label::new(heading("NTFS USN 日志").color(palette.text)));
+            ui.add_space(4.0);
+            ui.add(
+                Label::new(
+                    body_small("每次点击从现有日志读取一个有界批次并持久化其恢复游标。TraceLens 不会创建、删除、重置或重建系统日志。")
+                        .color(palette.text_secondary),
+                )
+                .wrap(),
+            );
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add(Label::new(body_small("卷根目录").color(palette.text_secondary)));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.usn_volume_root)
                         .desired_width(120.0)
@@ -6267,81 +8249,208 @@ impl TraceLensApp {
                 );
                 let syncing = self.usn_journal_sync_reply.is_some();
                 if ui
-                    .add_enabled(!syncing && self.has_service(), egui::Button::new("读取下一批日志"))
+                    .add_enabled_ui(!syncing && self.has_service(), |ui| {
+                        secondary_button_icon(ui, IconKind::Clock, "读取下一批日志")
+                    })
+                    .inner
                     .clicked()
                 {
                     self.sync_usn_journal();
                 }
                 if syncing {
-                    ui.spinner();
-                    ui.label("正在存储线程中读取日志…");
+                    ui.add(Label::new(
+                        body_small("正在存储线程中读取日志…").color(palette.text_muted),
+                    ));
                 }
-                if ui.button("刷新状态").clicked() {
+                if secondary_button_icon(ui, IconKind::Refresh, "刷新状态").clicked() {
                     self.usn_journal_states_reply = None;
                     self.request_usn_journal_states();
                 }
             });
+            ui.add_space(6.0);
             if self.usn_journal_states.is_empty() {
-                ui.small("尚无可用的已持久化日志游标。不支持的卷与访问错误会由同步操作报告。");
+                ui.add(Label::new(
+                    body_small("尚无可用的已持久化日志游标。不支持的卷与访问错误会由同步操作报告。")
+                        .color(palette.text_muted),
+                ));
             } else {
                 egui::ScrollArea::vertical()
                     .id_salt("usn_journal_states")
                     .max_height(150.0)
-                    .show_rows(ui, 44.0, self.usn_journal_states.len(), |ui, rows| {
+                    .show_rows(ui, 46.0, self.usn_journal_states.len(), |ui, rows| {
                         for state in &self.usn_journal_states[rows] {
                             ui.horizontal_wrapped(|ui| {
-                                ui.strong(format!("{} · {:?}", state.volume_root, state.continuity_status));
-                                ui.label(format!("日志 {} · USN {} / {}", state.journal_id, state.last_read_usn, state.next_usn));
-                                if let Some(message) = &state.gap_message {
-                                    ui.colored_label(egui::Color32::LIGHT_RED, message);
-                                }
+                                ui.add(Label::new(
+                                    display_text(
+                                        format!(
+                                            "{} · {:?}",
+                                            state.volume_root, state.continuity_status
+                                        ),
+                                        13.5,
+                                    )
+                                    .strong()
+                                    .color(palette.text),
+                                ));
+                                ui.add(Label::new(
+                                    mono(format!(
+                                        "日志 {} · USN {} / {}",
+                                        state.journal_id, state.last_read_usn, state.next_usn
+                                    ))
+                                    .color(palette.text_secondary),
+                                ));
                             });
+                            if let Some(message) = &state.gap_message {
+                                error_line(ui, message);
+                            }
                         }
                     });
             }
         });
 
-        ui.add_space(8.0);
+        ui.add_space(12.0);
         ui.columns(2, |columns| {
-            columns[0].group(|ui| {
-                ui.label(egui::RichText::new("最常观测的文件").strong());
-                if self.file_activity_rank_reply.is_some() && self.file_activity_rankings.is_empty() {
-                    ui.spinner();
-                    ui.label("正在加载有界排行…");
+            let _ = Card::new().show(&mut columns[0], |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.add(Label::new(heading("最常观测的文件").color(palette.text)));
+                ui.add_space(6.0);
+                if self.file_activity_rank_reply.is_some() && self.file_activity_rankings.is_empty()
+                {
+                    loading_state(ui, "正在加载有界排行…");
                 } else if self.file_activity_rankings.is_empty() {
-                    ui.label("此窗口内没有符合条件的文件观测。");
+                    ui.add(Label::new(
+                        body_small("此窗口内没有符合条件的文件观测。")
+                            .color(palette.text_secondary),
+                    ));
                 } else {
                     egui::ScrollArea::vertical()
                         .id_salt("file_activity_rankings")
                         .max_height(250.0)
-                        .show_rows(ui, 42.0, self.file_activity_rankings.len(), |ui, rows| {
+                        .show_rows(ui, 44.0, self.file_activity_rankings.len(), |ui, rows| {
                             for rank in &self.file_activity_rankings[rows] {
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label(rank.path.as_deref().or(rank.file_name.as_deref()).unwrap_or("未知路径"));
-                                    ui.small(format!("{} 次观测 · {} 次读取 · {} 次写入 · {} 个 PID", rank.total_observations, rank.read_observations, rank.write_observations, rank.process_count));
+                                    ui.add(
+                                        Label::new(
+                                            mono(rank
+                                                .path
+                                                .as_deref()
+                                                .or(rank.file_name.as_deref())
+                                                .unwrap_or("未知路径"))
+                                            .color(palette.text),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.add(Label::new(
+                                        body_small(format!(
+                                            "{} 次观测 · {} 次读取 · {} 次写入 · {} 个 PID",
+                                            rank.total_observations,
+                                            rank.read_observations,
+                                            rank.write_observations,
+                                            rank.process_count
+                                        ))
+                                        .color(palette.text_secondary),
+                                    ));
                                 });
                             }
                         });
                 }
-                ui.small("排行统计已记录的观测次数，而非确认成功的 I/O 或内容字节。");
+                ui.add_space(6.0);
+                ui.add(Label::new(
+                    muted("排行统计已记录的观测次数，而非确认成功的 I/O 或内容字节。")
+                        .color(palette.text_muted),
+                ));
             });
-            columns[1].group(|ui| {
-                ui.label(egui::RichText::new("选中的观测").strong());
+            let _ = Card::new().show(&mut columns[1], |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.add(Label::new(heading("选中的观测").color(palette.text)));
+                ui.add_space(6.0);
                 if let Some(activity) = self.file_activity.iter().find(|activity| {
                     Some(activity.activity_id) == self.selected_file_activity_id
                 }) {
-                    ui.label(format!("观测 {} · {:?}", activity.activity_id, activity.event.source));
-                    ui.label(format!("操作 · {:?} · {:?} · 结果 {:?}", activity.event.operation, activity.event.semantic, activity.event.outcome));
+                    ui.horizontal_wrapped(|ui| {
+                        let _ = badge(
+                            ui,
+                            format!("{:?}", activity.event.operation),
+                            Tone::Neutral,
+                        );
+                        ui.add(Label::new(
+                            mono(format!(
+                                "观测 {} · {:?}",
+                                activity.activity_id, activity.event.source
+                            ))
+                            .color(palette.text_secondary),
+                        ));
+                    });
+                    kv_row(
+                        ui,
+                        "操作",
+                        format!(
+                            "{:?} · {:?} · 结果 {:?}",
+                            activity.event.operation,
+                            activity.event.semantic,
+                            activity.event.outcome
+                        ),
+                    );
                     if let Some(timestamp) = activity.event.timestamp {
-                        ui.label(format!("时间戳 · {}", format_time(timestamp)));
+                        kv_row(ui, "时间戳", format_time(timestamp));
                     }
-                    ui.label(format!("路径/名称 · {}", activity.event.path.as_deref().or(activity.file_name.as_deref()).unwrap_or("不可用")));
-                    ui.label(format!("稳定标识 · {}", activity.event.file_identity.as_ref().map_or_else(|| "不可用".to_owned(), |identity| format!("{identity:?}"))));
-                    ui.label(format!("进程 · PID {} · {:?}", activity.event.process_id.map_or_else(|| "未知".to_owned(), |pid| pid.to_string()), activity.process_association));
-                    ui.label(format!("会话 · {} · 大小字段 {}", activity.session_id.map_or_else(|| "无".to_owned(), |id| id.to_string()), activity.event.size_bytes.map_or_else(|| "不可用".to_owned(), |size| format!("{size} 字节"))));
+                    kv_row(
+                        ui,
+                        "路径/名称",
+                        activity
+                            .event
+                            .path
+                            .as_deref()
+                            .or(activity.file_name.as_deref())
+                            .unwrap_or("不可用")
+                            .to_owned(),
+                    );
+                    kv_row(
+                        ui,
+                        "稳定标识",
+                        activity.event.file_identity.as_ref().map_or_else(
+                            || "不可用".to_owned(),
+                            |identity| format!("{identity:?}"),
+                        ),
+                    );
+                    kv_row(
+                        ui,
+                        "进程",
+                        format!(
+                            "PID {} · {:?}",
+                            activity.event.process_id.map_or_else(
+                                || "未知".to_owned(),
+                                |pid| pid.to_string()
+                            ),
+                            activity.process_association
+                        ),
+                    );
+                    kv_row(
+                        ui,
+                        "会话",
+                        format!(
+                            "{} · 大小字段 {}",
+                            activity
+                                .session_id
+                                .map_or_else(|| "无".to_owned(), |id| id.to_string()),
+                            activity.event.size_bytes.map_or_else(
+                                || "不可用".to_owned(),
+                                |size| format!("{size} 字节")
+                            )
+                        ),
+                    );
                     if let Some(change) = &activity.event.usn_change {
-                        ui.label(format!("USN · {} · 日志 {} · 原因 0x{:08x} · 父文件 ID {:?}", change.usn, change.journal_id, change.reason_bits, change.parent_file_id.value));
-                        ui.label(format!("日志文件名 · {}", change.name_lossy()));
+                        kv_row(
+                            ui,
+                            "USN",
+                            format!(
+                                "{} · 日志 {} · 原因 0x{:08x} · 父文件 ID {:?}",
+                                change.usn,
+                                change.journal_id,
+                                change.reason_bits,
+                                change.parent_file_id.value
+                            ),
+                        );
+                        kv_row(ui, "日志文件名", change.name_lossy().to_owned());
                     }
                     if let Some(rename) = &activity.rename_pair {
                         let relationship = if rename.moved_between_directories {
@@ -6349,36 +8458,69 @@ impl TraceLensApp {
                         } else {
                             "在同一目录 ID 内重命名"
                         };
-                        ui.label(format!(
-                            "日志重命名对 · {} → {} · USN {} → {} · {}",
-                            rename.old_name.as_deref().unwrap_or("未知名称"),
-                            rename.new_name.as_deref().unwrap_or("未知名称"),
-                            rename.old_usn,
-                            rename.new_usn,
-                            relationship,
-                        ));
-                        ui.small("这将同一卷文件 ID 的相邻已记录重命名原因配对。名称是目录项，而非解析后的绝对路径。");
+                        kv_row(
+                            ui,
+                            "日志重命名对",
+                            format!(
+                                "{} → {} · USN {} → {} · {}",
+                                rename.old_name.as_deref().unwrap_or("未知名称"),
+                                rename.new_name.as_deref().unwrap_or("未知名称"),
+                                rename.old_usn,
+                                rename.new_usn,
+                                relationship,
+                            ),
+                        );
+                        ui.add(
+                            Label::new(
+                                muted("这将同一卷文件 ID 的相邻已记录重命名原因配对。名称是目录项，而非解析后的绝对路径。")
+                                    .color(palette.text_muted),
+                            )
+                            .wrap(),
+                        );
                     }
-                    ui.label("证据是已持久化的规范化观测与源元数据。不保留原始 ETW 二进制载荷。");
-                    egui::CollapsingHeader::new("已存储证据")
-                        .id_salt(("file_activity_evidence", activity.activity_id))
-                        .show(ui, |ui| {
-                            ui.add(egui::Label::new(&activity.raw_evidence).selectable(true));
-                        });
+                    ui.add(Label::new(
+                        body_small("证据是已持久化的规范化观测与源元数据。不保留原始 ETW 二进制载荷。")
+                            .color(palette.text_secondary),
+                    ));
+                    ui.add_space(4.0);
+                    collapsible(
+                        ui,
+                        ("file_activity_evidence", activity.activity_id),
+                        "已存储证据",
+                        false,
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    mono(activity.raw_evidence.clone()).color(palette.text),
+                                )
+                                .selectable(true)
+                                .wrap(),
+                            );
+                        },
+                    );
                 } else {
-                    ui.label("选择文件观测以查看其路径、标识、来源、证据与进程关联。");
+                    ui.add(Label::new(
+                        body_small("选择文件观测以查看其路径、标识、来源、证据与进程关联。")
+                            .color(palette.text_secondary),
+                    ));
                 }
             });
         });
 
+        ui.add_space(16.0);
+        ui.horizontal(|ui| {
+            ui.add(Label::new(heading("文件活动时间线").color(palette.text)));
+            ui.add(Label::new(
+                muted(format!(
+                    "本地保留 {} 条观测 · 每页 {} 条 · 显示缓存上限 {} 行。",
+                    self.file_activity.len(),
+                    FILE_ACTIVITY_PAGE_SIZE,
+                    MAX_RETAINED_FILE_ACTIVITY
+                ))
+                .color(palette.text_muted),
+            ));
+        });
         ui.add_space(8.0);
-        ui.heading("文件活动时间线");
-        ui.label(format!(
-            "本地保留 {} 条观测 · 每页 {} 条 · 显示缓存上限 {} 行。",
-            self.file_activity.len(),
-            FILE_ACTIVITY_PAGE_SIZE,
-            MAX_RETAINED_FILE_ACTIVITY
-        ));
         let visible = self
             .file_activity
             .iter()
@@ -6399,146 +8541,294 @@ impl TraceLensApp {
             })
             .collect::<Vec<_>>();
         if visible.is_empty() {
-            ui.label(if self.file_activity_debounce_until.is_some() {
-                "正在等待筛选条件生效…"
+            if self.file_activity_debounce_until.is_some() {
+                ui.add(Label::new(
+                    body_small("正在等待筛选条件生效…").color(palette.text_secondary),
+                ));
             } else if self.file_activity_reply.is_some() {
-                "正在加载文件活动…"
+                loading_state(ui, "正在加载文件活动…");
             } else {
-                "没有符合当前筛选条件的文件活动观测。"
-            });
+                empty_state(
+                    ui,
+                    IconKind::FileSystem,
+                    "没有符合条件的文件活动观测",
+                    "调整会话、时间窗口、PID、路径或操作筛选后重试。",
+                );
+            }
         } else {
-            egui::ScrollArea::vertical()
-                .id_salt("file_activity_timeline")
-                .max_height(390.0)
-                .show_rows(ui, 42.0, visible.len(), |ui, rows| {
-                    for activity in &visible[rows] {
-                        let time = activity
-                            .event
-                            .timestamp
-                            .map(format_time)
-                            .unwrap_or_else(|| "时间不可用".to_owned());
-                        let path = activity
-                            .event
-                            .path
-                            .as_deref()
-                            .or(activity.file_name.as_deref())
-                            .unwrap_or("未知路径");
-                        let pid = activity
-                            .event
-                            .process_id
-                            .map_or_else(|| "PID 未知".to_owned(), |pid| format!("PID {pid}"));
-                        let label = format!(
-                            "{time} · {:?} · {pid} · {path} · {:?}",
-                            activity.event.operation, activity.event.source
-                        );
-                        if ui
-                            .selectable_label(
-                                self.selected_file_activity_id == Some(activity.activity_id),
-                                label,
-                            )
-                            .clicked()
-                        {
-                            self.selected_file_activity_id = Some(activity.activity_id);
-                        }
-                    }
+            let _ = Card::new()
+                .padding(egui::Margin::symmetric(6, 8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    egui::ScrollArea::vertical()
+                        .id_salt("file_activity_timeline")
+                        .max_height(390.0)
+                        .show_rows(ui, 40.0, visible.len(), |ui, rows| {
+                            for activity in &visible[rows] {
+                                let selected =
+                                    self.selected_file_activity_id == Some(activity.activity_id);
+                                let (response, _) = row_surface(ui, selected, 34.0, |ui| {
+                                    let time = activity
+                                        .event
+                                        .timestamp
+                                        .map(format_time)
+                                        .unwrap_or_else(|| "时间不可用".to_owned());
+                                    let path = activity
+                                        .event
+                                        .path
+                                        .as_deref()
+                                        .or(activity.file_name.as_deref())
+                                        .unwrap_or("未知路径");
+                                    let pid = activity.event.process_id.map_or_else(
+                                        || "PID 未知".to_owned(),
+                                        |pid| format!("PID {pid}"),
+                                    );
+                                    ui.add(Label::new(mono(time).color(palette.text_muted)));
+                                    let _ = badge(
+                                        ui,
+                                        format!("{:?}", activity.event.operation),
+                                        Tone::Neutral,
+                                    );
+                                    ui.add(Label::new(mono(pid).color(palette.text_secondary)));
+                                    let path_width =
+                                        (ui.available_width() - 100.0).clamp(100.0, 380.0);
+                                    truncated_cell(ui, path_width, mono(path).color(palette.text));
+                                    ui.add(Label::new(
+                                        mono(format!("{:?}", activity.event.source))
+                                            .color(palette.text_muted),
+                                    ));
+                                });
+                                if response.clicked() {
+                                    self.selected_file_activity_id = Some(activity.activity_id);
+                                }
+                            }
+                        });
                 });
         }
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
             let at_capacity = self.file_activity.len() >= MAX_RETAINED_FILE_ACTIVITY;
+            let can_load =
+                self.file_activity_has_more && !at_capacity && self.file_activity_reply.is_none();
             if ui
-                .add_enabled(
-                    self.file_activity_has_more
-                        && !at_capacity
-                        && self.file_activity_reply.is_none(),
-                    egui::Button::new("加载更早观测"),
-                )
+                .add_enabled_ui(can_load, |ui| {
+                    secondary_button_icon(ui, IconKind::Clock, "加载更早观测")
+                })
+                .inner
                 .clicked()
             {
                 self.request_file_activity_page(true);
             }
             if at_capacity && self.file_activity_has_more {
-                ui.small(format!(
-                    "显示缓存已达 {MAX_RETAINED_FILE_ACTIVITY} 行上限；保留最新行与选中的观测。"
+                ui.add(Label::new(
+                    muted(format!(
+                        "显示缓存已达 {MAX_RETAINED_FILE_ACTIVITY} 行上限；保留最新行与选中的观测。"
+                    ))
+                    .color(palette.text_muted),
                 ));
             } else if self.file_activity_has_more {
-                ui.small("SQLite 中还有更多行。");
+                ui.add(Label::new(
+                    muted("SQLite 中还有更多行。").color(palette.text_muted),
+                ));
             }
         });
     }
 
     fn render_settings(&mut self, ui: &mut egui::Ui) {
-        ui.heading("设置");
-        ui.label("本地采集与显示设置。");
-        ui.add_space(12.0);
-        ui.group(|ui| {
-            ui.label(egui::RichText::new("外观").strong());
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.theme, ThemeMode::Dark, "深色");
-                ui.selectable_value(&mut self.theme, ThemeMode::Light, "浅色");
-            });
-            ui.label("强调色");
+        let palette = Palette::for_ui(ui);
+        page_header(ui, "设置", "本地采集与显示设置。", |_ui| {});
+
+        let _ = Card::new().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.add(Label::new(section_label("外观").color(palette.text_muted)));
+            ui.add_space(8.0);
+            ui.add(Label::new(body_small("主题").color(palette.text_secondary)));
+            ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                for (name, color) in [
-                    ("蓝色", [82, 164, 255]),
-                    ("青色", [48, 190, 174]),
-                    ("琥珀色", [232, 164, 66]),
-                    ("紫色", [164, 126, 240]),
-                ] {
-                    let selected = self.accent_rgb == color;
-                    let button = egui::Button::new(name)
-                        .fill(egui::Color32::from_rgb(color[0], color[1], color[2]))
-                        .stroke(if selected {
-                            egui::Stroke::new(2.0, ui.visuals().strong_text_color())
-                        } else {
-                            egui::Stroke::NONE
-                        });
-                    if ui.add(button).clicked() {
-                        self.accent_rgb = color;
+                if pill_button(ui, "深色", self.theme == ThemeMode::Dark).clicked() {
+                    self.theme = ThemeMode::Dark;
+                }
+                if pill_button(ui, "浅色", self.theme == ThemeMode::Light).clicked() {
+                    self.theme = ThemeMode::Light;
+                }
+            });
+            ui.add_space(12.0);
+            ui.add(Label::new(body_small("强调色").color(palette.text_secondary)));
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for (name, color) in ACCENT_PRESETS {
+                    if pill_button(ui, *name, self.accent_rgb == *color).clicked() {
+                        self.accent_rgb = *color;
                     }
                 }
             });
-            ui.label("主题一致应用于导航、表格、详情与时间线。");
-        });
-        ui.add_space(10.0);
-        ui.group(|ui| {
-            ui.label(egui::RichText::new("本地追踪存储").strong());
-            ui.label(format!("SQLite · {}", self.database_path.display()));
-            ui.label(format!("原生 ETL 归档 · {}", self.etl_directory.display()));
-            ui.label("追踪文件保留在本地。TraceLens 不会上传采集数据。");
-        });
-        ui.add_space(10.0);
-        ui.group(|ui| {
-            ui.label(egui::RichText::new("摄取健康状况").strong());
+            ui.add_space(12.0);
+            ui.add(Label::new(body_small("动效").color(palette.text_secondary)));
+            ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                small_stat(ui, "已提交", self.stats.submitted_events);
-                small_stat(ui, "已持久化", self.stats.persisted_events);
-                small_stat(ui, "队列已满", self.stats.queue_saturated_events);
-                small_stat(ui, "已丢弃", self.stats.dropped_events);
-                small_stat(ui, "背压等待", self.stats.backpressure_waits);
-                small_stat(ui, "写入失败", self.stats.write_failed_events);
+                if pill_button(ui, "减少动态效果", self.reduce_motion).clicked() {
+                    self.reduce_motion = !self.reduce_motion;
+                }
+                ui.add(Label::new(
+                    body_small(if self.reduce_motion {
+                        "已开启"
+                    } else {
+                        "已关闭"
+                    })
+                    .color(if self.reduce_motion {
+                        palette.accent
+                    } else {
+                        palette.text_muted
+                    }),
+                ));
             });
-            if let Some(error) = &self.stats.last_error {
-                ui.colored_label(egui::Color32::LIGHT_RED, error);
-            }
+            ui.add_space(6.0);
+            ui.add(Label::new(
+                muted("关闭页面过渡、脉冲、计数补间与仪表动画；不改变布局与信息。")
+                    .color(palette.text_muted),
+            ));
+            ui.add_space(8.0);
+            ui.add(Label::new(
+                muted("主题一致应用于导航、表格、详情与时间线。环境变量 TRACELENS_REDUCE_MOTION 可强制开启减少动态效果。")
+                    .color(palette.text_muted),
+            ));
         });
-        ui.add_space(10.0);
-        ui.group(|ui| {
-            ui.label(egui::RichText::new("查询限制").strong());
-            ui.label(format!("事件页大小 · {EVENT_PAGE_SIZE}"));
-            ui.label(format!("此视图最多保留行数 · {MAX_RETAINED_EVENTS}"));
-            ui.label("历史事件页使用时间戳与事件 ID 组合键游标。");
+        ui.add_space(12.0);
+
+        let _ = Card::new().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.add(Label::new(
+                section_label("本地追踪存储").color(palette.text_muted),
+            ));
+            ui.add_space(8.0);
+            kv_row(ui, "SQLite", self.database_path.display().to_string());
+            kv_row(
+                ui,
+                "原生 ETL 归档",
+                self.etl_directory.display().to_string(),
+            );
+            ui.add_space(6.0);
+            ui.add(Label::new(
+                body_small("追踪文件保留在本地。TraceLens 不会上传采集数据。")
+                    .color(palette.text_secondary),
+            ));
+        });
+        ui.add_space(12.0);
+
+        // Stat tiles are already panel surfaces, so the health block sits
+        // directly on the canvas instead of nesting cards inside a card.
+        ui.add(Label::new(heading("摄取健康状况").color(palette.text)));
+        ui.add_space(8.0);
+        let submitted = ui_kit::animated_count(
+            ui,
+            ui.make_persistent_id("settings_submitted"),
+            self.stats.submitted_events,
+        );
+        let persisted = ui_kit::animated_count(
+            ui,
+            ui.make_persistent_id("settings_persisted"),
+            self.stats.persisted_events,
+        );
+        let dropped = ui_kit::animated_count(
+            ui,
+            ui.make_persistent_id("settings_dropped"),
+            self.stats.dropped_events,
+        );
+        ui.columns(3, |columns| {
+            stat_tile(
+                &mut columns[0],
+                "已提交",
+                submitted,
+                "存储线程收到的原始事件",
+                Tone::Neutral,
+            );
+            stat_tile(
+                &mut columns[1],
+                "已持久化",
+                persisted,
+                "成功写入 SQLite 的事件",
+                Tone::Accent,
+            );
+            stat_tile(
+                &mut columns[2],
+                "已丢弃",
+                dropped,
+                "队列满或背压导致未持久化",
+                if self.stats.dropped_events > 0 {
+                    Tone::Danger
+                } else {
+                    Tone::Neutral
+                },
+            );
+        });
+        ui.add_space(12.0);
+        let saturated = self.stats.queue_saturated_events;
+        let backpressure = self.stats.backpressure_waits;
+        let write_failed = self.stats.write_failed_events;
+        let positive_tone = |value: u64| {
+            if value > 0 {
+                Tone::Warning
+            } else {
+                Tone::Neutral
+            }
+        };
+        ui.columns(3, |columns| {
+            stat_tile(
+                &mut columns[0],
+                "队列已满",
+                saturated.to_string(),
+                "队列饱和次数",
+                positive_tone(saturated),
+            );
+            stat_tile(
+                &mut columns[1],
+                "背压等待",
+                backpressure.to_string(),
+                "等待存储队列释放",
+                positive_tone(backpressure),
+            );
+            stat_tile(
+                &mut columns[2],
+                "写入失败",
+                write_failed.to_string(),
+                "SQLite 写入失败事件",
+                positive_tone(write_failed),
+            );
+        });
+        if let Some(error) = &self.stats.last_error {
+            ui.add_space(10.0);
+            error_banner(ui, error.clone());
+        }
+        ui.add_space(16.0);
+
+        let _ = Card::new().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.add(Label::new(
+                section_label("查询限制").color(palette.text_muted),
+            ));
+            ui.add_space(8.0);
+            kv_row(ui, "事件页大小", EVENT_PAGE_SIZE.to_string());
+            kv_row(ui, "此视图最多保留行数", MAX_RETAINED_EVENTS.to_string());
+            ui.add_space(4.0);
+            ui.add(Label::new(
+                body_small("历史事件页使用时间戳与事件 ID 组合键游标。")
+                    .color(palette.text_secondary),
+            ));
         });
     }
 
     fn render_messages(&mut self, ui: &mut egui::Ui) {
         if let Some(error) = self.error_message.take() {
-            ui.colored_label(egui::Color32::LIGHT_RED, format!("错误 · {error}"));
+            error_banner(ui, error);
+            ui.add_space(8.0);
         }
         if let Some(error) = &self.startup_error {
-            ui.colored_label(egui::Color32::LIGHT_RED, format!("存储不可用 · {error}"));
+            error_banner(ui, format!("存储不可用 · {error}"));
+            ui.add_space(8.0);
         }
         if let Some(info) = self.info_message.take() {
-            ui.colored_label(egui::Color32::from_rgb(94, 201, 139), info);
+            info_banner(ui, info);
+            ui.add_space(8.0);
         }
     }
 }
@@ -6546,30 +8836,52 @@ impl TraceLensApp {
 impl eframe::App for TraceLensApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.handle_global_shortcuts(ui.ctx());
-        self.theme.apply(ui.ctx(), self.accent_rgb);
+        self.theme
+            .apply_with_options(ui.ctx(), self.accent_rgb, self.reduce_motion);
         self.poll_async(ui.ctx());
+        let palette = Palette::for_ctx(ui.ctx());
 
         egui::Panel::top("app_header")
-            .exact_size(58.0)
-            .show(ui, |ui| {
-                ui.add_space(6.0);
-                self.render_header(ui);
-            });
+            .exact_size(60.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.header)
+                    .inner_margin(egui::Margin::symmetric(18, 12)),
+            )
+            .show(ui, |ui| self.render_header(ui));
         egui::Panel::left("navigation")
             .resizable(true)
-            .default_size(210.0)
-            .size_range(170.0..=280.0)
+            .default_size(224.0)
+            .size_range(190.0..=280.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.sidebar)
+                    .inner_margin(egui::Margin::symmetric(12, 8)),
+            )
             .show(ui, |ui| self.render_sidebar(ui));
         let mut assistant_navigation = None;
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.add_space(8.0);
-            self.render_messages(ui);
-            self.render_recent_pages(ui);
-            egui::ScrollArea::vertical()
-                .id_salt(("main_page_scroll", self.page.label()))
-                .auto_shrink([false, false])
-                .show(ui, |ui| assistant_navigation = self.render_page(ui));
-        });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(palette.canvas))
+            .show(ui, |ui| {
+                let palette = Palette::for_ui(ui);
+                paint_backdrop(ui, &palette);
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(PAGE_GUTTER as i8, 14))
+                    .show(ui, |ui| {
+                        self.render_messages(ui);
+                        self.render_recent_pages(ui);
+                        let page = self.page;
+                        let reduce_motion = self.reduce_motion;
+                        egui::ScrollArea::vertical()
+                            .id_salt(("main_page_scroll", page.label()))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let out =
+                                    page_enter(ui, page, reduce_motion, |ui| self.render_page(ui));
+                                assistant_navigation = out.inner;
+                            });
+                    });
+            });
         if let Some(navigation) = assistant_navigation {
             self.navigate_assistant_evidence(navigation);
         }
@@ -6587,9 +8899,485 @@ impl eframe::App for TraceLensApp {
                 },
                 page: self.page,
                 recent_pages: self.recent_pages.clone(),
+                reduce_motion: self.reduce_motion,
             },
         );
     }
+}
+
+/// Full-width hoverable/selectable row used by dense evidence lists.
+/// Paints the hover/selected fill behind the row content and gives the row a
+/// keyboard focus ring. Child buttons keep priority for clicks.
+/// Fixed-width cell for a label that must truncate instead of pushing sibling
+/// widgets off a horizontal row.
+fn truncated_cell(ui: &mut egui::Ui, width: f32, text: egui::RichText) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width.max(24.0), 20.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            let _ = ui.add(Label::new(text).truncate());
+        },
+    );
+}
+
+fn row_surface<R>(
+    ui: &mut egui::Ui,
+    selected: bool,
+    height: f32,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> (egui::Response, R) {
+    let palette = Palette::for_ui(ui);
+    let motion = Motion::for_ui(ui);
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
+    let width = ui.available_width();
+    let out = ui.scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| {
+        ui.set_min_size(egui::vec2(width, height));
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, height),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.add_space(8.0);
+                add_contents(ui)
+            },
+        )
+        .inner
+    });
+    let response = out.response;
+    let rect = response.rect;
+    let hovered = ui.is_enabled() && response.hovered();
+    let hover_t = motion.hover(ui, response.id.with("row-hover"), hovered);
+    let fill = if selected {
+        palette.accent_soft_strong
+    } else {
+        with_alpha(
+            palette.hover,
+            (hover_t * 255.0).round().clamp(0.0, 255.0) as u8,
+        )
+    };
+    if fill.to_srgba_unmultiplied()[3] > 0 {
+        ui.painter().set(
+            bg_idx,
+            egui::Shape::Rect(egui::epaint::RectShape::new(
+                rect,
+                egui::CornerRadius::same(RADIUS_CHIP),
+                fill,
+                egui::Stroke::NONE,
+                egui::StrokeKind::Inside,
+            )),
+        );
+    }
+    if selected {
+        let rail = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 2.0, rect.center().y - height * 0.3),
+            egui::vec2(2.5, height * 0.6),
+        );
+        ui.painter()
+            .rect_filled(rail, egui::CornerRadius::same(2), palette.accent);
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(1.0),
+            egui::CornerRadius::same(RADIUS_CHIP + 1),
+            egui::Stroke::new(1.5, palette.accent),
+            egui::StrokeKind::Middle,
+        );
+    }
+    (response, out.inner)
+}
+
+/// Compact key/value evidence row: quiet label + mono value.
+fn kv_row(ui: &mut egui::Ui, label: &str, value: impl Into<String>) {
+    let palette = Palette::for_ui(ui);
+    let value = value.into();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.add(Label::new(body_small(label).color(palette.text_muted)));
+        ui.add(Label::new(mono(value).color(palette.text)));
+    });
+}
+
+/// Constrained inline meter for rows that already have text on both sides.
+fn inline_meter(ui: &mut egui::Ui, value: f32, tone: Tone, width: f32) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, 16.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            let _ = meter_tone(ui, value, tone);
+        },
+    );
+}
+
+fn timeline_legend_item(ui: &mut egui::Ui, color: egui::Color32, label: &str) {
+    let palette = Palette::for_ui(ui);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+    ui.painter().circle_filled(rect.center(), 3.5, color);
+    ui.add(Label::new(body_small(label).color(palette.text_secondary)));
+}
+
+/// Compact inline error line with a warning glyph (no banner nesting).
+fn error_line(ui: &mut egui::Ui, message: &str) {
+    let palette = Palette::for_ui(ui);
+    ui.horizontal(|ui| {
+        let _ = paint_icon(ui, IconKind::Warning, 14.0, palette.danger);
+        ui.add(Label::new(body_small(message).color(palette.danger)).truncate());
+    });
+}
+
+/// Dense event row content: action badge, mono timestamp/PID and image name.
+fn event_row_contents(ui: &mut egui::Ui, event: &StoredEvent) {
+    let palette = Palette::for_ui(ui);
+    let TraceEventKind::Process(process) = &event.event.kind;
+    let _ = action_badge(ui, process.action);
+    ui.add(Label::new(
+        mono(format_time(event.event.timestamp)).color(palette.text_muted),
+    ));
+    ui.add(Label::new(
+        mono(format!("PID {:>7}", process.process_id)).color(palette.text_secondary),
+    ));
+    ui.add(
+        Label::new(
+            body_small(process.image_name.as_deref().unwrap_or("未知映像")).color(palette.text),
+        )
+        .truncate(),
+    );
+}
+
+fn session_state_tone(state: SessionState) -> Tone {
+    match state {
+        SessionState::Recording => Tone::Success,
+        SessionState::Completed => Tone::Accent,
+        SessionState::Interrupted => Tone::Warning,
+        SessionState::Failed => Tone::Danger,
+    }
+}
+
+fn monitor_state_tone(state: MonitorRunState) -> Tone {
+    match state {
+        MonitorRunState::Recording => Tone::Success,
+        MonitorRunState::Completed => Tone::Accent,
+        MonitorRunState::Interrupted => Tone::Warning,
+        MonitorRunState::Failed => Tone::Danger,
+    }
+}
+
+fn collection_tone(status: CollectionStatus) -> Tone {
+    match status {
+        CollectionStatus::Available => Tone::Success,
+        CollectionStatus::Partial | CollectionStatus::FirstSample => Tone::Warning,
+        CollectionStatus::CounterReset | CollectionStatus::NoData => Tone::Neutral,
+        CollectionStatus::Unsupported => Tone::Neutral,
+        CollectionStatus::Failed => Tone::Danger,
+    }
+}
+
+fn state_badge(ui: &mut egui::Ui, state: SessionState, reduce_motion: bool) -> egui::Response {
+    if state == SessionState::Recording {
+        let _ = live_dot(ui, true, reduce_motion);
+    }
+    badge(ui, state_text(state), session_state_tone(state))
+}
+
+fn action_badge(ui: &mut egui::Ui, action: ProcessAction) -> egui::Response {
+    let (text, tone) = match action {
+        ProcessAction::Started => ("运行中", Tone::Success),
+        ProcessAction::Exited => ("已退出", Tone::Neutral),
+    };
+    badge(ui, text, tone)
+}
+
+/// Small inline counter block used by the dashboard signal hero.
+fn hero_metric(ui: &mut egui::Ui, label: &str, value: &str, color: egui::Color32) {
+    let palette = Palette::for_ui(ui);
+    ui.vertical(|ui| {
+        ui.set_min_width(96.0);
+        ui.add(Label::new(body_small(label).color(palette.text_muted)));
+        ui.add(Label::new(
+            display_text(value.to_owned(), 22.0).strong().color(color),
+        ));
+    });
+    ui.add_space(14.0);
+}
+
+/// Right-hand evidence rail of the dashboard signal hero. Only shows real
+/// counters; when idle it draws an explicitly labelled standby baseline.
+fn render_dashboard_rail(
+    ui: &mut egui::Ui,
+    live: Option<&StoredSession>,
+    stats: &StorageStats,
+    palette: Palette,
+) {
+    if let Some(session) = live {
+        ui.add(Label::new(
+            section_label("实时采集健康状况").color(palette.text_muted),
+        ));
+        ui.add_space(6.0);
+        let row = |ui: &mut egui::Ui, label: &str, value: u64| {
+            ui.horizontal(|ui| {
+                ui.add(Label::new(body_small(label).color(palette.text_secondary)));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let color = if value > 0 {
+                        palette.warning
+                    } else {
+                        palette.text
+                    };
+                    ui.add(Label::new(mono(value.to_string()).color(color)));
+                });
+            });
+        };
+        row(ui, "ETW 丢失事件", session.etw_events_lost);
+        row(ui, "采集器队列丢弃", session.collector_queue_drops);
+        row(ui, "存储队列丢弃", session.storage_queue_drops);
+        row(ui, "解码错误", session.decode_errors);
+        if let Some(error) = &session.last_error {
+            ui.add_space(8.0);
+            error_banner(ui, error.clone());
+        }
+        ui.add_space(10.0);
+        if stats.submitted_events > 0 {
+            let ratio =
+                (stats.dropped_events as f32 / stats.submitted_events as f32).clamp(0.0, 1.0);
+            ui.horizontal(|ui| {
+                ui.add(Label::new(
+                    section_label("本次运行事件丢弃比例").color(palette.text_muted),
+                ));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(Label::new(mono(format!("{:.1}%", ratio * 100.0)).color(
+                        if ratio > 0.0 {
+                            palette.warning
+                        } else {
+                            palette.success
+                        },
+                    )));
+                });
+            });
+            ui.add_space(4.0);
+            let tone = if ratio > 0.05 {
+                Tone::Danger
+            } else if ratio > 0.0 {
+                Tone::Warning
+            } else {
+                Tone::Success
+            };
+            let _ = meter_tone(ui, ratio, tone);
+            ui.add_space(6.0);
+            ui.add(Label::new(
+                muted(format!(
+                    "已提交 {} · 已持久化 {} · 写入失败 {}",
+                    stats.submitted_events, stats.persisted_events, stats.write_errors
+                ))
+                .color(palette.text_muted),
+            ));
+        } else {
+            ui.add(Label::new(
+                muted("尚无事件提交，暂不计算丢弃比例。").color(palette.text_muted),
+            ));
+        }
+    } else {
+        ui.add(Label::new(
+            section_label("待机基线").color(palette.text_muted),
+        ));
+        ui.add_space(8.0);
+        let (rect, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width().max(80.0), 58.0),
+            egui::Sense::hover(),
+        );
+        let painter = ui.painter_at(rect);
+        let y = rect.top() + 22.0;
+        painter.line_segment(
+            [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+            egui::Stroke::new(1.0, palette.border),
+        );
+        for step in 0..=6 {
+            let x = rect.left() + step as f32 / 6.0 * rect.width();
+            let tick = if step % 3 == 0 { 5.0 } else { 3.0 };
+            painter.line_segment(
+                [egui::pos2(x, y - tick), egui::pos2(x, y + tick)],
+                egui::Stroke::new(1.0, palette.border_strong),
+            );
+        }
+        painter.text(
+            egui::pos2(rect.left(), rect.bottom() - 2.0),
+            egui::Align2::LEFT_BOTTOM,
+            "待机基线 · 尚无实时采集",
+            body_font(11.5),
+            palette.text_muted,
+        );
+        ui.add_space(6.0);
+        ui.add(Label::new(
+            body_small("开始采集后显示 ETW 丢失、队列丢弃与解码错误计数。")
+                .color(palette.text_secondary),
+        ));
+        ui.add(Label::new(
+            muted("未进行采集时不会显示实时波形或活动指示。").color(palette.text_muted),
+        ));
+    }
+}
+
+/// Command-palette search field with the kit's search styling, but bound to an
+/// explicit `Id` so the palette's focus and Enter gating stay testable.
+fn palette_search_field(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    query: &mut String,
+    hint: &str,
+) -> egui::Response {
+    let palette = Palette::for_ui(ui);
+    let motion = Motion::for_ui(ui);
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
+    let focus_idx = ui.painter().add(egui::Shape::Noop);
+    let out = egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(10, 5))
+        .fill(egui::Color32::TRANSPARENT)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let _ = paint_icon(ui, IconKind::Search, 16.0, palette.text_muted);
+                ui.add_space(4.0);
+                ui.add(
+                    egui::TextEdit::singleline(query)
+                        .id(id)
+                        .frame(egui::Frame::NONE)
+                        .margin(egui::Margin::symmetric(0, 3))
+                        .hint_text(hint)
+                        .font(body_font(13.5))
+                        .text_color(palette.text)
+                        .desired_width(f32::INFINITY),
+                )
+            })
+            .inner
+        });
+    let text_response = out.inner;
+    let frame_response = out.response;
+    let hover_t = motion.hover(
+        ui,
+        frame_response.id.with("search-hover"),
+        frame_response.hovered(),
+    );
+    let focus_t = motion.hover(
+        ui,
+        frame_response.id.with("search-focus"),
+        text_response.has_focus(),
+    );
+    let fill = mix(palette.code_bg, palette.raised, hover_t * 0.5);
+    let base_border = mix(palette.border, palette.border_strong, hover_t);
+    let stroke_color = mix(base_border, palette.accent, focus_t);
+    let stroke = egui::Stroke::new(1.0 + 0.5 * focus_t, stroke_color);
+    let rect = frame_response.rect;
+    ui.painter().set(
+        bg_idx,
+        egui::Shape::Rect(egui::epaint::RectShape::new(
+            rect,
+            egui::CornerRadius::same(RADIUS_CONTROL),
+            fill,
+            stroke,
+            egui::StrokeKind::Inside,
+        )),
+    );
+    if focus_t > 0.01 {
+        ui.painter().set(
+            focus_idx,
+            egui::Shape::Rect(egui::epaint::RectShape::new(
+                rect.expand(2.0),
+                egui::CornerRadius::same(RADIUS_CONTROL + 2),
+                egui::Color32::TRANSPARENT,
+                egui::Stroke::new(1.5, with_alpha(palette.accent, (focus_t * 155.0) as u8)),
+                egui::StrokeKind::Middle,
+            )),
+        );
+    } else {
+        ui.painter().set(focus_idx, egui::Shape::Noop);
+    }
+    text_response
+}
+
+/// One command-palette result row: page icon, label and an `Enter` hint on the
+/// first match. Keyboard focus is drawn with the accent ring.
+fn palette_result_row(
+    ui: &mut egui::Ui,
+    icon: IconKind,
+    label: &str,
+    first: bool,
+) -> egui::Response {
+    let palette = Palette::for_ui(ui);
+    let motion = Motion::for_ui(ui);
+    let enabled = ui.is_enabled();
+    let width = ui.available_width().max(180.0);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 38.0), egui::Sense::click());
+    let hovered = enabled && response.hovered();
+    let hover_t = motion.hover(ui, response.id.with("palette-row-hover"), hovered);
+    if hover_t > 0.01 {
+        ui.painter().rect_filled(
+            rect,
+            egui::CornerRadius::same(RADIUS_CONTROL),
+            with_alpha(
+                palette.hover,
+                (hover_t * 255.0).round().clamp(0.0, 255.0) as u8,
+            ),
+        );
+    }
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 18.0, rect.center().y),
+        egui::vec2(17.0, 17.0),
+    );
+    paint_icon_at(
+        ui.painter(),
+        icon_rect,
+        icon,
+        if hovered {
+            palette.accent
+        } else {
+            palette.text_secondary
+        },
+    );
+    ui.painter().text(
+        egui::pos2(rect.left() + 38.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        body_font(13.5),
+        palette.text,
+    );
+    if first {
+        let galley = ui.painter().layout_no_wrap(
+            "Enter".to_owned(),
+            mono_font(11.5),
+            palette.text_secondary,
+        );
+        let hint_width = galley.size().x + 14.0;
+        let hint_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.right() - 10.0 - hint_width, rect.center().y - 10.0),
+            egui::vec2(hint_width, 20.0),
+        );
+        let painter = ui.painter();
+        painter.rect_filled(
+            hint_rect,
+            egui::CornerRadius::same(RADIUS_CHIP),
+            palette.code_bg,
+        );
+        painter.rect_stroke(
+            hint_rect,
+            egui::CornerRadius::same(RADIUS_CHIP),
+            egui::Stroke::new(1.0, palette.border),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(
+            egui::pos2(
+                hint_rect.center().x - galley.size().x * 0.5,
+                hint_rect.center().y - galley.size().y * 0.5 - 0.5,
+            ),
+            galley,
+            palette.text_secondary,
+        );
+    }
+    if enabled && response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(1.0),
+            egui::CornerRadius::same(RADIUS_CONTROL + 1),
+            egui::Stroke::new(1.5, palette.accent),
+            egui::StrokeKind::Middle,
+        );
+    }
+    let info_label = label.to_owned();
+    response.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, true, &info_label));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn render_process_topology(
@@ -6602,31 +9390,20 @@ fn render_process_topology(
     const HORIZONTAL_GAP: f32 = 18.0;
     const VERTICAL_GAP: f32 = 18.0;
 
+    let palette = Palette::for_ui(ui);
     let nodes = process_instances
         .iter()
         .take(MAX_GRAPH_NODES)
         .collect::<Vec<_>>();
     if nodes.is_empty() {
-        ui.label("此时间范围尚未加载进程实例。");
+        empty_state(
+            ui,
+            IconKind::ProcessExplorer,
+            "尚未加载进程实例",
+            "此时间范围尚未加载进程实例。",
+        );
         return None;
     }
-    let dark_mode = ui.visuals().dark_mode;
-    let text_color = ui.visuals().text_color();
-    let node_fill = if dark_mode {
-        egui::Color32::from_rgb(38, 58, 72)
-    } else {
-        ui.visuals().widgets.inactive.bg_fill
-    };
-    let node_text = if dark_mode {
-        egui::Color32::WHITE
-    } else {
-        text_color
-    };
-    let edge_color = if dark_mode {
-        egui::Color32::from_rgb(87, 154, 181)
-    } else {
-        egui::Color32::from_rgb(52, 110, 135)
-    };
     let available_width = ui.available_width().max(220.0);
     let columns = (((available_width + HORIZONTAL_GAP) / (180.0 + HORIZONTAL_GAP)).floor()
         as usize)
@@ -6668,7 +9445,7 @@ fn render_process_topology(
         };
         painter.line_segment(
             [parent.center(), child.center()],
-            egui::Stroke::new(1.4, edge_color),
+            egui::Stroke::new(1.4, with_alpha(palette.accent, 150)),
         );
     }
 
@@ -6678,17 +9455,35 @@ fn render_process_topology(
         let Some(rect) = positions.get(&id).copied() else {
             continue;
         };
-        painter.rect_filled(rect, 5.0, node_fill);
-        painter.text(
+        let hovered = ui.rect_contains_pointer(rect);
+        let fill = if hovered {
+            palette.hover
+        } else {
+            palette.raised
+        };
+        let stroke = if hovered {
+            palette.accent_border
+        } else {
+            palette.border
+        };
+        painter.rect_filled(rect, egui::CornerRadius::same(RADIUS_CONTROL), fill);
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::same(RADIUS_CONTROL),
+            egui::Stroke::new(1.0, stroke),
+            egui::StrokeKind::Inside,
+        );
+        let label = format!(
+            "PID {} · {}",
+            instance.process_id,
+            instance.image_name.as_deref().unwrap_or("未知映像")
+        );
+        painter.with_clip_rect(rect.shrink(6.0)).text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
-            format!(
-                "PID {} · {}",
-                instance.process_id,
-                instance.image_name.as_deref().unwrap_or("未知映像")
-            ),
-            egui::FontId::proportional(12.0),
-            node_text,
+            label,
+            mono_font(11.5),
+            palette.text,
         );
         let response = ui.interact(
             rect,
@@ -6700,9 +9495,16 @@ fn render_process_topology(
         }
     }
     if process_instances.len() > MAX_GRAPH_NODES {
-        ui.small(format!(
-            "图限制为 {MAX_GRAPH_NODES} 个已加载节点。仅当两个端点均在该集合中时才显示关系边。"
-        ));
+        ui.add_space(4.0);
+        ui.add(
+            Label::new(
+                muted(format!(
+                    "图限制为 {MAX_GRAPH_NODES} 个已加载节点。仅当两个端点均在该集合中时才显示关系边。"
+                ))
+                .color(palette.text_muted),
+            )
+            .wrap(),
+        );
     }
     clicked_instance
 }
@@ -6715,32 +9517,25 @@ fn render_process_activity_timeline(
     const LABEL_WIDTH: f32 = 86.0;
     const ROW_HEIGHT: f32 = 24.0;
 
+    let palette = Palette::for_ui(ui);
     let instances = process_instances
         .iter()
         .take(MAX_TIMELINE_PROCESSES)
         .collect::<Vec<_>>();
     if instances.is_empty() {
-        ui.label("所选时间窗口尚未加载进程事件。");
+        empty_state(
+            ui,
+            IconKind::Timeline,
+            "尚未加载进程事件",
+            "所选时间窗口尚未加载进程事件。",
+        );
         return None;
     }
-    let dark_mode = ui.visuals().dark_mode;
-    let text_color = ui.visuals().text_color();
-    let weak_text_color = ui.visuals().weak_text_color();
-    let start_color = if dark_mode {
-        egui::Color32::from_rgb(95, 194, 140)
-    } else {
-        egui::Color32::from_rgb(35, 138, 92)
-    };
-    let exit_color = if dark_mode {
-        egui::Color32::from_rgb(226, 164, 92)
-    } else {
-        egui::Color32::from_rgb(181, 112, 33)
-    };
-    let span_color = if dark_mode {
-        egui::Color32::from_rgb(74, 174, 195)
-    } else {
-        egui::Color32::from_rgb(35, 125, 150)
-    };
+    let start_color = palette.success;
+    let exit_color = palette.signal;
+    let span_color = palette.accent;
+    let text_color = palette.text;
+    let weak_text_color = palette.text_secondary;
     let earliest = instances
         .iter()
         .map(|instance| instance.start_timestamp)
@@ -6774,6 +9569,11 @@ fn render_process_activity_timeline(
     let height = instances.len() as f32 * ROW_HEIGHT + HEADER_HEIGHT;
     let (bounds, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     let painter = ui.painter_at(bounds);
+    painter.rect_filled(
+        bounds,
+        egui::CornerRadius::same(RADIUS_CONTROL),
+        palette.code_bg,
+    );
     let plot_left = bounds.left() + LABEL_WIDTH;
     let plot_width = (bounds.width() - LABEL_WIDTH - 12.0).max(1.0);
     let x_for = |timestamp: SystemTime| {
@@ -6788,20 +9588,20 @@ fn render_process_activity_timeline(
             egui::pos2(plot_left, bounds.top() + 20.0),
             egui::pos2(plot_left + plot_width, bounds.top() + 20.0),
         ],
-        egui::Stroke::new(1.0, weak_text_color),
+        egui::Stroke::new(1.0, palette.border_strong),
     );
     painter.text(
         egui::pos2(plot_left, bounds.top() + 8.0),
         egui::Align2::LEFT_CENTER,
         format_time(earliest),
-        egui::FontId::proportional(10.0),
+        mono_font(10.0),
         weak_text_color,
     );
     painter.text(
         egui::pos2(plot_left + plot_width, bounds.top() + 8.0),
         egui::Align2::RIGHT_CENTER,
         format_time(latest),
-        egui::FontId::proportional(10.0),
+        mono_font(10.0),
         weak_text_color,
     );
 
@@ -6849,10 +9649,10 @@ fn render_process_activity_timeline(
         }
     }
     painter.text(
-        egui::pos2(bounds.left() + 2.0, density_top + density_height / 2.0),
+        egui::pos2(bounds.left() + 4.0, density_top + density_height / 2.0),
         egui::Align2::LEFT_CENTER,
         "启动 / 退出密度",
-        egui::FontId::proportional(8.5),
+        body_font(9.5),
         weak_text_color,
     );
 
@@ -6863,11 +9663,19 @@ fn render_process_activity_timeline(
             egui::pos2(bounds.left(), row_top),
             egui::vec2(width, ROW_HEIGHT),
         );
+        let hovered = ui.rect_contains_pointer(row_rect);
+        if hovered {
+            painter.rect_filled(
+                row_rect.shrink2(egui::vec2(2.0, 1.0)),
+                egui::CornerRadius::same(4),
+                palette.hover,
+            );
+        }
         painter.text(
-            egui::pos2(bounds.left() + 2.0, row_rect.center().y),
+            egui::pos2(bounds.left() + 8.0, row_rect.center().y),
             egui::Align2::LEFT_CENTER,
             format!("PID {}", instance.process_id),
-            egui::FontId::monospace(11.0),
+            mono_font(11.0),
             text_color,
         );
         let start_x = x_for(instance.start_timestamp);
@@ -6892,10 +9700,17 @@ fn render_process_activity_timeline(
         }
     }
     if process_instances.len() > MAX_TIMELINE_PROCESSES {
-        ui.small(format!(
-            "密度包含 {} 个已加载实例。行数限于当前页中的 {MAX_TIMELINE_PROCESSES} 个进程。",
-            process_instances.len()
-        ));
+        ui.add_space(4.0);
+        ui.add(
+            Label::new(
+                muted(format!(
+                    "密度包含 {} 个已加载实例。行数限于当前页中的 {MAX_TIMELINE_PROCESSES} 个进程。",
+                    process_instances.len()
+                ))
+                .color(palette.text_muted),
+            )
+            .wrap(),
+        );
     }
     selected_instance
 }
@@ -7097,29 +9912,54 @@ fn render_network_metric_observation(
     label: &str,
     sample: Option<&StoredMetricSample>,
 ) {
+    let palette = Palette::for_ui(ui);
     if let Some(stored) = sample {
         let sample = &stored.sample;
-        ui.label(format!(
-            "{label} · {} · {} · {}",
-            format_metric_value(sample.metric_value, &sample.unit),
-            status_text(sample.collection_status),
-            sample.source
+        ui.add(Label::new(
+            body_small(format!(
+                "{label} · {} · {} · {}",
+                format_metric_value(sample.metric_value, &sample.unit),
+                status_text(sample.collection_status),
+                sample.source
+            ))
+            .color(palette.text_secondary),
         ));
         if let Some(error) = &sample.error_message {
-            ui.small(error);
+            error_line(ui, error);
         }
     } else {
-        ui.label(format!("{label} · 无样本"));
+        ui.add(Label::new(
+            body_small(format!("{label} · 无样本")).color(palette.text_muted),
+        ));
     }
 }
 
+/// Compact telemetry card. Uses the kit's stat tile for short values and an
+/// adaptive display value for long scoped values (for example disk scope +
+/// throughput) so they never overflow a horizontal row.
 fn metric_card(ui: &mut egui::Ui, label: &str, value: &str) {
-    egui::Frame::group(ui.style())
-        .inner_margin(egui::Margin::same(12))
+    if value.chars().count() <= 12 {
+        let _ = stat_tile(ui, label, value, "", Tone::Neutral);
+        return;
+    }
+    let palette = Palette::for_ui(ui);
+    let _ = Card::new()
+        .padding(egui::Margin::symmetric(16, 14))
         .show(ui, |ui| {
-            ui.set_min_width(145.0);
-            ui.label(egui::RichText::new(label).small().strong());
-            ui.label(egui::RichText::new(value).size(22.0).strong());
+            ui.set_min_width(156.0);
+            ui.set_max_width(280.0);
+            ui.set_min_height(58.0);
+            ui.horizontal(|ui| {
+                let (dot_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                ui.painter()
+                    .circle_filled(dot_rect.center(), 3.0, palette.text_secondary);
+                ui.add(Label::new(
+                    body(label).size(12.5).color(palette.text_secondary),
+                ));
+            });
+            ui.add_space(8.0);
+            ui.add(Label::new(display_text(value, 18.0).strong().color(palette.text)).wrap());
         });
 }
 
@@ -7130,8 +9970,10 @@ fn render_metric_chart(
     metric_types: &[MetricType],
     unit: &str,
 ) {
-    ui.group(|ui| {
-        ui.label(egui::RichText::new(title).strong());
+    let palette = Palette::for_ui(ui);
+    let _ = Card::new().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.add(Label::new(heading(title).color(palette.text)));
         let mut series_map = std::collections::BTreeMap::<
             (MetricType, Option<String>),
             Vec<(SystemTime, f64)>,
@@ -7149,7 +9991,10 @@ fn render_metric_chart(
         let series = series_map.into_iter().collect::<Vec<_>>();
         let point_count = series.iter().map(|(_, points)| points.len()).sum::<usize>();
         if point_count == 0 {
-            ui.label("此时间窗口内没有可用样本。");
+            ui.add_space(4.0);
+            ui.add(Label::new(
+                body_small("此时间窗口内没有可用样本。").color(palette.text_secondary),
+            ));
             ui.allocate_space(egui::vec2(ui.available_width(), 94.0));
             return;
         }
@@ -7173,57 +10018,89 @@ fn render_metric_chart(
             .flat_map(|(_, points)| points.iter().map(|(_, value)| *value))
             .fold(0.0_f64, f64::max)
             .max(1.0);
+        ui.add_space(6.0);
         let width = ui.available_width().max(100.0);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 94.0), egui::Sense::hover());
         let painter = ui.painter_at(rect);
+        painter.rect_filled(
+            rect,
+            egui::CornerRadius::same(RADIUS_CONTROL),
+            palette.code_bg,
+        );
         let baseline = rect.bottom() - 14.0;
+        for step in 1..=3 {
+            let y = baseline - step as f32 / 3.0 * (rect.height() - 30.0);
+            painter.line_segment(
+                [
+                    egui::pos2(rect.left() + 6.0, y),
+                    egui::pos2(rect.right() - 6.0, y),
+                ],
+                egui::Stroke::new(1.0, palette.grid_line),
+            );
+        }
         painter.line_segment(
             [
-                egui::pos2(rect.left(), baseline),
-                egui::pos2(rect.right(), baseline),
+                egui::pos2(rect.left() + 6.0, baseline),
+                egui::pos2(rect.right() - 6.0, baseline),
             ],
-            egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
+            egui::Stroke::new(1.0, palette.border_strong),
         );
+        let series_palette = [
+            palette.accent,
+            palette.signal,
+            palette.success,
+            palette.warning,
+            palette.danger,
+        ];
         for (series_index, ((metric_type, scope), points)) in series.iter().enumerate() {
-            let color = match series_index {
-                0 => egui::Color32::from_rgb(73, 163, 235),
-                1 => egui::Color32::from_rgb(240, 166, 75),
-                _ => egui::Color32::from_rgb(108, 202, 151),
-            };
+            let color = series_palette[series_index % series_palette.len()];
             let mapped = points
                 .iter()
                 .map(|(timestamp, value)| {
                     let x = rect.left()
+                        + 6.0
                         + (timestamp
                             .duration_since(earliest)
                             .unwrap_or_default()
                             .as_secs_f64()
                             / span) as f32
-                            * rect.width();
+                            * (rect.width() - 12.0);
                     let y = baseline - (*value / max_value) as f32 * (rect.height() - 30.0);
                     egui::pos2(x, y)
                 })
                 .collect::<Vec<_>>();
             if mapped.len() == 1 {
-                painter.circle_filled(mapped[0], 2.4, color);
+                painter.circle_filled(mapped[0], 2.6, color);
             } else {
                 painter.add(egui::Shape::line(mapped, egui::Stroke::new(1.8, color)));
             }
-            ui.horizontal(|ui| {
-                ui.colored_label(color, "●");
+            ui.horizontal_wrapped(|ui| {
+                let (dot_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot_rect.center(), 3.5, color);
                 let scope_text = scope
                     .as_deref()
                     .map_or_else(String::new, |scope| format!(" · {scope}"));
-                ui.small(format!("{}{scope_text}", metric_type_label(*metric_type)));
+                ui.add(Label::new(
+                    body_small(format!("{}{scope_text}", metric_type_label(*metric_type)))
+                        .color(palette.text_secondary),
+                ));
             });
         }
+        ui.add_space(2.0);
         ui.horizontal(|ui| {
-            ui.small(format_time(earliest));
+            ui.add(Label::new(
+                mono(format_time(earliest)).color(palette.text_muted),
+            ));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.small(format_time(latest));
+                ui.add(Label::new(
+                    mono(format_time(latest)).color(palette.text_muted),
+                ));
             });
         });
-        ui.small(format!("单位 · {}", metric_chart_unit_label(unit)));
+        ui.add(Label::new(
+            muted(format!("单位 · {}", metric_chart_unit_label(unit))).color(palette.text_muted),
+        ));
     });
 }
 
@@ -7276,255 +10153,440 @@ fn process_memory_ranking(samples: &[StoredMetricSample]) -> Vec<ProcessMemoryRo
 }
 
 fn render_performance_summaries(ui: &mut egui::Ui, result: &PerformanceLabResult) {
-    ui.group(|ui| {
-        ui.label(egui::RichText::new("后台分析摘要").strong());
-        ui.label(format!(
-            "已加载 {} 个样本 · {} 个含数值 · {} 个不可用/首个/重置/失败样本",
-            result.input_sample_count,
-            result.available_sample_count,
-            result.unavailable_sample_count
+    let palette = Palette::for_ui(ui);
+    let _ = Card::new().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.add(Label::new(heading("后台分析摘要").color(palette.text)));
+        ui.add_space(2.0);
+        ui.add(Label::new(
+            mono(format!(
+                "已加载 {} 个样本 · {} 个含数值 · {} 个不可用/首个/重置/失败样本",
+                result.input_sample_count,
+                result.available_sample_count,
+                result.unavailable_sample_count
+            ))
+            .color(palette.text_secondary),
         ));
 
-        ui.collapsing("CPU 分布与进程热点", |ui| {
-            if result.cpu_summaries.is_empty() {
-                ui.label("此有界输入窗口内没有有效的 CPU 样本。");
-                return;
-            }
-            let mut process_hotspots = result
-                .cpu_summaries
-                .iter()
-                .filter(|summary| matches!(summary.scope, CpuScope::Process { .. }))
-                .collect::<Vec<_>>();
-            process_hotspots.sort_by(|left, right| {
-                right
-                    .distribution
-                    .mean
-                    .total_cmp(&left.distribution.mean)
-            });
-            if !process_hotspots.is_empty() {
-                ui.label("采样进程 CPU 均值最高项");
-                egui::ScrollArea::vertical()
-                    .id_salt("performance_cpu_hotspot_rows")
-                    .max_height(170.0)
-                    .show_rows(ui, 26.0, process_hotspots.len(), |ui, rows| {
-                        for index in rows {
-                            let summary = process_hotspots[index];
-                            ui.horizontal(|ui| {
-                                ui.monospace(format!("{:?}", summary.scope));
-                                ui.label(format!(
-                                    "均值 {:.1}% · p50 {:.1}% · p95 {:.1}% · p99 {:.1}% · 样本数 {}",
-                                    summary.distribution.mean,
-                                    summary.distribution.p50,
-                                    summary.distribution.p95,
-                                    summary.distribution.p99,
-                                    summary.distribution.sample_count
-                                ));
-                            });
-                            ui.small(format!(
-                                "{} · {} 个源指标 ID · {}..{}",
-                                summary.sources.join(", "),
-                                summary.source_ids.len(),
-                                format_time(summary.interval.start),
-                                format_time(summary.interval.end)
-                            ));
-                        }
-                    });
-            }
-            ui.small(format!(
-                "已汇总 {} 个系统/核心/进程 CPU 作用域。百分位描述采样利用率观测，而非已调度 CPU 时间或线程等待时间。",
-                result.cpu_summaries.len()
-            ));
-        });
-
-        ui.collapsing("已消耗进程 CPU 时间", |ui| {
-            if result.process_cpu_time_summaries.is_empty() {
-                ui.label("计算已消耗 CPU 时间需要同一进程实例至少两个有效的累计样本。");
-                return;
-            }
-            egui::ScrollArea::vertical()
-                .id_salt("performance_process_cpu_time_rows")
-                .max_height(175.0)
-                .show_rows(
-                    ui,
-                    27.0,
-                    result.process_cpu_time_summaries.len(),
-                    |ui, rows| {
-                        for index in rows {
-                            let summary = &result.process_cpu_time_summaries[index];
-                            ui.horizontal_wrapped(|ui| {
-                                ui.monospace(&summary.process_instance_id);
-                                ui.label(format!(
-                                    "已消耗 {} · 样本数 {} · {}..{}",
-                                    format_metric_value(
-                                        Some(
-                                            summary.cpu_time_delta_nanoseconds as f64
-                                                / 1_000_000_000.0,
-                                        ),
-                                        "s",
-                                    ),
-                                    summary.sample_count,
-                                    format_time(summary.interval.start),
-                                    format_time(summary.interval.end),
-                                ));
-                            });
-                            ui.small(format!(
-                                "{} · {} 个指标 ID · {} 个不可用观测",
-                                summary.sources.join(", "),
-                                summary.source_ids.len(),
-                                summary.unavailable_sample_count,
-                            ));
-                        }
-                    },
+        collapsible(
+            ui,
+            "perf_summary_cpu_distribution",
+            "CPU 分布与进程热点",
+            false,
+            |ui| {
+                if result.cpu_summaries.is_empty() {
+                    ui.add(Label::new(
+                        body_small("此有界输入窗口内没有有效的 CPU 样本。")
+                            .color(palette.text_secondary),
+                    ));
+                    return;
+                }
+                let mut process_hotspots = result
+                    .cpu_summaries
+                    .iter()
+                    .filter(|summary| matches!(summary.scope, CpuScope::Process { .. }))
+                    .collect::<Vec<_>>();
+                process_hotspots.sort_by(|left, right| {
+                    right
+                        .distribution
+                        .mean
+                        .total_cmp(&left.distribution.mean)
+                });
+                if !process_hotspots.is_empty() {
+                    ui.add(Label::new(
+                        section_label("采样进程 CPU 均值最高项").color(palette.text_muted),
+                    ));
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("performance_cpu_hotspot_rows")
+                        .max_height(170.0)
+                        .show_rows(ui, 64.0, process_hotspots.len(), |ui, rows| {
+                            for index in rows {
+                                let summary = process_hotspots[index];
+                                ui.add(
+                                    Label::new(
+                                        mono(format!("{:?}", summary.scope))
+                                            .color(palette.text),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.add(
+                                    Label::new(
+                                        mono(format!(
+                                            "均值 {:.1}% · p50 {:.1}% · p95 {:.1}% · p99 {:.1}% · 样本数 {}",
+                                            summary.distribution.mean,
+                                            summary.distribution.p50,
+                                            summary.distribution.p95,
+                                            summary.distribution.p99,
+                                            summary.distribution.sample_count
+                                        ))
+                                        .color(palette.text_secondary),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add(
+                                    Label::new(
+                                        mono(format!(
+                                            "{} · {} 个源指标 ID · {}..{}",
+                                            summary.sources.join(", "),
+                                            summary.source_ids.len(),
+                                            format_time(summary.interval.start),
+                                            format_time(summary.interval.end)
+                                        ))
+                                        .color(palette.text_muted),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        });
+                }
+                ui.add_space(6.0);
+                ui.add(
+                    Label::new(
+                        muted(format!(
+                            "已汇总 {} 个系统/核心/进程 CPU 作用域。百分位描述采样利用率观测，而非已调度 CPU 时间或线程等待时间。",
+                            result.cpu_summaries.len()
+                        ))
+                        .color(palette.text_muted),
+                    )
+                    .wrap(),
                 );
-            ui.small("已消耗 CPU 时间是每个进程实例的累计 GetProcessTimes 用户态加内核态计数器首尾差值。");
-        });
+            },
+        );
 
-        ui.collapsing("进程 I/O 排行", |ui| {
-            if result.process_io_summaries.is_empty() {
-                ui.label("此查询窗口内没有归属到进程的 I/O 速率样本。");
-            } else {
+        collapsible(
+            ui,
+            "perf_summary_process_cpu_time",
+            "已消耗进程 CPU 时间",
+            false,
+            |ui| {
+                if result.process_cpu_time_summaries.is_empty() {
+                    ui.add(Label::new(
+                        body_small("计算已消耗 CPU 时间需要同一进程实例至少两个有效的累计样本。")
+                            .color(palette.text_secondary),
+                    ));
+                    return;
+                }
                 egui::ScrollArea::vertical()
-                    .id_salt("performance_process_io_rows")
+                    .id_salt("performance_process_cpu_time_rows")
                     .max_height(175.0)
-                    .show_rows(ui, 27.0, result.process_io_summaries.len(), |ui, rows| {
-                        for index in rows {
-                            let row = &result.process_io_summaries[index];
-                            let read_mean = row
-                                .read_bytes_per_second
-                                .as_ref()
-                                .map(|summary| summary.mean);
-                            let write_mean = row
-                                .write_bytes_per_second
-                                .as_ref()
-                                .map(|summary| summary.mean);
-                            ui.horizontal(|ui| {
-                                ui.monospace(format!("PID {}", row.process_id));
-                                ui.small(format!(
-                                    "实例 {}",
-                                    row.process_creation_time_100ns
-                                ));
-                                ui.label(format!(
-                                    "读均值 {} · 写均值 {} · {} 个源 ID",
-                                    format_metric_value(read_mean, "bytes/s"),
-                                    format_metric_value(write_mean, "bytes/s"),
-                                    row.source_ids.len()
-                                ));
-                            });
-                            ui.small(format!(
-                                "{}..{}",
-                                format_time(row.interval.start),
-                                format_time(row.interval.end)
-                            ));
-                        }
-                    });
-                ui.small("进程 I/O 计数器是进程级 I/O 记账。它们不能证明每次操作由哪块物理磁盘处理。");
-            }
-        });
+                    .show_rows(
+                        ui,
+                        72.0,
+                        result.process_cpu_time_summaries.len(),
+                        |ui, rows| {
+                            for index in rows {
+                                let summary = &result.process_cpu_time_summaries[index];
+                                ui.add(
+                                    Label::new(
+                                        mono(&summary.process_instance_id).color(palette.text),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.add(
+                                    Label::new(
+                                        mono(format!(
+                                            "已消耗 {} · 样本数 {} · {}..{}",
+                                            format_metric_value(
+                                                Some(
+                                                    summary.cpu_time_delta_nanoseconds as f64
+                                                        / 1_000_000_000.0,
+                                                ),
+                                                "s",
+                                            ),
+                                            summary.sample_count,
+                                            format_time(summary.interval.start),
+                                            format_time(summary.interval.end),
+                                        ))
+                                        .color(palette.text_secondary),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add(
+                                    Label::new(
+                                        mono(format!(
+                                            "{} · {} 个指标 ID · {} 个不可用观测",
+                                            summary.sources.join(", "),
+                                            summary.source_ids.len(),
+                                            summary.unavailable_sample_count,
+                                        ))
+                                        .color(palette.text_muted),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        },
+                    );
+                ui.add_space(6.0);
+                ui.add(
+                    Label::new(
+                        muted("已消耗 CPU 时间是每个进程实例的累计 GetProcessTimes 用户态加内核态计数器首尾差值。")
+                            .color(palette.text_muted),
+                    )
+                    .wrap(),
+                );
+            },
+        );
 
-        ui.collapsing("进程内存趋势与峰值", |ui| {
-            ui.small("增长速率是实测趋势。没有可配置阈值或经验证的基线可用于判定异常增长事件。");
-            if result.memory_trends.is_empty() {
-                ui.label("此窗口内没有进程实例拥有至少一个有效的工作集或私有内存样本。");
-            } else {
-                egui::ScrollArea::vertical()
-                    .id_salt("performance_memory_trend_rows")
-                    .max_height(190.0)
-                    .show_rows(ui, 30.0, result.memory_trends.len(), |ui, rows| {
-                        for index in rows {
-                            let trend = &result.memory_trends[index];
-                            let kind = match trend.kind {
-                                MemoryKind::WorkingSet => "工作集",
-                                MemoryKind::PrivateBytes => "私有字节",
-                                MemoryKind::CommitBytes => "提交字节",
-                            };
-                            let growth = trend.growth_bytes_per_second.map_or_else(
-                                || "—（需要两个时间上分离的有效样本）".to_owned(),
-                                |value| format!("{value:+.1} bytes/s"),
-                            );
-                            ui.horizontal_wrapped(|ui| {
-                                ui.monospace(&trend.process_instance_id);
-                                ui.label(format!(
-                                    "{kind} · 开始 {} · 结束 {} · 峰值 {} · 增长 {growth} · 样本数 {}",
-                                    format_metric_value(Some(trend.initial_bytes as f64), "bytes"),
-                                    format_metric_value(Some(trend.final_bytes as f64), "bytes"),
-                                    format_metric_value(Some(trend.peak_bytes as f64), "bytes"),
-                                    trend.sample_count
-                                ));
-                            });
-                            if trend.unavailable_sample_count > 0 {
-                                ui.small(format!(
-                                    "{} 个不可用观测 · 指标 ID {}",
-                                    trend.unavailable_sample_count,
-                                    trend.source_ids.len()
+        collapsible(
+            ui,
+            "perf_summary_process_io",
+            "进程 I/O 排行",
+            false,
+            |ui| {
+                if result.process_io_summaries.is_empty() {
+                    ui.add(Label::new(
+                        body_small("此查询窗口内没有归属到进程的 I/O 速率样本。")
+                            .color(palette.text_secondary),
+                    ));
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("performance_process_io_rows")
+                        .max_height(175.0)
+                        .show_rows(ui, 62.0, result.process_io_summaries.len(), |ui, rows| {
+                            for index in rows {
+                                let row = &result.process_io_summaries[index];
+                                let read_mean = row
+                                    .read_bytes_per_second
+                                    .as_ref()
+                                    .map(|summary| summary.mean);
+                                let write_mean = row
+                                    .write_bytes_per_second
+                                    .as_ref()
+                                    .map(|summary| summary.mean);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add(
+                                        Label::new(
+                                            mono(format!("PID {}", row.process_id))
+                                                .color(palette.text),
+                                        ),
+                                    );
+                                    ui.add(
+                                        Label::new(
+                                            mono(format!(
+                                                "实例 {}",
+                                                row.process_creation_time_100ns
+                                            ))
+                                            .color(palette.text_muted),
+                                        ),
+                                    );
+                                    ui.add(
+                                        Label::new(
+                                            mono(format!(
+                                                "读均值 {} · 写均值 {} · {} 个源 ID",
+                                                format_metric_value(read_mean, "bytes/s"),
+                                                format_metric_value(write_mean, "bytes/s"),
+                                                row.source_ids.len()
+                                            ))
+                                            .color(palette.text_secondary),
+                                        ),
+                                    );
+                                });
+                                ui.add(Label::new(
+                                    mono(format!(
+                                        "{}..{}",
+                                        format_time(row.interval.start),
+                                        format_time(row.interval.end)
+                                    ))
+                                    .color(palette.text_muted),
                                 ));
                             }
+                        });
+                    ui.add_space(6.0);
+                    ui.add(
+                        Label::new(
+                            muted("进程 I/O 计数器是进程级 I/O 记账。它们不能证明每次操作由哪块物理磁盘处理。")
+                                .color(palette.text_muted),
+                        )
+                        .wrap(),
+                    );
+                }
+            },
+        );
+
+        collapsible(
+            ui,
+            "perf_summary_memory_trends",
+            "进程内存趋势与峰值",
+            false,
+            |ui| {
+                ui.add(
+                    Label::new(
+                        muted("增长速率是实测趋势。没有可配置阈值或经验证的基线可用于判定异常增长事件。")
+                            .color(palette.text_muted),
+                    )
+                    .wrap(),
+                );
+                if result.memory_trends.is_empty() {
+                    ui.add(Label::new(
+                        body_small("此窗口内没有进程实例拥有至少一个有效的工作集或私有内存样本。")
+                            .color(palette.text_secondary),
+                    ));
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("performance_memory_trend_rows")
+                        .max_height(190.0)
+                        .show_rows(ui, 72.0, result.memory_trends.len(), |ui, rows| {
+                            for index in rows {
+                                let trend = &result.memory_trends[index];
+                                let kind = match trend.kind {
+                                    MemoryKind::WorkingSet => "工作集",
+                                    MemoryKind::PrivateBytes => "私有字节",
+                                    MemoryKind::CommitBytes => "提交字节",
+                                };
+                                let growth = trend.growth_bytes_per_second.map_or_else(
+                                    || "—（需要两个时间上分离的有效样本）".to_owned(),
+                                    |value| format!("{value:+.1} bytes/s"),
+                                );
+                                ui.add(
+                                    Label::new(
+                                        mono(&trend.process_instance_id).color(palette.text),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.add(
+                                    Label::new(
+                                        mono(format!(
+                                            "{kind} · 开始 {} · 结束 {} · 峰值 {} · 增长 {growth} · 样本数 {}",
+                                            format_metric_value(
+                                                Some(trend.initial_bytes as f64),
+                                                "bytes"
+                                            ),
+                                            format_metric_value(
+                                                Some(trend.final_bytes as f64),
+                                                "bytes"
+                                            ),
+                                            format_metric_value(
+                                                Some(trend.peak_bytes as f64),
+                                                "bytes"
+                                            ),
+                                            trend.sample_count
+                                        ))
+                                        .color(palette.text_secondary),
+                                    )
+                                    .wrap(),
+                                );
+                                if trend.unavailable_sample_count > 0 {
+                                    ui.add(Label::new(
+                                        mono(format!(
+                                            "{} 个不可用观测 · 指标 ID {}",
+                                            trend.unavailable_sample_count,
+                                            trend.source_ids.len()
+                                        ))
+                                        .color(palette.text_muted),
+                                    ));
+                                }
+                            }
+                        });
+                }
+            },
+        );
+
+        collapsible(
+            ui,
+            "perf_summary_disk_rates",
+            "磁盘观测速率分布",
+            false,
+            |ui| {
+                if result.disk_observed_rates.is_empty() {
+                    ui.add(Label::new(
+                        body_small("没有受支持的磁盘速率观测。")
+                            .color(palette.text_secondary),
+                    ));
+                    return;
+                }
+                for summary in &result.disk_observed_rates {
+                    ui.add(Label::new(
+                        body_small(format!(
+                            "{} · {} · {} 次观测 · {} 个不可用",
+                            summary.source,
+                            summary.device_id,
+                            summary.observation_count,
+                            summary.unavailable_observation_count
+                        ))
+                        .color(palette.text),
+                    ));
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(distribution) = &summary.read_bytes_per_second {
+                            ui.add(Label::new(
+                                mono(format!(
+                                    "读均值 {} · p95 {}",
+                                    format_metric_value(Some(distribution.mean), "bytes/s"),
+                                    format_metric_value(Some(distribution.p95), "bytes/s")
+                                ))
+                                .color(palette.text_secondary),
+                            ));
+                        }
+                        if let Some(distribution) = &summary.write_bytes_per_second {
+                            ui.add(Label::new(
+                                mono(format!(
+                                    "写均值 {} · p95 {}",
+                                    format_metric_value(Some(distribution.mean), "bytes/s"),
+                                    format_metric_value(Some(distribution.p95), "bytes/s")
+                                ))
+                                .color(palette.text_secondary),
+                            ));
+                        }
+                        if let Some(distribution) = &summary.read_iops {
+                            ui.add(Label::new(
+                                mono(format!("读 IOPS 均值 {:.2}", distribution.mean))
+                                    .color(palette.text_secondary),
+                            ));
+                        }
+                        if let Some(distribution) = &summary.write_iops {
+                            ui.add(Label::new(
+                                mono(format!("写 IOPS 均值 {:.2}", distribution.mean))
+                                    .color(palette.text_secondary),
+                            ));
                         }
                     });
-            }
-        });
-
-        ui.collapsing("磁盘观测速率分布", |ui| {
-            if result.disk_observed_rates.is_empty() {
-                ui.label("没有受支持的磁盘速率观测。");
-                return;
-            }
-            for summary in &result.disk_observed_rates {
-                ui.label(format!(
-                    "{} · {} · {} 次观测 · {} 个不可用",
-                    summary.source,
-                    summary.device_id,
-                    summary.observation_count,
-                    summary.unavailable_observation_count
-                ));
-                ui.horizontal_wrapped(|ui| {
-                    if let Some(distribution) = &summary.read_bytes_per_second {
-                        ui.label(format!(
-                            "读均值 {} · p95 {}",
-                            format_metric_value(Some(distribution.mean), "bytes/s"),
-                            format_metric_value(Some(distribution.p95), "bytes/s")
-                        ));
+                    if let Some(response) = &summary.average_read_response {
+                        ui.add(
+                            Label::new(
+                                mono(format!(
+                                    "读区间平均响应 · 样本数 {} · 最小 {:.3} ms · 均值 {:.3} ms · 最大 {:.3} ms",
+                                    response.observation_count,
+                                    response.minimum_interval_average_milliseconds,
+                                    response.mean_interval_average_milliseconds,
+                                    response.maximum_interval_average_milliseconds
+                                ))
+                                .color(palette.text_muted),
+                            )
+                            .wrap(),
+                        );
                     }
-                    if let Some(distribution) = &summary.write_bytes_per_second {
-                        ui.label(format!(
-                            "写均值 {} · p95 {}",
-                            format_metric_value(Some(distribution.mean), "bytes/s"),
-                            format_metric_value(Some(distribution.p95), "bytes/s")
-                        ));
+                    if let Some(response) = &summary.average_write_response {
+                        ui.add(
+                            Label::new(
+                                mono(format!(
+                                    "写区间平均响应 · 样本数 {} · 最小 {:.3} ms · 均值 {:.3} ms · 最大 {:.3} ms",
+                                    response.observation_count,
+                                    response.minimum_interval_average_milliseconds,
+                                    response.mean_interval_average_milliseconds,
+                                    response.maximum_interval_average_milliseconds
+                                ))
+                                .color(palette.text_muted),
+                            )
+                            .wrap(),
+                        );
                     }
-                    if let Some(distribution) = &summary.read_iops {
-                        ui.label(format!("读 IOPS 均值 {:.2}", distribution.mean));
-                    }
-                    if let Some(distribution) = &summary.write_iops {
-                        ui.label(format!("写 IOPS 均值 {:.2}", distribution.mean));
-                    }
-                });
-                if let Some(response) = &summary.average_read_response {
-                    ui.small(format!(
-                        "读区间平均响应 · 样本数 {} · 最小 {:.3} ms · 均值 {:.3} ms · 最大 {:.3} ms",
-                        response.observation_count,
-                        response.minimum_interval_average_milliseconds,
-                        response.mean_interval_average_milliseconds,
-                        response.maximum_interval_average_milliseconds
-                    ));
+                    ui.add(
+                        Label::new(
+                            muted(format!(
+                                "{}..{} · {} 个原始指标 ID。{}",
+                                format_time(summary.interval.start),
+                                format_time(summary.interval.end),
+                                summary.source_sample_ids.len(),
+                                summary.latency_percentile_note
+                            ))
+                            .color(palette.text_muted),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(8.0);
                 }
-                if let Some(response) = &summary.average_write_response {
-                    ui.small(format!(
-                        "写区间平均响应 · 样本数 {} · 最小 {:.3} ms · 均值 {:.3} ms · 最大 {:.3} ms",
-                        response.observation_count,
-                        response.minimum_interval_average_milliseconds,
-                        response.mean_interval_average_milliseconds,
-                        response.maximum_interval_average_milliseconds
-                    ));
-                }
-                ui.small(format!(
-                    "{}..{} · {} 个原始指标 ID。{}",
-                    format_time(summary.interval.start),
-                    format_time(summary.interval.end),
-                    summary.source_sample_ids.len(),
-                    summary.latency_percentile_note
-                ));
-            }
-        });
+            },
+        );
     });
 }
 
@@ -7869,9 +10931,16 @@ fn latest_scoped_values(
 }
 
 fn render_disk_activity(ui: &mut egui::Ui, samples: &[StoredMetricSample]) {
-    ui.group(|ui| {
-        ui.label(egui::RichText::new("磁盘活动时间线").strong());
-        ui.small("逐设备 PDH 活动时间样本。物理与逻辑计数器作用域保持分离。");
+    let palette = Palette::for_ui(ui);
+    let _ = Card::new().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.add(Label::new(heading("磁盘活动时间线").color(palette.text)));
+        ui.add_space(2.0);
+        ui.add(Label::new(
+            body_small("逐设备 PDH 活动时间样本。物理与逻辑计数器作用域保持分离。")
+                .color(palette.text_secondary),
+        ));
+        ui.add_space(6.0);
         let mut scopes = std::collections::BTreeMap::<String, Vec<(SystemTime, f64)>>::new();
         for stored in samples
             .iter()
@@ -7890,7 +10959,9 @@ fn render_disk_activity(ui: &mut egui::Ui, samples: &[StoredMetricSample]) {
             }
         }
         if scopes.is_empty() {
-            ui.label("没有可用的磁盘活动样本。");
+            ui.add(Label::new(
+                body_small("没有可用的磁盘活动样本。").color(palette.text_secondary),
+            ));
             return;
         }
         egui::ScrollArea::vertical()
@@ -7902,17 +10973,28 @@ fn render_disk_activity(ui: &mut egui::Ui, samples: &[StoredMetricSample]) {
                         continue;
                     }
                     let latest = points.last().map(|(_, value)| *value);
+                    let ratio = latest.unwrap_or_default().clamp(0.0, 100.0) as f32 / 100.0;
                     ui.horizontal(|ui| {
-                        ui.label(scope);
-                        ui.add(
-                            egui::ProgressBar::new(
-                                latest.unwrap_or_default().clamp(0.0, 100.0) as f32 / 100.0,
+                        ui.add(Label::new(mono(scope).color(palette.text)).truncate());
+                        inline_meter(
+                            ui,
+                            ratio,
+                            if ratio >= 0.9 {
+                                Tone::Danger
+                            } else if ratio >= 0.75 {
+                                Tone::Warning
+                            } else {
+                                Tone::Accent
+                            },
+                            150.0,
+                        );
+                        ui.add(Label::new(
+                            mono(
+                                latest
+                                    .map_or_else(|| "—".to_owned(), |value| format!("{value:.1}%")),
                             )
-                            .desired_width(150.0),
-                        );
-                        ui.label(
-                            latest.map_or_else(|| "—".to_owned(), |value| format!("{value:.1}%")),
-                        );
+                            .color(palette.text_secondary),
+                        ));
                         let width = 140.0;
                         let (rect, _) =
                             ui.allocate_exact_size(egui::vec2(width, 20.0), egui::Sense::hover());
@@ -7939,15 +11021,11 @@ fn render_disk_activity(ui: &mut egui::Ui, samples: &[StoredMetricSample]) {
                             })
                             .collect::<Vec<_>>();
                         if line.len() == 1 {
-                            ui.painter().circle_filled(
-                                line[0],
-                                2.0,
-                                egui::Color32::from_rgb(235, 158, 70),
-                            );
+                            ui.painter().circle_filled(line[0], 2.2, palette.signal);
                         } else if line.len() > 1 {
                             ui.painter().add(egui::Shape::line(
                                 line,
-                                egui::Stroke::new(1.5, egui::Color32::from_rgb(235, 158, 70)),
+                                egui::Stroke::new(1.5, palette.signal),
                             ));
                         }
                     });
@@ -8158,7 +11236,12 @@ fn monitor_state_text(state: MonitorRunState) -> &'static str {
 }
 
 fn small_stat(ui: &mut egui::Ui, label: &str, value: u64) {
-    ui.label(format!("{label} · {value}"));
+    let palette = Palette::for_ui(ui);
+    ui.add(Label::new(
+        egui::RichText::new(format!("{label} {value}"))
+            .font(mono_font(12.0))
+            .color(palette.text_secondary),
+    ));
 }
 
 fn state_text(state: SessionState) -> &'static str {
@@ -8170,52 +11253,10 @@ fn state_text(state: SessionState) -> &'static str {
     }
 }
 
-fn state_pill(ui: &mut egui::Ui, state: SessionState) {
-    let color = match state {
-        SessionState::Recording => egui::Color32::from_rgb(49, 142, 98),
-        SessionState::Completed => egui::Color32::from_rgb(65, 107, 158),
-        SessionState::Interrupted => egui::Color32::from_rgb(159, 112, 42),
-        SessionState::Failed => egui::Color32::from_rgb(157, 61, 61),
-    };
-    egui::Frame::new()
-        .fill(color.gamma_multiply(0.8))
-        .corner_radius(egui::CornerRadius::same(8))
-        .inner_margin(egui::Margin::symmetric(8, 3))
-        .show(ui, |ui| {
-            ui.label(egui::RichText::new(state_text(state)).small().strong());
-        });
-}
-
-fn state_action_pill(ui: &mut egui::Ui, action: ProcessAction) {
-    let (text, color) = match action {
-        ProcessAction::Started => ("运行中", egui::Color32::from_rgb(49, 142, 98)),
-        ProcessAction::Exited => ("已退出", egui::Color32::from_rgb(157, 61, 61)),
-    };
-    egui::Frame::new()
-        .fill(color.gamma_multiply(0.8))
-        .corner_radius(egui::CornerRadius::same(8))
-        .inner_margin(egui::Margin::symmetric(8, 3))
-        .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).small().strong());
-        });
-}
-
 fn action_text(action: ProcessAction) -> &'static str {
     match action {
         ProcessAction::Started => "进程已启动",
         ProcessAction::Exited => "进程已退出",
-    }
-}
-
-fn event_summary(event: &StoredEvent) -> String {
-    match &event.event.kind {
-        TraceEventKind::Process(process) => format!(
-            "{}   PID {:>7}   {}   {}",
-            format_time(event.event.timestamp),
-            process.process_id,
-            action_text(process.action),
-            process.image_name.as_deref().unwrap_or("未知映像")
-        ),
     }
 }
 
@@ -8234,9 +11275,44 @@ fn format_time(time: SystemTime) -> String {
     match time.duration_since(SystemTime::UNIX_EPOCH) {
         Ok(duration) => {
             let seconds = duration.as_secs();
-            format!("Unix {seconds}.{:03}", duration.subsec_millis())
+            let days = (seconds / 86_400) as i64;
+            let day_seconds = seconds % 86_400;
+            let z = days + 719_468;
+            let era = z.div_euclid(146_097);
+            let day_of_era = z - era * 146_097;
+            let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524
+                - day_of_era / 146_096)
+                / 365;
+            let mut year = year_of_era + era * 400;
+            let day_of_year =
+                day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+            let month_part = (5 * day_of_year + 2) / 153;
+            let day = day_of_year - (153 * month_part + 2) / 5 + 1;
+            let month = month_part + if month_part < 10 { 3 } else { -9 };
+            year += i64::from(month <= 2);
+            let hour = day_seconds / 3_600;
+            let minute = day_seconds % 3_600 / 60;
+            let second = day_seconds % 60;
+            format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
         }
         Err(_) => "时间戳不可用".to_owned(),
+    }
+}
+
+/// Human-readable session title for both newly recorded sessions and legacy
+/// rows whose stored names embed a raw Unix timestamp.
+fn session_display_name(session: &StoredSession) -> String {
+    let raw = session.name.trim();
+    if let Some((prefix, token)) = raw.rsplit_once(' ')
+        && token.len() >= 9
+        && token.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return format!("{prefix} · {}", format_time(session.started_at));
+    }
+    if raw.is_empty() {
+        format!("会话 #{}", session.session_id)
+    } else {
+        raw.to_owned()
     }
 }
 
@@ -8437,7 +11513,8 @@ mod tests {
         TraceLensApp {
             page: Page::Dashboard,
             theme: ThemeMode::Dark,
-            accent_rgb: [82, 164, 255],
+            accent_rgb: crate::theme::ACCENT_ION,
+            reduce_motion: false,
             command_open: false,
             command_query: String::new(),
             command_focus_requested: false,
@@ -8634,6 +11711,7 @@ mod tests {
                 Page::FileSystem,
                 Page::Timeline,
             ],
+            reduce_motion: false,
         }
         .normalized();
         assert_eq!(preferences.recent_pages.len(), 5);
@@ -8647,6 +11725,21 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    #[test]
+    fn legacy_default_accent_migrates_to_ion_cyan() {
+        let preferences = super::UiPreferences {
+            theme: super::ThemeSettings {
+                mode: ThemeMode::Dark,
+                accent_rgb: crate::theme::LEGACY_DEFAULT_ACCENT,
+            },
+            page: Page::Dashboard,
+            recent_pages: vec![Page::Dashboard],
+            reduce_motion: false,
+        }
+        .normalized();
+        assert_eq!(preferences.theme.accent_rgb, crate::theme::ACCENT_ION);
     }
 
     #[test]
@@ -8668,12 +11761,149 @@ mod tests {
             },
             page: Page::NetworkLab,
             recent_pages: vec![Page::NetworkLab, Page::Dashboard],
+            reduce_motion: true,
         };
         let encoded = serde_json::to_string(&preferences).unwrap();
         let decoded: super::UiPreferences = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded.theme, preferences.theme);
         assert_eq!(decoded.page, preferences.page);
         assert_eq!(decoded.recent_pages, preferences.recent_pages);
+        assert!(decoded.reduce_motion);
+    }
+
+    #[test]
+    fn legacy_preferences_default_reduce_motion_to_false() {
+        let legacy = r#"{
+            "theme": {"mode": "Dark", "accent_rgb": [91, 200, 214]},
+            "page": "Dashboard",
+            "recent_pages": ["Dashboard"]
+        }"#;
+        let decoded: super::UiPreferences = serde_json::from_str(legacy).unwrap();
+        assert!(
+            !decoded.reduce_motion,
+            "旧偏好没有减少动态效果字段时应默认关闭"
+        );
+        assert_eq!(decoded.page, Page::Dashboard);
+
+        let enabled = super::UiPreferences {
+            reduce_motion: true,
+            ..super::UiPreferences::default()
+        };
+        let encoded = serde_json::to_string(&enabled).unwrap();
+        let round_trip: super::UiPreferences = serde_json::from_str(&encoded).unwrap();
+        assert!(round_trip.reduce_motion);
+        assert_eq!(round_trip.recent_pages, vec![Page::Dashboard]);
+    }
+
+    #[test]
+    fn every_page_has_a_distinct_vector_icon() {
+        let mut icons = std::collections::HashSet::new();
+        for (page, _, _) in Page::ALL {
+            assert!(
+                icons.insert(super::page_icon(page)),
+                "{page:?} 应映射到唯一矢量图标"
+            );
+        }
+        assert_eq!(icons.len(), Page::ALL.len());
+    }
+
+    #[test]
+    fn accent_presets_exclude_the_old_purple_and_keep_ion_cyan() {
+        assert!(
+            crate::theme::ACCENT_PRESETS
+                .iter()
+                .any(|(_, rgb)| *rgb == crate::theme::ACCENT_ION),
+            "离子青应保留在强调色预设中"
+        );
+        for (name, rgb) in crate::theme::ACCENT_PRESETS {
+            assert_ne!(*rgb, [164, 126, 240], "{name} 不应使用旧版紫色预设");
+        }
+    }
+
+    #[test]
+    fn shell_renders_header_sidebar_recent_pages_and_messages() {
+        let context = egui::Context::default();
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            for reduced in [false, true] {
+                let mut app = app_for_test();
+                app.theme = mode;
+                app.reduce_motion = reduced;
+                app.error_message = Some("会话列表查询失败".to_owned());
+                app.info_message = Some("会话 1 的进程分析已完成".to_owned());
+                app.recent_pages = vec![Page::NetworkLab, Page::Dashboard, Page::Settings];
+                let output = context.run_ui(egui::RawInput::default(), |ui| {
+                    egui::Panel::top("shell_header").show(ui, |ui| app.render_header(ui));
+                    egui::Panel::left("shell_nav").show(ui, |ui| app.render_sidebar(ui));
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        app.render_messages(ui);
+                        app.render_recent_pages(ui);
+                    });
+                });
+                assert!(
+                    !output.shapes.is_empty(),
+                    "{mode:?} reduced={reduced} 外壳应绘制内容"
+                );
+                // Messages are one-shot banners: consumed after the first frame.
+                assert!(app.error_message.is_none());
+                assert!(app.info_message.is_none());
+                output.drop_without_applying_deltas();
+            }
+        }
+    }
+
+    #[test]
+    fn every_page_renders_with_reduced_motion_enabled() {
+        let context = egui::Context::default();
+        let mut app = app_for_test();
+        app.reduce_motion = true;
+        ThemeMode::Dark.apply_with_options(&context, app.accent_rgb, true);
+        for (page, _, _) in Page::ALL {
+            app.page = page;
+            let output = context.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.render_page(ui);
+                });
+            });
+            assert!(
+                !output.shapes.is_empty(),
+                "{page:?} 应在减少动态效果时继续绘制"
+            );
+            output.drop_without_applying_deltas();
+        }
+        assert!(crate::theme::reduce_motion(&context));
+    }
+
+    #[test]
+    fn dashboard_signal_hero_renders_real_live_counters_and_sessions() {
+        let context = egui::Context::default();
+        let mut app = app_for_test();
+        app.page = Page::Dashboard;
+        app.sessions = vec![
+            test_session(1, SessionState::Recording),
+            test_session(2, SessionState::Completed),
+        ];
+        app.stats = tracelens_storage::StorageStats {
+            submitted_events: 120,
+            persisted_events: 120,
+            dropped_events: 0,
+            ..Default::default()
+        };
+        app.last_status_text = "录制中 · 会话 1".to_owned();
+        ThemeMode::Dark.apply_with_options(&context, app.accent_rgb, false);
+        let output = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1000.0, 820.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| app.render_dashboard(ui));
+            },
+        );
+        assert!(!output.shapes.is_empty());
+        output.drop_without_applying_deltas();
     }
 
     #[test]
@@ -9638,7 +12868,12 @@ mod tests {
 
     #[test]
     fn restored_pages_initialize_when_storage_becomes_ready() {
-        for page in [Page::FileSystem, Page::NetworkLab, Page::PerformanceLab] {
+        for page in [
+            Page::FileSystem,
+            Page::NetworkLab,
+            Page::SystemMonitor,
+            Page::PerformanceLab,
+        ] {
             let directory = TestDirectory::new();
             let service = StorageService::start(StorageServiceOptions::new(
                 directory.0.join("restored-page.sqlite3"),
@@ -9691,6 +12926,12 @@ mod tests {
                     assert!(
                         app.monitor_runs_reply.is_some() || !app.monitor_runs.is_empty(),
                         "Performance Lab monitor runs were not requested"
+                    );
+                }
+                Page::SystemMonitor => {
+                    assert!(
+                        app.monitor_runs_reply.is_some() || !app.monitor_runs.is_empty(),
+                        "System Monitor monitor runs were not requested"
                     );
                 }
                 other => panic!("unexpected restored page {other:?}"),

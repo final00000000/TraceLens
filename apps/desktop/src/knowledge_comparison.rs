@@ -1,7 +1,15 @@
 use std::collections::BTreeMap;
 
+use eframe::egui::{self, Label};
+use tracelens_analysis::Severity;
 use tracelens_analysis::rules::{DiagnosticSourceState, RuleExecutionState};
 use tracelens_storage::{StoredDiagnosticHistory, StoredDiagnosticTask};
+
+use crate::theme::{Palette, Tone};
+use crate::ui_kit::{
+    self, Card, IconKind, badge, display_text, divider, heading, info_banner, mono, muted,
+    stat_number, warning_banner,
+};
 
 pub(crate) const MAX_RECORDS: usize = 8;
 
@@ -109,6 +117,144 @@ pub(crate) fn compare(
             .collect();
     }
     result
+}
+
+/// Simplified Chinese label for a diagnostic severity badge.
+pub(crate) fn severity_label(severity: Severity) -> &'static str {
+    match severity {
+        Severity::Informational => "信息",
+        Severity::Warning => "警告",
+        Severity::High => "高",
+    }
+}
+
+/// Semantic tone for a diagnostic severity badge.
+pub(crate) fn severity_tone(severity: Severity) -> Tone {
+    match severity {
+        Severity::Informational => Tone::Neutral,
+        Severity::Warning => Tone::Warning,
+        Severity::High => Tone::Danger,
+    }
+}
+
+/// Render a comparison result: comparability conditions, every withheld-record
+/// limitation as an explicit warning, and side-by-side record cards. A numeric
+/// anomaly count is shown only when [`compare`] actually produced one; otherwise
+/// each card states that no numeric comparison was generated.
+pub(crate) fn render_comparison(ui: &mut egui::Ui, comparison: &Comparison) {
+    let palette = Palette::for_ui(ui);
+    ui.horizontal_wrapped(|ui| {
+        ui.add(Label::new(heading("对比结果").color(palette.text)));
+        let _ = badge(
+            ui,
+            if comparison.matching_windows {
+                "时间窗口一致"
+            } else {
+                "时间窗口不一致"
+            },
+            if comparison.matching_windows {
+                Tone::Success
+            } else {
+                Tone::Warning
+            },
+        );
+        let _ = badge(
+            ui,
+            if comparison.matching_rules {
+                "规则版本一致"
+            } else {
+                "规则版本不一致"
+            },
+            if comparison.matching_rules {
+                Tone::Success
+            } else {
+                Tone::Warning
+            },
+        );
+    });
+    ui.add_space(8.0);
+    for limitation in &comparison.limitations {
+        let _ = warning_banner(ui, limitation.clone());
+        ui.add_space(6.0);
+    }
+    let withheld = comparison.anomaly_matches.is_empty();
+    if comparison.records.is_empty() {
+        let _ = ui_kit::empty_state(
+            ui,
+            IconKind::AdvancedAnalysis,
+            "没有可对比的记录",
+            "未加载到所选的诊断记录。",
+        );
+        return;
+    }
+    for (chunk_index, chunk) in comparison.records.chunks(3).enumerate() {
+        let columns = chunk.len().max(1);
+        ui.columns(columns, |cols| {
+            for (offset, record) in chunk.iter().enumerate() {
+                let column = &mut cols[offset];
+                let _ = Card::new().show(column, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.add(
+                        Label::new(display_text(record.title.clone(), 15.0).color(palette.text))
+                            .wrap(),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let _ = badge(
+                            ui,
+                            severity_label(record.severity),
+                            severity_tone(record.severity),
+                        );
+                        if record.archived {
+                            let _ = badge(ui, "已归档", Tone::Warning);
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.add(
+                        Label::new(
+                            mono(format!("任务 {}", record.task_id))
+                                .size(12.0)
+                                .color(palette.text_secondary),
+                        )
+                        .wrap(),
+                    );
+                    ui.add(
+                        Label::new(
+                            mono(format!("历史 #{}", record.history_id))
+                                .size(12.0)
+                                .color(palette.text_muted),
+                        )
+                        .wrap(),
+                    );
+                    ui.add(Label::new(muted(format!("场景 {}", record.scenario_id))).wrap());
+                    ui.add_space(10.0);
+                    let _ = divider(ui);
+                    if let Some(matches) = comparison.anomaly_matches.get(chunk_index * 3 + offset)
+                    {
+                        ui.add(Label::new(muted("匹配的规则观察")));
+                        ui.add(Label::new(
+                            stat_number(matches.to_string()).color(palette.accent),
+                        ));
+                    } else {
+                        let _ = badge(ui, "未生成数值对比", Tone::Warning);
+                        ui.add_space(4.0);
+                        ui.add(
+                            Label::new(muted(if comparison.limitations.is_empty() {
+                                "报告中不包含兼容的指标序列。"
+                            } else {
+                                "原因见上方限制说明。"
+                            }))
+                            .wrap(),
+                        );
+                    }
+                });
+            }
+        });
+        ui.add_space(8.0);
+    }
+    if withheld && comparison.limitations.is_empty() {
+        let _ = info_banner(ui, "未生成数值对比。报告中不包含兼容的指标序列。");
+    }
 }
 
 #[cfg(test)]

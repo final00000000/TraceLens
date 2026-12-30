@@ -2,7 +2,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use eframe::egui;
+use eframe::egui::{self, Label};
 use tracelens_collector::{
     BoundedRateWindow, CapabilityState, CollectionPreset, CollectorCapability, CollectorConfig,
     CollectorId, CollectorManager, CollectorMetrics, CollectorStatus, RecoveryStatus,
@@ -14,6 +14,15 @@ use tracelens_metrics::{CollectionStatus, MetricGroup, MetricSource};
 use tracelens_platform_windows::WindowsMetricSource;
 use tracelens_storage::{
     MetricStorageStats, NetworkCollectorLiveStatus, StorageStats, StoredSession,
+};
+
+use crate::theme::Palette;
+use crate::ui_icons::{IconKind, paint_icon};
+use crate::ui_kit::{
+    Tone, animated_count, badge, banner, body_small, collapsible, divider, empty_state,
+    error_banner, format_count, info_banner, live_dot, loading_state, mono, muted, page_header,
+    panel, pill_button, primary_button_icon, secondary_button_icon, section, section_label,
+    stat_tile, success_banner,
 };
 
 pub enum DataSourcesAction {
@@ -531,250 +540,539 @@ impl DataSourcesCenter {
             network.unwrap_or(&default_network),
             metrics_active,
         );
+        let palette = Palette::for_ui(ui);
         let mut action = None;
-        ui.heading("数据源");
-        ui.label("采集器健康状态与实测数据质量计数器。能力状态与生命周期状态相互独立。");
+        let network_running = network.is_some_and(|status| status.running);
+        let live_active = metrics_active || active_session.is_some() || network_running;
+
+        let _ = page_header(
+            ui,
+            "数据源",
+            "采集器健康状态与实测数据质量计数器。能力状态与生命周期状态相互独立。",
+            |ui| {
+                if primary_button_icon(ui, IconKind::Play, "开始所选预设").clicked() {
+                    action = Some(DataSourcesAction::StartPreset);
+                }
+            },
+        );
+
         if let Some(environment) = &self.environment {
-            ui.label(format!("主机环境 · {environment}"));
+            ui.horizontal_wrapped(|ui| {
+                let _ = paint_icon(ui, IconKind::SystemMonitor, 14.0, palette.text_muted);
+                ui.add(Label::new(muted(format!("主机环境 · {environment}"))).wrap());
+            });
+            ui.add_space(8.0);
         }
-        ui.add_space(8.0);
 
-        ui.horizontal(|ui| {
-            ui.label("采集预设");
-            egui::ComboBox::from_id_salt("data_source_preset")
-                .selected_text(preset_label(self.selected_preset))
-                .show_ui(ui, |ui| {
-                    for preset in CollectionPreset::ALL {
-                        ui.selectable_value(
-                            &mut self.selected_preset,
-                            preset,
-                            preset_label(preset),
-                        );
+        let _ = panel(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.add(Label::new(section_label("采集预设")));
+                if live_active {
+                    let _ = live_dot(ui, true, false);
+                    let _ = badge(ui, "采集进行中", Tone::Success);
+                } else {
+                    let _ = badge(ui, "空闲", Tone::Neutral);
+                }
+            });
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                for preset in CollectionPreset::ALL {
+                    if pill_button(ui, preset_label(preset), self.selected_preset == preset)
+                        .clicked()
+                    {
+                        self.selected_preset = preset;
                     }
-                });
-            if ui
-                .add_enabled(self.probe_reply.is_none(), egui::Button::new("探测能力"))
-                .clicked()
-            {
-                self.request_capability_probe();
-            }
-            if self.probe_reply.is_some() {
-                ui.spinner();
-            }
-        });
+                }
+            });
 
-        let config = self.selected_config();
-        let provider_count = config
-            .enabled_sources
-            .iter()
-            .filter(|id| {
-                matches!(
-                    id,
-                    CollectorId::ProcessEtw | CollectorId::FileIoEtw | CollectorId::NetworkEtw
-                )
-            })
-            .count();
-        ui.label(format!(
-            "预设包含 {} 个数据源 · 队列容量 {} · 指标间隔 CPU {}s / 内存 {}s / 磁盘 {}s / 网络 {}s / GPU {}s · 时长 {}（从此页面开始） · 指标保留 {}",
-            config.enabled_sources.len(),
-            config.queue_capacity,
-            config.sampling.cpu.as_secs(),
-            config.sampling.memory.as_secs(),
-            config.sampling.disk.as_secs(),
-            config.sampling.network.as_secs(),
-            config.sampling.gpu.as_secs(),
-            config.duration.map_or_else(|| "不限".to_owned(), |value| format!("{} 分钟", value.as_secs() / 60)),
-            config.history_retention.map_or_else(|| "保持不变".to_owned(), |value| format!("{} 天", value.as_secs() / 86_400)),
-        ));
-        ui.label(format!(
-            "已配置的数据源：{}",
-            config
+            let config = self.selected_config();
+            let provider_count = config
                 .enabled_sources
                 .iter()
-                .map(|id| collector_label(*id))
-                .collect::<Vec<_>>()
-                .join(" · ")
-        ));
-        if config.enabled_sources.contains(&CollectorId::UsnJournal) {
-            ui.label(
-                "USN 日志为只读且按需访问。选择或启动预设不会读取、持续轮询、创建或修改该日志。",
+                .filter(|id| {
+                    matches!(
+                        id,
+                        CollectorId::ProcessEtw | CollectorId::FileIoEtw | CollectorId::NetworkEtw
+                    )
+                })
+                .count();
+            let has_metric_sources = config.enabled_sources.iter().any(|id| {
+                matches!(
+                    id,
+                    CollectorId::CpuMetrics
+                        | CollectorId::MemoryMetrics
+                        | CollectorId::DiskMetrics
+                        | CollectorId::NetworkInterfaceMetrics
+                        | CollectorId::GpuMetrics
+                )
+            });
+
+            ui.add_space(10.0);
+            ui.add(
+                Label::new(
+                    body_small(format!(
+                        "预设包含 {} 个数据源 · 队列容量 {} · 指标间隔 CPU {}s / 内存 {}s / 磁盘 {}s / 网络 {}s / GPU {}s · 时长 {}（从此页面开始） · 指标保留 {}",
+                        config.enabled_sources.len(),
+                        config.queue_capacity,
+                        config.sampling.cpu.as_secs(),
+                        config.sampling.memory.as_secs(),
+                        config.sampling.disk.as_secs(),
+                        config.sampling.network.as_secs(),
+                        config.sampling.gpu.as_secs(),
+                        config.duration.map_or_else(|| "不限".to_owned(), |value| format!("{} 分钟", value.as_secs() / 60)),
+                        config.history_retention.map_or_else(|| "保持不变".to_owned(), |value| format!("{} 天", value.as_secs() / 86_400)),
+                    ))
+                    .color(palette.text_secondary),
+                )
+                .wrap(),
             );
-        }
-        ui.horizontal(|ui| {
-            if ui.button("开始所选预设").clicked() {
-                action = Some(DataSourcesAction::StartPreset);
+            ui.add_space(4.0);
+            ui.add(
+                Label::new(
+                    muted(format!(
+                        "已配置的数据源：{}",
+                        config
+                            .enabled_sources
+                            .iter()
+                            .map(|id| collector_label(*id))
+                            .collect::<Vec<_>>()
+                            .join(" · ")
+                    ))
+                    .color(palette.text_secondary),
+                )
+                .wrap(),
+            );
+            if config.enabled_sources.contains(&CollectorId::UsnJournal) {
+                ui.add_space(8.0);
+                let _ = info_banner(
+                    ui,
+                    "USN 日志为只读且按需访问。选择或启动预设不会读取、持续轮询、创建或修改该日志。",
+                );
             }
-            if ui.button("停止活动采集器").clicked() {
-                action = Some(DataSourcesAction::StopPreset);
+
+            ui.add_space(12.0);
+            ui.horizontal_wrapped(|ui| {
+                if secondary_button_icon(ui, IconKind::Stop, "停止活动采集器").clicked() {
+                    action = Some(DataSourcesAction::StopPreset);
+                }
+                let probing = self.probe_reply.is_some();
+                let probe_label = if probing {
+                    "探测中…"
+                } else {
+                    "探测能力"
+                };
+                let probe_clicked = ui
+                    .add_enabled_ui(!probing, |ui| {
+                        secondary_button_icon(ui, IconKind::Refresh, probe_label)
+                    })
+                    .inner
+                    .clicked();
+                if probe_clicked {
+                    self.request_capability_probe();
+                }
+                if let Some(checked) = self.last_probe_at {
+                    ui.add(Label::new(muted(format!(
+                        "能力探测完成于 {}",
+                        format_time(checked)
+                    ))));
+                }
+            });
+            if live_active {
+                ui.add_space(10.0);
+                let _ = success_banner(ui, "在页面间导航时采集仍保持活动。");
+            }
+            if provider_count > 0 || has_metric_sources {
+                ui.add_space(8.0);
+                let _ = collapsible(
+                    ui,
+                    "data_sources_runtime_notes",
+                    "运行时边界说明",
+                    false,
+                    |ui| {
+                        if provider_count > 0 {
+                            ui.add(
+                                Label::new(
+                                    body_small("当前运行时将进程、内核 FileIo 与网络 ETW 作为一个实时采集整体启动。目前尚无法从预设中单独启用各个 ETW 提供程序。本次会话使用所选的有界采集器队列容量。")
+                                        .color(palette.text_secondary),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        if provider_count > 0 && has_metric_sources {
+                            ui.add_space(6.0);
+                        }
+                        if has_metric_sources {
+                            ui.add(
+                                Label::new(
+                                    body_small("当前指标运行时统一启动共享的 CPU、内存、磁盘、网络接口与 GPU 采样计划。专用预设可调整采样间隔，但目前尚无法只启用单个指标组。")
+                                        .color(palette.text_secondary),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    },
+                );
             }
         });
-        if provider_count > 0 {
-            ui.label("当前运行时将进程、内核 FileIo 与网络 ETW 作为一个实时采集整体启动。目前尚无法从预设中单独启用各个 ETW 提供程序。本次会话使用所选的有界采集器队列容量。");
-        }
-        if config.enabled_sources.iter().any(|id| {
-            matches!(
-                id,
-                CollectorId::CpuMetrics
-                    | CollectorId::MemoryMetrics
-                    | CollectorId::DiskMetrics
-                    | CollectorId::NetworkInterfaceMetrics
-                    | CollectorId::GpuMetrics
-            )
-        }) {
-            ui.label("当前指标运行时统一启动共享的 CPU、内存、磁盘、网络接口与 GPU 采样计划。专用预设可调整采样间隔，但目前尚无法只启用单个指标组。");
-        }
-        if metrics_active || active_session.is_some() {
-            ui.colored_label(
-                egui::Color32::from_rgb(84, 204, 137),
-                "在页面间导航时采集仍保持活动。",
-            );
+
+        if let Some(error) = &self.probe_error {
+            let _ = error_banner(ui, error);
+            ui.add_space(8.0);
         }
         if let Some(message) = &self.last_action {
-            ui.label(message);
+            let _ = banner(ui, action_message_tone(message), message);
+            ui.add_space(8.0);
         }
-        if let Some(error) = &self.probe_error {
-            ui.colored_label(egui::Color32::from_rgb(230, 95, 95), error);
-        }
-        if let Some(checked) = self.last_probe_at {
-            ui.label(format!("能力探测完成于 {}", format_time(checked)));
-        }
-        ui.add_space(10.0);
 
-        ui.group(|ui| {
-            ui.heading("采集器状态");
-            egui::Grid::new("data_source_rows")
-                .num_columns(4)
-                .striped(true)
-                .show(ui, |ui| {
-                    ui.strong("来源");
-                    ui.strong("能力");
-                    ui.strong("状态");
-                    ui.strong("来源与详情");
-                    ui.end_row();
-                    for id in CollectorId::ALL {
-                        if self.manager.descriptor(id).is_none() {
-                            continue;
-                        }
-                        let capability = self.manager.capability(id);
-                        let health = self.manager.health(id);
-                        ui.label(collector_label(id));
-                        if let Some(capability) = capability {
-                            ui.colored_label(
-                                capability_color(capability.state),
-                                capability_state_label(capability.state),
-                            );
-                        } else {
-                            ui.label("未检查");
-                        }
-                        ui.label(
-                            health
-                                .map_or("未检查", |value| collector_status_label(value.status)),
-                        );
-                        let details = capability
-                            .map(|value| value.detail.as_str())
-                            .unwrap_or("能力信息不可用。");
-                        ui.vertical(|ui| {
-                            ui.label(source_description_label(id));
-                            ui.label(egui::RichText::new(details).small());
-                            if let Some(error) =
-                                health.and_then(|value| value.last_error.as_deref())
-                            {
-                                ui.colored_label(egui::Color32::from_rgb(230, 95, 95), error);
-                            }
-                            if let Some(health) = health {
-                                ui.label(format!(
-                                    "自动恢复 · {}",
-                                    recovery_label(health.automatic_recovery)
-                                ));
-                            }
-                        });
-                        ui.end_row();
-                    }
-                });
+        let _ = section(ui, "采集器状态", |ui| {
+            if self.probe_reply.is_some() && self.last_probe_at.is_none() {
+                let _ = loading_state(ui, "正在探测采集能力…");
+                ui.add_space(8.0);
+            }
+            let _ = panel(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                render_collector_group(
+                    ui,
+                    &self.manager,
+                    "ETW 采集器",
+                    &[
+                        CollectorId::ProcessEtw,
+                        CollectorId::ThreadEtw,
+                        CollectorId::FileIoEtw,
+                        CollectorId::NetworkEtw,
+                    ],
+                );
+                render_collector_group(
+                    ui,
+                    &self.manager,
+                    "系统指标",
+                    &[
+                        CollectorId::CpuMetrics,
+                        CollectorId::MemoryMetrics,
+                        CollectorId::DiskMetrics,
+                        CollectorId::NetworkInterfaceMetrics,
+                        CollectorId::GpuMetrics,
+                    ],
+                );
+                render_collector_group(ui, &self.manager, "按需来源", &[CollectorId::UsnJournal]);
+            });
         });
 
-        ui.add_space(10.0);
-        ui.group(|ui| {
-            ui.heading("数据质量");
-            if let Some(storage) = storage {
-                ui.label(format!(
-                    "事件存储 · 已提交 {} · 已持久化 {} · 已丢弃 {} · 写入失败 {} · 写入错误 {}",
-                    storage.submitted_events,
-                    storage.persisted_events,
-                    storage.dropped_events,
-                    storage.write_failed_events,
-                    storage.write_errors,
-                ));
-                if let Some(error) = &storage.last_error {
-                    ui.colored_label(egui::Color32::from_rgb(230, 95, 95), format!("最新存储错误 · {error}"));
-                }
-            }
-            if let Some(metrics) = metric_storage {
-                ui.label(format!(
-                    "指标存储 · 已提交 {} · 已持久化 {} · 已丢弃 {} · 写入失败 {} · 写入错误 {}",
-                    metrics.submitted_samples,
-                    metrics.persisted_samples,
-                    metrics.dropped_samples,
-                    metrics.write_failed_samples,
-                    metrics.write_errors,
-                ));
-                if let Some(error) = &metrics.last_error {
-                    ui.colored_label(egui::Color32::from_rgb(230, 95, 95), format!("最新指标存储错误 · {error}"));
-                }
-            }
-            if let Some(network) = network {
-                ui.label(format!(
-                    "网络 ETW · 可用：{} · 运行中：{} · ETW 丢失 {} · 回调队列丢弃 {} · 解码失败 {}",
-                    bool_label(network.available),
-                    bool_label(network.running),
-                    network.collector.etw_events_lost,
-                    network.collector.queue_dropped_events,
-                    network.collector.decode_errors,
-                ));
-            }
-            if let Some(rate) = self
-                .manager
-                .health(CollectorId::NetworkEtw)
-                .and_then(|health| health.metrics.event_rate_per_second)
+        let _ = section(ui, "数据质量", |ui| {
+            if storage.is_none()
+                && metric_storage.is_none()
+                && network.is_none()
+                && active_session.is_none()
             {
-                ui.label(format!(
-                    "网络 ETW 回调速率 · {rate:.1} 事件/s（仅在此页面渲染时观测）"
-                ));
+                let _ = empty_state(
+                    ui,
+                    IconKind::Database,
+                    "暂无质量数据",
+                    "尚未加载存储统计、网络 ETW 或活动会话。",
+                );
             }
-            if let Some(session) = active_session {
-                ui.label(format!(
-                    "活动 Process/FileIo ETW 会话 {} · 已持久化进程事件 {} · ETW 丢失 {} · ETW 日志缓冲区丢失 {} · 实时缓冲区丢失 {} · 采集器队列丢弃 {} · 存储队列丢弃 {} · 解析失败 {} · 回调 panic {}",
-                    session.session_id,
-                    session.event_count,
-                    session.etw_events_lost,
-                    session.etw_log_buffers_lost,
-                    session.etw_realtime_buffers_lost,
-                    session.collector_queue_drops,
-                    session.storage_queue_drops,
-                    session.decode_errors,
-                    session.callback_panics,
-                ));
-                if let Some(error) = &session.last_error {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(230, 95, 95),
-                        format!("Process/FileIo ETW 会话错误 · {error}"),
+
+            if let Some(storage) = storage {
+                let persisted = quality_count(ui, "event_persisted", storage.persisted_events);
+                let dropped = quality_count(ui, "event_dropped", storage.dropped_events);
+                let write_failed =
+                    quality_count(ui, "event_write_failed", storage.write_failed_events);
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(Label::new(section_label("事件存储")));
+                    ui.add(Label::new(
+                        muted(format!(
+                            "已提交 {} · 写入错误 {}",
+                            format_count(storage.submitted_events),
+                            format_count(storage.write_errors)
+                        ))
+                        .color(palette.text_secondary),
+                    ));
+                });
+                ui.add_space(8.0);
+                ui.columns(3, |columns| {
+                    let _ = stat_tile(
+                        &mut columns[0],
+                        "已持久化",
+                        persisted,
+                        "事件已写入本地存储",
+                        Tone::Accent,
                     );
+                    let _ = stat_tile(
+                        &mut columns[1],
+                        "已丢弃",
+                        dropped,
+                        "未能持久化的事件",
+                        if storage.dropped_events > 0 {
+                            Tone::Warning
+                        } else {
+                            Tone::Neutral
+                        },
+                    );
+                    let _ = stat_tile(
+                        &mut columns[2],
+                        "写入失败",
+                        write_failed,
+                        "写入存储失败的事件",
+                        if storage.write_failed_events > 0 {
+                            Tone::Danger
+                        } else {
+                            Tone::Neutral
+                        },
+                    );
+                });
+                if let Some(error) = &storage.last_error {
+                    ui.add_space(8.0);
+                    let _ = error_banner(ui, format!("最新存储错误 · {error}"));
                 }
+                ui.add_space(12.0);
             }
-            ui.label("不计算综合质量分数。");
-            ui.label("Process/FileIo 会话的丢失与失败计数器为汇总值，无法按提供程序拆分。按指标的新鲜度/失败情况、最近一次成功指标采集时间，以及当前队列深度、端到端延迟、时间戳异常、重复、关联失败和完整覆盖缺口均未插桩，也不会从其他计数器推断。");
+
+            if let Some(metrics) = metric_storage {
+                let persisted = quality_count(ui, "metric_persisted", metrics.persisted_samples);
+                let dropped = quality_count(ui, "metric_dropped", metrics.dropped_samples);
+                let write_failed =
+                    quality_count(ui, "metric_write_failed", metrics.write_failed_samples);
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(Label::new(section_label("指标存储")));
+                    ui.add(Label::new(
+                        muted(format!(
+                            "已提交 {} · 写入错误 {}",
+                            format_count(metrics.submitted_samples),
+                            format_count(metrics.write_errors)
+                        ))
+                        .color(palette.text_secondary),
+                    ));
+                });
+                ui.add_space(8.0);
+                ui.columns(3, |columns| {
+                    let _ = stat_tile(
+                        &mut columns[0],
+                        "已持久化",
+                        persisted,
+                        "指标样本已写入本地存储",
+                        Tone::Accent,
+                    );
+                    let _ = stat_tile(
+                        &mut columns[1],
+                        "已丢弃",
+                        dropped,
+                        "未能持久化的指标样本",
+                        if metrics.dropped_samples > 0 {
+                            Tone::Warning
+                        } else {
+                            Tone::Neutral
+                        },
+                    );
+                    let _ = stat_tile(
+                        &mut columns[2],
+                        "写入失败",
+                        write_failed,
+                        "写入存储失败的指标样本",
+                        if metrics.write_failed_samples > 0 {
+                            Tone::Danger
+                        } else {
+                            Tone::Neutral
+                        },
+                    );
+                });
+                if let Some(error) = &metrics.last_error {
+                    ui.add_space(8.0);
+                    let _ = error_banner(ui, format!("最新指标存储错误 · {error}"));
+                }
+                ui.add_space(12.0);
+            }
+
+            if let Some(network) = network {
+                let etw_lost = quality_count(
+                    ui,
+                    "network_etw_lost",
+                    u64::from(network.collector.etw_events_lost),
+                );
+                let queue_dropped = quality_count(
+                    ui,
+                    "network_queue_dropped",
+                    network.collector.queue_dropped_events,
+                );
+                let decode_errors =
+                    quality_count(ui, "network_decode_errors", network.collector.decode_errors);
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(Label::new(section_label("网络 ETW")));
+                    let _ = badge(
+                        ui,
+                        if network.available {
+                            "可用"
+                        } else {
+                            "不可用"
+                        },
+                        if network.available {
+                            Tone::Success
+                        } else {
+                            Tone::Warning
+                        },
+                    );
+                    let _ = badge(
+                        ui,
+                        if network.running {
+                            "运行中"
+                        } else {
+                            "未运行"
+                        },
+                        if network.running {
+                            Tone::Success
+                        } else {
+                            Tone::Neutral
+                        },
+                    );
+                });
+                ui.add_space(8.0);
+                ui.columns(3, |columns| {
+                    let _ = stat_tile(
+                        &mut columns[0],
+                        "ETW 丢失",
+                        etw_lost,
+                        "ETW 提供程序报告的丢失事件",
+                        if u64::from(network.collector.etw_events_lost) > 0 {
+                            Tone::Warning
+                        } else {
+                            Tone::Neutral
+                        },
+                    );
+                    let _ = stat_tile(
+                        &mut columns[1],
+                        "回调队列丢弃",
+                        queue_dropped,
+                        "回调队列丢弃的事件",
+                        if network.collector.queue_dropped_events > 0 {
+                            Tone::Warning
+                        } else {
+                            Tone::Neutral
+                        },
+                    );
+                    let _ = stat_tile(
+                        &mut columns[2],
+                        "解码失败",
+                        decode_errors,
+                        "网络事件解码失败",
+                        if network.collector.decode_errors > 0 {
+                            Tone::Warning
+                        } else {
+                            Tone::Neutral
+                        },
+                    );
+                });
+                if let Some(rate) = self
+                    .manager
+                    .health(CollectorId::NetworkEtw)
+                    .and_then(|health| health.metrics.event_rate_per_second)
+                {
+                    ui.add_space(8.0);
+                    ui.add(Label::new(
+                        muted(format!(
+                            "网络 ETW 回调速率 · {rate:.1} 事件/s（仅在此页面渲染时观测）"
+                        ))
+                        .color(palette.text_secondary),
+                    ));
+                }
+                ui.add_space(12.0);
+            }
+
+            if let Some(session) = active_session {
+                let persisted = quality_count(ui, "session_persisted", session.event_count);
+                let etw_lost = quality_count(ui, "session_etw_lost", session.etw_events_lost);
+                let collector_drops =
+                    quality_count(ui, "session_collector_drops", session.collector_queue_drops);
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(Label::new(section_label("活动 Process/FileIo ETW 会话")));
+                    ui.add(Label::new(
+                        mono(format!("#{}", session.session_id)).color(palette.text),
+                    ));
+                    let _ = badge(ui, "录制中", Tone::Success);
+                });
+                ui.add_space(8.0);
+                ui.columns(3, |columns| {
+                    let _ = stat_tile(
+                        &mut columns[0],
+                        "已持久化进程事件",
+                        persisted,
+                        "活动会话已持久化的进程事件",
+                        Tone::Accent,
+                    );
+                    let _ = stat_tile(
+                        &mut columns[1],
+                        "ETW 丢失",
+                        etw_lost,
+                        "活动会话的 ETW 丢失事件",
+                        if session.etw_events_lost > 0 {
+                            Tone::Warning
+                        } else {
+                            Tone::Neutral
+                        },
+                    );
+                    let _ = stat_tile(
+                        &mut columns[2],
+                        "采集器队列丢弃",
+                        collector_drops,
+                        "活动会话采集器队列丢弃",
+                        if session.collector_queue_drops > 0 {
+                            Tone::Warning
+                        } else {
+                            Tone::Neutral
+                        },
+                    );
+                });
+                ui.add_space(8.0);
+                ui.add(
+                    Label::new(
+                        muted(format!(
+                            "ETW 日志缓冲区丢失 {} · 实时缓冲区丢失 {} · 存储队列丢弃 {} · 解析失败 {} · 回调 panic {}",
+                            format_count(session.etw_log_buffers_lost),
+                            format_count(session.etw_realtime_buffers_lost),
+                            format_count(session.storage_queue_drops),
+                            format_count(session.decode_errors),
+                            format_count(session.callback_panics),
+                        ))
+                        .color(palette.text_secondary),
+                    )
+                    .wrap(),
+                );
+                if let Some(error) = &session.last_error {
+                    ui.add_space(8.0);
+                    let _ = error_banner(ui, format!("Process/FileIo ETW 会话错误 · {error}"));
+                }
+                ui.add_space(12.0);
+            }
+
+            let _ = divider(ui);
+            ui.add(
+                Label::new(body_small("不计算综合质量分数。").color(palette.text_secondary)).wrap(),
+            );
+            ui.add_space(4.0);
+            ui.add(
+                Label::new(
+                    muted("Process/FileIo 会话的丢失与失败计数器为汇总值，无法按提供程序拆分。按指标的新鲜度/失败情况、最近一次成功指标采集时间，以及当前队列深度、端到端延迟、时间戳异常、重复、关联失败和完整覆盖缺口均未插桩，也不会从其他计数器推断。")
+                        .color(palette.text_muted),
+                )
+                .wrap(),
+            );
         });
 
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if ui.button("打开系统监控").clicked() {
+        ui.horizontal_wrapped(|ui| {
+            if secondary_button_icon(ui, IconKind::SystemMonitor, "打开系统监控").clicked() {
                 action = Some(DataSourcesAction::OpenSystemMonitor);
             }
-            if ui.button("打开文件系统").clicked() {
+            if secondary_button_icon(ui, IconKind::FileSystem, "打开文件系统").clicked() {
                 action = Some(DataSourcesAction::OpenFileSystem);
             }
-        ui.label("线程 ETW 仍不受支持。指标行表示共享采样任务的状态，而非各组的新鲜度或成功值。GPU 与设备专属计数器仅通过实际指标样本验证。");
         });
+        ui.add_space(8.0);
+        ui.add(
+            Label::new(
+                muted("线程 ETW 仍不受支持。指标行表示共享采样任务的状态，而非各组的新鲜度或成功值。GPU 与设备专属计数器仅通过实际指标样本验证。")
+                    .color(palette.text_muted),
+            )
+            .wrap(),
+        );
         action
     }
 }
@@ -855,19 +1153,120 @@ fn recovery_label(status: RecoveryStatus) -> &'static str {
     }
 }
 
-fn bool_label(value: bool) -> &'static str {
-    if value { "是" } else { "否" }
+fn capability_tone(state: CapabilityState) -> Tone {
+    match state {
+        CapabilityState::Available => Tone::Success,
+        CapabilityState::Degraded => Tone::Warning,
+        CapabilityState::PermissionDenied | CapabilityState::Error => Tone::Danger,
+        CapabilityState::Unavailable | CapabilityState::Unsupported => Tone::Neutral,
+    }
 }
 
-fn capability_color(state: CapabilityState) -> egui::Color32 {
-    match state {
-        CapabilityState::Available => egui::Color32::from_rgb(84, 204, 137),
-        CapabilityState::Degraded => egui::Color32::from_rgb(232, 180, 65),
-        CapabilityState::PermissionDenied => egui::Color32::from_rgb(230, 95, 95),
-        CapabilityState::Unavailable | CapabilityState::Unsupported => {
-            egui::Color32::from_rgb(156, 163, 175)
+fn collector_status_tone(status: CollectorStatus) -> Tone {
+    match status {
+        CollectorStatus::Running => Tone::Success,
+        CollectorStatus::Starting | CollectorStatus::Stopping => Tone::Accent,
+        CollectorStatus::Degraded => Tone::Warning,
+        CollectorStatus::PermissionDenied | CollectorStatus::Failed => Tone::Danger,
+        CollectorStatus::NotChecked | CollectorStatus::Stopped => Tone::Neutral,
+    }
+}
+
+fn action_message_tone(message: &str) -> Tone {
+    if message.contains("无法")
+        || message.contains("失败")
+        || message.contains("错误")
+        || message.contains("未")
+    {
+        Tone::Warning
+    } else {
+        Tone::Accent
+    }
+}
+
+fn quality_count(ui: &egui::Ui, key: &'static str, value: u64) -> String {
+    animated_count(
+        ui,
+        ui.make_persistent_id(("data_sources.quality", key)),
+        value,
+    )
+}
+
+fn render_collector_group(
+    ui: &mut egui::Ui,
+    manager: &CollectorManager,
+    title: &str,
+    ids: &[CollectorId],
+) {
+    let present: Vec<CollectorId> = ids
+        .iter()
+        .copied()
+        .filter(|id| manager.descriptor(*id).is_some())
+        .collect();
+    if present.is_empty() {
+        return;
+    }
+    ui.add(Label::new(section_label(title)));
+    ui.add_space(6.0);
+    for (index, id) in present.into_iter().enumerate() {
+        if index > 0 {
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(6.0);
         }
-        CapabilityState::Error => egui::Color32::from_rgb(230, 95, 95),
+        render_collector_row(ui, manager, id);
+    }
+    ui.add_space(12.0);
+}
+
+fn render_collector_row(ui: &mut egui::Ui, manager: &CollectorManager, id: CollectorId) {
+    let palette = Palette::for_ui(ui);
+    let capability = manager.capability(id);
+    let health = manager.health(id);
+    ui.horizontal_wrapped(|ui| {
+        ui.add(Label::new(
+            body_small(collector_label(id)).color(palette.text),
+        ));
+        match capability {
+            Some(capability) => {
+                let _ = badge(
+                    ui,
+                    capability_state_label(capability.state),
+                    capability_tone(capability.state),
+                );
+            }
+            None => {
+                let _ = badge(ui, "未检查", Tone::Neutral);
+            }
+        }
+        let status = health.map_or(CollectorStatus::NotChecked, |value| value.status);
+        let _ = badge(
+            ui,
+            collector_status_label(status),
+            collector_status_tone(status),
+        );
+        if let Some(health) = health {
+            ui.add(Label::new(
+                muted(format!(
+                    "自动恢复 · {}",
+                    recovery_label(health.automatic_recovery)
+                ))
+                .color(palette.text_muted),
+            ));
+        }
+    });
+    ui.add_space(2.0);
+    ui.add(Label::new(muted(source_description_label(id)).color(palette.text_secondary)).wrap());
+    let details = capability
+        .map(|value| value.detail.as_str())
+        .unwrap_or("能力信息不可用。");
+    ui.add(Label::new(muted(details).color(palette.text_muted)).wrap());
+    if let Some(error) = health.and_then(|value| value.last_error.as_deref()) {
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            let _ = paint_icon(ui, IconKind::Warning, 14.0, palette.danger);
+            ui.add(Label::new(body_small(error).color(palette.danger)).wrap());
+        });
     }
 }
 

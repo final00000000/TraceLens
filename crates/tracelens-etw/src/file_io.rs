@@ -58,8 +58,9 @@ impl std::fmt::Display for FileIoSessionError {
                 let diagnostic = diagnose_etw_start_error(error);
                 write!(
                     formatter,
-                    "start kernel FileIo ETW session: {error} ({}) {}",
+                    "start kernel FileIo ETW session: {error} ({}) {} {}",
                     diagnostic.summary(),
+                    diagnostic.user_message(),
                     diagnostic.recommendation
                 )
             }

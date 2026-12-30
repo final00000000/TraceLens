@@ -6,16 +6,18 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
+use eframe::egui::Label;
 use tracelens_analysis::root_cause::DiagnosticEvidenceReference;
 use tracelens_analysis::rules::{
     DiagnosticSourceCoverage, DiagnosticSourceState, RuleExecutionState,
 };
+use tracelens_analysis::{ConfidenceLevel, Severity};
 use tracelens_assistant::{
     AiProvider, AssistantReport, CancellationToken, CompletionRequest, EvidenceContext,
-    EvidenceRecord, EvidenceReference, KnowledgeIntent, KnowledgeQuestion, KnowledgeRecordKind,
-    MetricObservation, ModelDraft, ModelProvider, ProcessInstanceReference, ProviderConfig,
-    ProviderKind, QueryFilters, QueryPlan, QueryScope, SensitiveDetails, SourceCoverage,
-    SourceCoverageState, SourceKind, assemble_report, build_model_payload,
+    EvidenceRecord, EvidenceReference, EvidenceStrength, KnowledgeIntent, KnowledgeQuestion,
+    KnowledgeRecordKind, MetricObservation, ModelDraft, ModelProvider, ProcessInstanceReference,
+    ProviderConfig, ProviderKind, QueryFilters, QueryPlan, QueryScope, SensitiveDetails,
+    SourceCoverage, SourceCoverageState, SourceKind, assemble_report, build_model_payload,
     classify_knowledge_question, local_evidence_report, plan_query,
 };
 use tracelens_network::ProcessAttribution;
@@ -28,6 +30,14 @@ use tracelens_storage::{
 };
 
 use crate::app::SharedStorage;
+use crate::theme::Palette;
+use crate::ui_icons::{IconKind, paint_icon, paint_icon_at};
+use crate::ui_kit::{
+    Card, Motion, RADIUS_CHIP, RADIUS_CONTROL, Tone, badge, body, body_font, body_small,
+    collapsible, display_text, divider, empty_state, error_banner, ghost_button_icon, heading,
+    info_banner, loading_state, mix, mono, mono_font, muted, page_header, pill_button,
+    primary_button_icon, secondary_button_icon, section_label, warning_banner, with_alpha,
+};
 
 const SESSION_SCAN_LIMIT: usize = 30;
 const RUN_SCAN_LIMIT: usize = 30;
@@ -51,6 +61,22 @@ impl UiProvider {
         (Self::LocalModel, "本地 OpenAI 兼容模型"),
         (Self::ExternalCompatible, "外部 OpenAI 兼容 API"),
     ];
+
+    fn badge_label(self) -> &'static str {
+        match self {
+            Self::LocalEvidenceSummary => "内置本地摘要",
+            Self::LocalModel => "本地模型",
+            Self::ExternalCompatible => "外部 API",
+        }
+    }
+
+    fn tone(self) -> Tone {
+        match self {
+            Self::LocalEvidenceSummary => Tone::Neutral,
+            Self::LocalModel => Tone::Accent,
+            Self::ExternalCompatible => Tone::Signal,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,145 +265,303 @@ impl AssistantCenter {
         }
     }
 
+    fn worker_state_label(&self) -> Option<&'static str> {
+        if self.query_worker.is_some() {
+            Some("后台查询中")
+        } else if self.model_worker.is_some() {
+            Some("模型请求中")
+        } else if self.export_worker.is_some() {
+            Some("本地导出中")
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn render(&mut self, ui: &mut egui::Ui) -> Option<AssistantNavigation> {
         self.poll_workers();
-        ui.heading("AI 助手");
-        ui.label("询问已采集的 TraceLens 数据。内置摘要保持本地运行，不使用模型。");
-        ui.checkbox(&mut self.enabled, "启用 AI 助手");
+        let palette = Palette::for_ui(ui);
+        let request_busy = self.query_worker.is_some() || self.model_worker.is_some();
+        let enabled = self.enabled;
+
+        page_header(
+            ui,
+            "AI 助手",
+            "询问已采集的 TraceLens 数据。内置摘要保持本地运行，不使用模型。",
+            |ui| {
+                if request_busy {
+                    if secondary_button_icon(ui, IconKind::Stop, "取消").clicked() {
+                        self.cancel_workers();
+                        self.status =
+                            "已请求取消。当前进行的有界查询或模型请求正在停止。".to_owned();
+                    }
+                    ui.add_enabled_ui(false, |ui| {
+                        let _ = primary_button_icon(ui, IconKind::Search, "读取已存储证据");
+                    });
+                } else if ui
+                    .add_enabled_ui(enabled, |ui| {
+                        primary_button_icon(ui, IconKind::Search, "读取已存储证据")
+                    })
+                    .inner
+                    .clicked()
+                {
+                    self.start_query();
+                }
+            },
+        );
+
+        let provider = self.provider;
+        let worker_label = self.worker_state_label();
+        let status = self.status.clone();
+        let error = self.error.clone();
+        let credential_status = self.credential_status.clone();
+        let has_error = error.is_some();
+
+        let _ = Card::new()
+            .padding(egui::Margin::symmetric(16, 12))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut self.enabled, "启用 AI 助手");
+                    badge(ui, provider.badge_label(), provider.tone());
+                    match worker_label {
+                        Some(label) => {
+                            badge(ui, label, Tone::Accent);
+                        }
+                        None => {
+                            badge(ui, "空闲", Tone::Neutral);
+                        }
+                    }
+                    if has_error {
+                        badge(ui, "需要处理", Tone::Danger);
+                    }
+                });
+                if !request_busy {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        paint_icon(
+                            ui,
+                            if has_error {
+                                IconKind::Warning
+                            } else {
+                                IconKind::Info
+                            },
+                            14.0,
+                            if has_error {
+                                palette.danger
+                            } else {
+                                palette.text_muted
+                            },
+                        );
+                        ui.add(
+                            Label::new(body_small(status.as_str()).color(palette.text_secondary))
+                                .wrap(),
+                        );
+                    });
+                }
+                if let Some(credential_status) = credential_status.as_deref() {
+                    ui.add_space(2.0);
+                    ui.horizontal_wrapped(|ui| {
+                        paint_icon(ui, IconKind::Shield, 14.0, palette.text_muted);
+                        ui.add(Label::new(muted(credential_status)).wrap());
+                    });
+                }
+            });
+        ui.add_space(12.0);
+
         if !self.enabled {
             self.cancel_workers();
-            ui.label("AI 助手已禁用。ETW 采集、监控、存储和规则诊断仍然可用。");
+            empty_state(
+                ui,
+                IconKind::AiAssistant,
+                "AI 助手已禁用",
+                "ETW 采集、监控、存储和规则诊断仍然可用。",
+            );
             return None;
         }
 
-        ui.add_space(8.0);
-        ui.label("问题");
-        let question_changed = ui
-            .add(
-                egui::TextEdit::multiline(&mut self.question)
-                    .hint_text("刚才电脑为什么突然卡顿？")
-                    .desired_rows(3)
-                    .char_limit(tracelens_assistant::MAX_QUERY_TEXT_BYTES),
+        if let Some(error) = error.as_deref() {
+            error_banner(ui, error);
+            ui.add_space(12.0);
+        }
+
+        let _ = Card::new().show(ui, |ui| {
+            ui.add(Label::new(section_label("问题")));
+            ui.add_space(4.0);
+            let question_changed = multiline_input(
+                ui,
+                "assistant_question",
+                &mut self.question,
+                "刚才电脑为什么突然卡顿？",
+                3,
+                tracelens_assistant::MAX_QUERY_TEXT_BYTES,
             )
             .changed();
-        if question_changed {
-            self.external_consent = false;
-        }
-        ui.small("试试“查询历史诊断”、“查询全部历史案例：CPU”、“重复问题”、“对比历史诊断”或“根据知识库建议进一步采集的数据”。历史记录保留在本设备上。");
-        ui.horizontal(|ui| {
-            ui.label("时间范围");
-            let previous_window = self.window;
-            egui::ComboBox::from_id_salt("assistant_time_range")
-                .selected_text(
-                    AssistantWindow::ALL
-                        .iter()
-                        .find(|(window, _, _)| *window == self.window)
-                        .map(|(_, label, _)| *label)
-                        .unwrap_or("24 小时"),
-                )
-                .show_ui(ui, |ui| {
-                    for (window, label, _) in AssistantWindow::ALL {
-                        ui.selectable_value(&mut self.window, window, label);
+            if question_changed {
+                self.external_consent = false;
+            }
+            ui.add_space(4.0);
+            ui.add(
+                Label::new(muted(
+                    "试试“查询历史诊断”、“查询全部历史案例：CPU”、“重复问题”、“对比历史诊断”或“根据知识库建议进一步采集的数据”。历史记录保留在本设备上。",
+                ))
+                .wrap(),
+            );
+            ui.add_space(10.0);
+            divider(ui);
+            ui.horizontal_wrapped(|ui| {
+                ui.add(Label::new(body_small("时间范围").color(palette.text_secondary)));
+                for (window, label, _) in AssistantWindow::ALL {
+                    if pill_button(ui, label, self.window == window).clicked()
+                        && self.window != window
+                    {
+                        self.window = window;
+                        self.external_consent = false;
                     }
-                });
-            if self.window != previous_window {
-                self.external_consent = false;
-            }
-            ui.label("会话 ID");
-            if ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.session_scope)
-                        .desired_width(75.0)
-                        .hint_text("全部"),
-                )
-                .changed()
-            {
-                self.external_consent = false;
-            }
-            ui.label("监控运行 ID");
-            if ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.run_scope)
-                        .desired_width(75.0)
-                        .hint_text("全部"),
-                )
-                .changed()
-            {
-                self.external_consent = false;
-            }
-            ui.label("PID 筛选");
-            if ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.process_filter)
-                        .desired_width(75.0)
-                        .hint_text("全部"),
-                )
-                .changed()
-            {
-                self.external_consent = false;
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label("提供商");
-            egui::ComboBox::from_id_salt("assistant_provider")
-                .selected_text(
-                    UiProvider::ALL
-                        .iter()
-                        .find(|(provider, _)| *provider == self.provider)
-                        .map(|(_, label)| *label)
-                        .unwrap_or("提供商"),
-                )
-                .show_ui(ui, |ui| {
-                    for (provider, label) in UiProvider::ALL {
-                        if ui
-                            .selectable_value(&mut self.provider, provider, label)
-                            .changed()
-                        {
-                            self.external_consent = false;
-                            self.external_test_consent = false;
-                        }
+                }
+            });
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add(Label::new(body_small("会话 ID").color(palette.text_secondary)));
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.session_scope)
+                            .id_salt("assistant_session_scope")
+                            .desired_width(84.0)
+                            .hint_text("全部"),
+                    )
+                    .changed()
+                {
+                    self.external_consent = false;
+                }
+                ui.add_space(8.0);
+                ui.add(Label::new(
+                    body_small("监控运行 ID").color(palette.text_secondary),
+                ));
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.run_scope)
+                            .id_salt("assistant_run_scope")
+                            .desired_width(84.0)
+                            .hint_text("全部"),
+                    )
+                    .changed()
+                {
+                    self.external_consent = false;
+                }
+                ui.add_space(8.0);
+                ui.add(Label::new(body_small("PID 筛选").color(palette.text_secondary)));
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.process_filter)
+                            .id_salt("assistant_pid_filter")
+                            .desired_width(84.0)
+                            .hint_text("全部"),
+                    )
+                    .changed()
+                {
+                    self.external_consent = false;
+                }
+            });
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add(Label::new(body_small("提供商").color(palette.text_secondary)));
+                for (provider, label) in UiProvider::ALL {
+                    if pill_button(ui, label, self.provider == provider).clicked()
+                        && self.provider != provider
+                    {
+                        self.provider = provider;
+                        self.external_consent = false;
+                        self.external_test_consent = false;
                     }
-                });
-            let busy = self.query_worker.is_some() || self.model_worker.is_some();
-            if ui
-                .add_enabled(!busy, egui::Button::new("读取已存储证据"))
-                .clicked()
-            {
-                self.start_query();
-            }
-            if busy && ui.button("取消").clicked() {
-                self.cancel_workers();
-                self.status = "已请求取消。当前进行的有界查询或模型请求正在停止。".to_owned();
-            }
+                }
+            });
         });
+        ui.add_space(12.0);
 
-        ui.collapsing("提供商配置与隐私", |ui| {
-            self.render_provider_config(ui)
-        });
-        if let Some(status) = &self.credential_status {
-            ui.small(status);
-        }
-        ui.label(&self.status);
-        if let Some(error) = &self.error {
-            ui.colored_label(egui::Color32::LIGHT_RED, error);
+        let _ = Card::new()
+            .padding(egui::Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                collapsible(
+                    ui,
+                    "assistant_provider_config",
+                    "提供商配置与隐私",
+                    false,
+                    |ui| self.render_provider_config(ui),
+                );
+            });
+        ui.add_space(12.0);
+
+        if request_busy {
+            loading_state(ui, status.as_str());
+            ui.add_space(8.0);
         }
 
         if !self.history.is_empty() && self.query_worker.is_none() && self.model_worker.is_none() {
             let mut selected_history = None;
-            ui.collapsing(format!("对话历史 · {}", self.history.len()), |ui| {
-                for (index, entry) in self.history.iter().enumerate().rev().take(20) {
-                    if ui
-                        .small_button(format!(
-                            "{} · {}",
-                            format_timestamp(entry.report.generated_at_unix_ms),
-                            entry.report.question
-                        ))
-                        .clicked()
-                    {
-                        selected_history = Some(index);
-                    }
-                }
-            });
+            let current_generated = self
+                .report
+                .as_ref()
+                .map(|report| report.generated_at_unix_ms);
+            let history_count = self.history.len();
+            let _ = Card::new()
+                .padding(egui::Margin::symmetric(14, 12))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        paint_icon(ui, IconKind::Clock, 16.0, palette.accent);
+                        ui.add(Label::new(
+                            display_text("对话历史", 15.0).color(palette.text),
+                        ));
+                        badge(ui, format!("{history_count} 条"), Tone::Neutral);
+                    });
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("assistant_history_scroll")
+                        .max_height(190.0)
+                        .show(ui, |ui| {
+                            for (index, entry) in self.history.iter().enumerate().rev().take(20) {
+                                let selected =
+                                    current_generated == Some(entry.report.generated_at_unix_ms);
+                                let label = format!(
+                                    "{} · {}",
+                                    format_timestamp(entry.report.generated_at_unix_ms),
+                                    entry.report.question
+                                );
+                                let (response, _) = ghost_row(
+                                    ui,
+                                    ("assistant_history", index),
+                                    selected,
+                                    label,
+                                    |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            paint_icon(
+                                                ui,
+                                                IconKind::Clock,
+                                                13.0,
+                                                palette.text_muted,
+                                            );
+                                            ui.add(Label::new(
+                                                mono(format_timestamp(
+                                                    entry.report.generated_at_unix_ms,
+                                                ))
+                                                .size(11.5)
+                                                .color(palette.text_muted),
+                                            ));
+                                            ui.add(
+                                                Label::new(
+                                                    body_small(entry.report.question.as_str())
+                                                        .color(palette.text),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                    },
+                                );
+                                if response.clicked() {
+                                    selected_history = Some(index);
+                                }
+                            }
+                        });
+                });
+            ui.add_space(12.0);
             if let Some(index) = selected_history
                 && let Some(entry) = self.history.get(index).cloned()
             {
@@ -415,77 +599,107 @@ impl AssistantCenter {
         ui: &mut egui::Ui,
         answer: &KnowledgeAnswer,
     ) -> Option<AssistantNavigation> {
+        let palette = Palette::for_ui(ui);
         let navigation = render_knowledge_answer(ui, answer);
         if self.provider == UiProvider::LocalEvidenceSummary {
-            ui.small("请在提供商配置中选择本地模型，以请求模型生成的历史摘要。");
+            ui.add_space(6.0);
+            ui.add(
+                Label::new(muted(
+                    "请在提供商配置中选择本地模型，以请求模型生成的历史摘要。",
+                ))
+                .wrap(),
+            );
             return navigation;
         }
-        ui.separator();
-        ui.heading("模型辅助历史分析");
-        if ui
-            .checkbox(
-                &mut self.include_sensitive_details,
-                "包含已保存的标题、备注、案例描述、提出的原因和解决方案",
-            )
-            .changed()
-        {
-            self.external_consent = false;
-        }
-        let Some(prepared) = Self::knowledge_model_prepared(
-            answer,
-            self.question.trim(),
-            self.include_sensitive_details,
-        ) else {
-            ui.small("没有可发送用于模型分析的已保存记录。");
-            return navigation;
-        };
-        ui.small(format!(
-            "有界输入 · {} 条已保存记录 · {} 至 {} · 仅已保存数据，不含原始 ETW 负载。",
-            prepared.context.records.len(),
-            format_timestamp(prepared.plan.from_unix_ms),
-            format_timestamp(prepared.plan.through_unix_ms)
-        ));
-        ui.small(if self.include_sensitive_details {
-            "敏感文本已启用。案例描述、已保存备注、解决方案和确认根因文本可能包含个人或系统细节。"
-        } else {
-            "敏感文本已禁用。仅发送已保存记录的标识符、场景、严重程度、时间戳、置信度及是否存在确认元数据。"
-        });
-        match self.provider {
-            UiProvider::LocalModel => {
-                if ui.button("使用本地模型分析已保存知识").clicked() {
-                    self.start_model_request(&prepared, false);
-                }
+        ui.add_space(8.0);
+        let provider = self.provider;
+        let _ = Card::new().show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                paint_icon(ui, IconKind::Sparkles, 17.0, palette.accent);
+                ui.add(Label::new(heading("模型辅助历史分析")));
+                badge(ui, provider.badge_label(), provider.tone());
+            });
+            ui.add_space(8.0);
+            if ui
+                .checkbox(
+                    &mut self.include_sensitive_details,
+                    "包含已保存的标题、备注、案例描述、提出的原因和解决方案",
+                )
+                .changed()
+            {
+                self.external_consent = false;
             }
-            UiProvider::ExternalCompatible => {
-                ui.colored_label(
-                    egui::Color32::YELLOW,
-                    format!(
-                        "外部接收方 · {}。这会发送问题以及 {} 条已保存记录的摘要，包括其日期和证据 ID。不会发送原始 ETW 负载。",
-                        self.endpoint.trim(),
-                        prepared.context.records.len()
-                    ),
+            let Some(prepared) = Self::knowledge_model_prepared(
+                answer,
+                self.question.trim(),
+                self.include_sensitive_details,
+            ) else {
+                ui.add_space(4.0);
+                ui.add(Label::new(muted("没有可发送用于模型分析的已保存记录。")).wrap());
+                return;
+            };
+            ui.add_space(6.0);
+            ui.add(
+                Label::new(
+                    body_small(format!(
+                        "有界输入 · {} 条已保存记录 · {} 至 {} · 仅已保存数据，不含原始 ETW 负载。",
+                        prepared.context.records.len(),
+                        format_timestamp(prepared.plan.from_unix_ms),
+                        format_timestamp(prepared.plan.through_unix_ms)
+                    ))
+                    .color(palette.text_secondary),
+                )
+                .wrap(),
+            );
+            ui.add_space(6.0);
+            if self.include_sensitive_details {
+                warning_banner(
+                    ui,
+                    "敏感文本已启用。案例描述、已保存备注、解决方案和确认根因文本可能包含个人或系统细节。",
                 );
-                if ui
-                    .checkbox(
+            } else {
+                info_banner(
+                    ui,
+                    "敏感文本已禁用。仅发送已保存记录的标识符、场景、严重程度、时间戳、置信度及是否存在确认元数据。",
+                );
+            }
+            ui.add_space(8.0);
+            match self.provider {
+                UiProvider::LocalModel => {
+                    if primary_button_icon(ui, IconKind::Sparkles, "使用本地模型分析已保存知识")
+                        .clicked()
+                    {
+                        self.start_model_request(&prepared, false);
+                    }
+                }
+                UiProvider::ExternalCompatible => {
+                    warning_banner(
+                        ui,
+                        format!(
+                            "外部接收方 · {}。这会发送问题以及 {} 条已保存记录的摘要，包括其日期和证据 ID。不会发送原始 ETW 负载。",
+                            self.endpoint.trim(),
+                            prepared.context.records.len()
+                        ),
+                    );
+                    ui.add_space(6.0);
+                    ui.checkbox(
                         &mut self.external_consent,
                         "我明确授权将这些已保存记录发送至外部提供商",
-                    )
-                    .changed()
-                {
-                    // The consent is tied to the currently displayed query.
+                    );
+                    ui.add_space(6.0);
+                    if ui
+                        .add_enabled_ui(self.external_consent, |ui| {
+                            primary_button_icon(ui, IconKind::Upload, "发送已批准的已保存知识")
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        self.start_model_request(&prepared, true);
+                    }
                 }
-                if ui
-                    .add_enabled(
-                        self.external_consent,
-                        egui::Button::new("发送已批准的已保存知识"),
-                    )
-                    .clicked()
-                {
-                    self.start_model_request(&prepared, true);
-                }
+                UiProvider::LocalEvidenceSummary => {}
             }
-            UiProvider::LocalEvidenceSummary => {}
-        }
+        });
         navigation
     }
 
@@ -649,13 +863,25 @@ impl AssistantCenter {
     }
 
     fn render_provider_config(&mut self, ui: &mut egui::Ui) {
+        let palette = Palette::for_ui(ui);
         if self.provider == UiProvider::LocalEvidenceSummary {
-            ui.label("内置提供商无需模型或网络请求即可汇总已验证的观察结果。");
-            ui.label("不会向 TraceLens 之外发送任何系统遥测数据。");
+            info_banner(ui, "内置提供商无需模型或网络请求即可汇总已验证的观察结果。");
+            ui.add_space(6.0);
+            ui.add(
+                Label::new(
+                    body_small("不会向 TraceLens 之外发送任何系统遥测数据。")
+                        .color(palette.text_secondary),
+                )
+                .wrap(),
+            );
             return;
         }
-        ui.horizontal(|ui| {
-            ui.label("OpenAI 兼容端点");
+        ui.add(Label::new(section_label("端点与模型")));
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.add(Label::new(
+                body_small("OpenAI 兼容端点").color(palette.text_secondary),
+            ));
             if ui
                 .add(egui::TextEdit::singleline(&mut self.endpoint).desired_width(390.0))
                 .changed()
@@ -664,8 +890,9 @@ impl AssistantCenter {
                 self.external_test_consent = false;
             }
         });
-        ui.horizontal(|ui| {
-            ui.label("模型");
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.add(Label::new(body_small("模型").color(palette.text_secondary)));
             if ui
                 .add(egui::TextEdit::singleline(&mut self.model).desired_width(180.0))
                 .changed()
@@ -673,7 +900,10 @@ impl AssistantCenter {
                 self.external_consent = false;
                 self.external_test_consent = false;
             }
-            ui.label("超时秒数");
+            ui.add_space(8.0);
+            ui.add(Label::new(
+                body_small("超时秒数").color(palette.text_secondary),
+            ));
             if ui
                 .add(egui::DragValue::new(&mut self.timeout_seconds).range(2..=120))
                 .changed()
@@ -681,7 +911,8 @@ impl AssistantCenter {
                 self.external_consent = false;
                 self.external_test_consent = false;
             }
-            ui.label("温度");
+            ui.add_space(8.0);
+            ui.add(Label::new(body_small("温度").color(palette.text_secondary)));
             if ui
                 .add(
                     egui::DragValue::new(&mut self.temperature)
@@ -694,8 +925,11 @@ impl AssistantCenter {
                 self.external_test_consent = false;
             }
         });
-        ui.horizontal(|ui| {
-            ui.label("输出 Token 数");
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.add(Label::new(
+                body_small("输出 Token 数").color(palette.text_secondary),
+            ));
             if ui
                 .add(egui::DragValue::new(&mut self.max_output_tokens).range(64..=4_096))
                 .changed()
@@ -703,32 +937,52 @@ impl AssistantCenter {
                 self.external_consent = false;
                 self.external_test_consent = false;
             }
+            ui.add_space(8.0);
             let test_enabled =
                 self.provider != UiProvider::ExternalCompatible || self.external_test_consent;
             if ui
-                .add_enabled(test_enabled, egui::Button::new("测试模型连接"))
+                .add_enabled_ui(test_enabled, |ui| {
+                    secondary_button_icon(ui, IconKind::Activity, "测试模型连接")
+                })
+                .inner
                 .clicked()
             {
                 self.start_connection_test();
             }
         });
+        ui.add_space(8.0);
         if self.provider == UiProvider::LocalModel {
-            ui.small("本地模型端点必须使用 IPv4 或 IPv6 回环地址。此提供商无需外部数据同意。");
+            ui.add(
+                Label::new(
+                    muted("本地模型端点必须使用 IPv4 或 IPv6 回环地址。此提供商无需外部数据同意。")
+                        .color(palette.text_muted),
+                )
+                .wrap(),
+            );
         } else {
-            ui.colored_label(egui::Color32::YELLOW, format!("已配置外部接收方 · {}。连接测试仅发送通用测试提示，不包含任何 TraceLens 数据。", self.endpoint.trim()));
+            warning_banner(
+                ui,
+                format!(
+                    "已配置外部接收方 · {}。连接测试仅发送通用测试提示，不包含任何 TraceLens 数据。",
+                    self.endpoint.trim()
+                ),
+            );
+            ui.add_space(6.0);
             ui.checkbox(
                 &mut self.external_test_consent,
                 "我授权向此外部端点发送通用连接测试。不包含任何 TraceLens 遥测数据。",
             );
-            ui.horizontal(|ui| {
-                ui.label("API 密钥");
+            ui.add_space(8.0);
+            ui.add(Label::new(section_label("API 密钥")));
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.api_key_input)
                         .password(true)
                         .desired_width(230.0)
                         .hint_text("保存在凭据管理器中"),
                 );
-                if ui.button("安全保存").clicked() {
+                if secondary_button_icon(ui, IconKind::Shield, "安全保存").clicked() {
                     match tracelens_platform_windows::store_ai_api_key(
                         API_KEY_PROVIDER_ID,
                         &self.api_key_input,
@@ -744,7 +998,9 @@ impl AssistantCenter {
                         }
                     }
                 }
-                if self.api_key_available && ui.button("删除已保存密钥").clicked() {
+                if self.api_key_available
+                    && ghost_button_icon(ui, IconKind::Trash, "删除已保存密钥").clicked()
+                {
                     match tracelens_platform_windows::delete_ai_api_key(API_KEY_PROVIDER_ID) {
                         Ok(()) => {
                             self.api_key_available = false;
@@ -757,125 +1013,255 @@ impl AssistantCenter {
                     }
                 }
             });
-            ui.small("密钥不会保存在 SQLite、普通设置、报告或请求日志中。仅在准备请求期间驻留在进程内存中。");
+            ui.add_space(4.0);
+            ui.add(
+                Label::new(muted(
+                    "密钥不会保存在 SQLite、普通设置、报告或请求日志中。仅在准备请求期间驻留在进程内存中。",
+                ))
+                .wrap(),
+            );
         }
     }
 
     fn render_prepared_query(&mut self, ui: &mut egui::Ui, prepared: &PreparedQuery) {
-        ui.separator();
-        ui.heading("只读查询预览");
-        ui.label(format!(
-            "目标：{:?} · 时间窗口：{} 至 {} · 证据：{}",
-            prepared.plan.goal,
-            format_timestamp(prepared.plan.from_unix_ms),
-            format_timestamp(prepared.plan.through_unix_ms),
-            prepared.context.records.len()
-        ));
-        ui.small(format!(
-            "筛选 · 会话 {:?} · 监控运行 {:?} · PID {:?} · 返回字段 {:?}",
-            prepared.plan.session_id,
-            prepared.plan.monitor_run_id,
-            prepared.plan.filters.process_id,
-            prepared.plan.return_fields,
-        ));
-        ui.label(format!(
-            "数据源：{} · 每源最多 {} 条记录，共 {} 条",
-            prepared
-                .plan
-                .sources
-                .iter()
-                .map(|source| format!("{source:?}"))
-                .collect::<Vec<_>>()
-                .join(", "),
-            prepared.plan.records_per_source,
-            prepared.plan.total_record_limit
-        ));
-        for coverage in &prepared.context.coverage {
-            ui.small(format!(
-                "{:?} · {} 条观察 · {:?}{}",
-                coverage.source,
-                coverage.observed_records,
-                coverage.state,
-                if coverage.limit_reached {
-                    " · 已达上限"
-                } else {
-                    ""
-                }
-            ));
-        }
-        egui::CollapsingHeader::new("证据预览")
-            .default_open(false)
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(170.0)
-                    .show(ui, |ui| {
-                        for record in prepared.context.records.iter().take(30) {
-                            ui.label(format!(
-                                "{} · {} · {:?}",
-                                record
-                                    .timestamp_unix_ms
-                                    .map_or_else(|| "时间不可用".to_owned(), format_timestamp),
-                                record.summary,
-                                record.reference
-                            ));
-                        }
-                        if prepared.context.records.len() > 30 {
-                            ui.small(format!(
-                                "预览显示 {} 条有界观察中的 30 条。",
-                                prepared.context.records.len()
-                            ));
+        let palette = Palette::for_ui(ui);
+        let record_count = prepared.context.records.len();
+        let _ = Card::new().show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                paint_icon(ui, IconKind::Search, 17.0, palette.accent);
+                ui.add(Label::new(heading("只读查询预览")));
+                badge(ui, format!("{:?}", prepared.plan.goal), Tone::Accent);
+                badge(
+                    ui,
+                    format!("证据 {record_count} 条"),
+                    if record_count == 0 {
+                        Tone::Neutral
+                    } else {
+                        Tone::Accent
+                    },
+                );
+            });
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                paint_icon(ui, IconKind::Clock, 14.0, palette.text_muted);
+                ui.add(Label::new(
+                    mono(format!(
+                        "{} 至 {}",
+                        format_timestamp(prepared.plan.from_unix_ms),
+                        format_timestamp(prepared.plan.through_unix_ms)
+                    ))
+                    .size(12.0)
+                    .color(palette.text_secondary),
+                ));
+            });
+            ui.add_space(6.0);
+            ui.add(
+                Label::new(
+                    body_small(format!(
+                        "筛选 · 会话 {:?} · 监控运行 {:?} · PID {:?} · 返回字段 {:?}",
+                        prepared.plan.session_id,
+                        prepared.plan.monitor_run_id,
+                        prepared.plan.filters.process_id,
+                        prepared.plan.return_fields,
+                    ))
+                    .color(palette.text_secondary),
+                )
+                .wrap(),
+            );
+            ui.add_space(4.0);
+            ui.add(
+                Label::new(
+                    body_small(format!(
+                        "数据源：{} · 每源最多 {} 条记录，共 {} 条",
+                        prepared
+                            .plan
+                            .sources
+                            .iter()
+                            .map(|source| format!("{source:?}"))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        prepared.plan.records_per_source,
+                        prepared.plan.total_record_limit
+                    ))
+                    .color(palette.text_secondary),
+                )
+                .wrap(),
+            );
+            if !prepared.context.coverage.is_empty() {
+                ui.add_space(8.0);
+                ui.add(Label::new(section_label("源覆盖")));
+                ui.add_space(4.0);
+                for coverage in &prepared.context.coverage {
+                    ui.horizontal_wrapped(|ui| {
+                        badge(ui, format!("{:?}", coverage.source), Tone::Neutral);
+                        badge(
+                            ui,
+                            format!("{:?}", coverage.state),
+                            coverage_state_tone(coverage.state),
+                        );
+                        ui.add(Label::new(
+                            mono(format!("{} 条观察", coverage.observed_records))
+                                .size(12.0)
+                                .color(palette.text_secondary),
+                        ));
+                        if coverage.limit_reached {
+                            badge(ui, "已达上限", Tone::Warning);
                         }
                     });
-            });
-        if self.provider == UiProvider::LocalEvidenceSummary {
-            if ui.button("生成本地证据报告").clicked() {
-                match local_evidence_report(&prepared.plan, &prepared.context, current_unix_ms()) {
-                    Ok(report) => {
-                        self.report = Some(report);
-                        if let (Some(report), Some(prepared)) =
-                            (self.report.clone(), self.prepared.as_ref().cloned())
-                        {
-                            self.record_report(report, prepared);
-                        }
-                        self.status = "已生成本地证据报告。未使用模型或网络。".to_owned();
-                        self.error = None;
-                    }
-                    Err(error) => self.error = Some(error.to_string()),
                 }
             }
-        } else if self.provider == UiProvider::ExternalCompatible {
-            ui.colored_label(egui::Color32::YELLOW, format!("接收方 · {}。范围 · 会话 {:?}，监控运行 {:?}，PID {:?}。此请求包含你的问题、所选 {} 至 {} UTC 时间窗口、最多 {} 条记录（实际返回 {} 条）、证据标识符、时间戳、摘要、指标值和源覆盖。绝不会发送原始 ETW 负载。", self.endpoint.trim(), prepared.plan.session_id, prepared.plan.monitor_run_id, prepared.plan.filters.process_id, format_timestamp(prepared.plan.from_unix_ms), format_timestamp(prepared.plan.through_unix_ms), prepared.plan.total_record_limit, prepared.context.records.len()));
-            if ui
-                .checkbox(
-                    &mut self.include_sensitive_details,
-                    "同时发送进程名称、命令行、文件路径和网络地址（如存在）",
-                )
-                .changed()
-            {
-                self.external_consent = false;
-            }
-            ui.checkbox(
-                &mut self.external_consent,
-                "我明确授权将此查询和所选证据发送至已配置的外部提供商",
+            ui.add_space(8.0);
+            collapsible(
+                ui,
+                "assistant_evidence_preview",
+                "证据预览",
+                false,
+                |ui| {
+                    egui::Frame::new()
+                        .fill(palette.code_bg)
+                        .corner_radius(egui::CornerRadius::same(RADIUS_CHIP))
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            egui::ScrollArea::vertical()
+                                .id_salt("assistant_evidence_preview_scroll")
+                                .max_height(170.0)
+                                .show(ui, |ui| {
+                                    if prepared.context.records.is_empty() {
+                                        ui.add(Label::new(muted(
+                                            "没有符合此查询的有界观察记录。",
+                                        )));
+                                    }
+                                    for (index, record) in
+                                        prepared.context.records.iter().take(30).enumerate()
+                                    {
+                                        if index > 0 {
+                                            ui.add_space(6.0);
+                                        }
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.add(Label::new(
+                                                mono(record.timestamp_unix_ms.map_or_else(
+                                                    || "时间不可用".to_owned(),
+                                                    format_timestamp,
+                                                ))
+                                                .size(11.5)
+                                                .color(palette.text_muted),
+                                            ));
+                                            ui.add(
+                                                Label::new(
+                                                    body_small(record.summary.as_str())
+                                                        .color(palette.text),
+                                                )
+                                                .wrap(),
+                                            );
+                                            ui.add(
+                                                Label::new(
+                                                    mono(format!("{:?}", record.reference))
+                                                        .size(11.5)
+                                                        .color(palette.text_muted),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                    }
+                                    if prepared.context.records.len() > 30 {
+                                        ui.add_space(4.0);
+                                        ui.add(
+                                            Label::new(muted(format!(
+                                                "预览显示 {} 条有界观察中的 30 条。",
+                                                prepared.context.records.len()
+                                            )))
+                                            .wrap(),
+                                        );
+                                    }
+                                });
+                        });
+                },
             );
-            if ui
-                .add_enabled(
-                    self.external_consent,
-                    egui::Button::new("发送已批准的证据至外部提供商"),
-                )
-                .clicked()
-            {
-                self.start_model_request(prepared, true);
+            ui.add_space(8.0);
+            match self.provider {
+                UiProvider::LocalEvidenceSummary => {
+                    if primary_button_icon(ui, IconKind::Sparkles, "生成本地证据报告").clicked()
+                    {
+                        match local_evidence_report(
+                            &prepared.plan,
+                            &prepared.context,
+                            current_unix_ms(),
+                        ) {
+                            Ok(report) => {
+                                self.report = Some(report);
+                                if let (Some(report), Some(prepared)) = (
+                                    self.report.clone(),
+                                    self.prepared.as_ref().cloned(),
+                                ) {
+                                    self.record_report(report, prepared);
+                                }
+                                self.status =
+                                    "已生成本地证据报告。未使用模型或网络。".to_owned();
+                                self.error = None;
+                            }
+                            Err(error) => self.error = Some(error.to_string()),
+                        }
+                    }
+                }
+                UiProvider::LocalModel => {
+                    ui.checkbox(
+                        &mut self.include_sensitive_details,
+                        "在本地请求中包含进程名称、命令行、文件路径和网络地址",
+                    );
+                    ui.add_space(6.0);
+                    if primary_button_icon(ui, IconKind::Sparkles, "使用本地模型分析").clicked()
+                    {
+                        self.start_model_request(prepared, false);
+                    }
+                }
+                UiProvider::ExternalCompatible => {
+                    warning_banner(
+                        ui,
+                        format!(
+                            "接收方 · {}。范围 · 会话 {:?}，监控运行 {:?}，PID {:?}。此请求包含你的问题、所选 {} 至 {} UTC 时间窗口、最多 {} 条记录（实际返回 {} 条）、证据标识符、时间戳、摘要、指标值和源覆盖。绝不会发送原始 ETW 负载。",
+                            self.endpoint.trim(),
+                            prepared.plan.session_id,
+                            prepared.plan.monitor_run_id,
+                            prepared.plan.filters.process_id,
+                            format_timestamp(prepared.plan.from_unix_ms),
+                            format_timestamp(prepared.plan.through_unix_ms),
+                            prepared.plan.total_record_limit,
+                            prepared.context.records.len()
+                        ),
+                    );
+                    ui.add_space(6.0);
+                    if ui
+                        .checkbox(
+                            &mut self.include_sensitive_details,
+                            "同时发送进程名称、命令行、文件路径和网络地址（如存在）",
+                        )
+                        .changed()
+                    {
+                        self.external_consent = false;
+                    }
+                    ui.checkbox(
+                        &mut self.external_consent,
+                        "我明确授权将此查询和所选证据发送至已配置的外部提供商",
+                    );
+                    ui.add_space(6.0);
+                    if ui
+                        .add_enabled_ui(self.external_consent, |ui| {
+                            primary_button_icon(
+                                ui,
+                                IconKind::Upload,
+                                "发送已批准的证据至外部提供商",
+                            )
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        self.start_model_request(prepared, true);
+                    }
+                }
             }
-        } else if ui.button("使用本地模型分析").clicked() {
-            self.start_model_request(prepared, false);
-        }
-        if self.provider == UiProvider::LocalModel {
-            ui.checkbox(
-                &mut self.include_sensitive_details,
-                "在本地请求中包含进程名称、命令行、文件路径和网络地址",
-            );
-        }
+        });
+        ui.add_space(12.0);
     }
 
     fn render_report(
@@ -883,157 +1269,319 @@ impl AssistantCenter {
         ui: &mut egui::Ui,
         report: &AssistantReport,
     ) -> Option<AssistantNavigation> {
+        let palette = Palette::for_ui(ui);
         let mut pending_navigation = None;
-        ui.separator();
-        ui.heading("诊断结果");
-        ui.label(&report.summary);
-        if !report.summary_evidence.is_empty() {
+        let export_busy = self.export_worker.is_some();
+        let can_reanalyse =
+            self.prepared.is_some() && self.provider != UiProvider::LocalEvidenceSummary;
+        let strength_tone = evidence_strength_tone(report.evidence_strength);
+        let _ = Card::new().show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.small("摘要证据");
-                for reference in &report.summary_evidence {
-                    if ui.small_button(format!("打开 {reference:?}")).clicked() {
-                        pending_navigation = Some(self.navigation_for(reference));
-                    }
-                }
+                paint_icon(ui, IconKind::AiAssistant, 18.0, palette.accent);
+                ui.add(Label::new(heading("诊断结果")));
+                badge(
+                    ui,
+                    format!("证据强度：{:?}", report.evidence_strength),
+                    strength_tone,
+                );
             });
-        }
-        ui.label(format!(
-            "证据强度：{:?} · {} 条已确认观察 · {} 个进程实例",
-            report.evidence_strength,
-            report.confirmed_facts.len(),
-            report.involved_processes.len()
-        ));
-        if !report.confirmed_facts.is_empty() {
-            ui.collapsing("已确认观察与证据", |ui| {
-                for fact in &report.confirmed_facts {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(format!(
-                            "{} — {}",
-                            fact.timestamp_unix_ms
-                                .map_or_else(|| "时间不可用".to_owned(), format_timestamp),
-                            fact.description
-                        ));
-                        if ui.small_button("打开来源").clicked() {
-                            pending_navigation = Some(self.navigation_for(&fact.evidence));
-                        }
-                    });
-                }
+            if !report.question.is_empty() {
+                ui.add_space(4.0);
+                ui.add(
+                    Label::new(body_small(report.question.as_str()).color(palette.text_secondary))
+                        .wrap(),
+                );
+            }
+            ui.add_space(10.0);
+            ui.add(Label::new(body(report.summary.as_str()).color(palette.text)).wrap());
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add(Label::new(
+                    body_small(format!("{} 条已确认观察", report.confirmed_facts.len()))
+                        .color(palette.text_secondary),
+                ));
+                ui.add(Label::new(
+                    body_small(format!("{} 个进程实例", report.involved_processes.len()))
+                        .color(palette.text_secondary),
+                ));
             });
-        }
-        if !report.involved_processes.is_empty() {
-            ui.collapsing("涉及进程实例", |ui| {
-                for process in &report.involved_processes {
-                    ui.label(format!(
-                        "会话 {} · 进程启动事件 {}",
-                        process.session_id, process.start_event_id
-                    ));
-                }
-            });
-        }
-        if !report.key_metrics.is_empty() {
-            ui.collapsing("关键指标", |ui| {
-                for metric in &report.key_metrics {
-                    ui.horizontal(|ui| {
-                        ui.label(format!(
-                            "{} · {} {} · {} · {:?}",
-                            metric.metric.metric_type,
-                            metric
-                                .metric
-                                .value
-                                .map_or_else(|| "不可用".to_owned(), |value| format!("{value:.2}")),
-                            metric.metric.unit,
-                            metric.metric.collection_status,
-                            metric.evidence
-                        ));
-                        if ui.small_button("打开指标").clicked() {
-                            pending_navigation = Some(self.navigation_for(&metric.evidence));
-                        }
-                    });
-                }
-            });
-        }
-        if !report.possible_causes.is_empty() {
-            ui.collapsing("基于证据的推断", |ui| {
-                for claim in &report.possible_causes {
-                    ui.label(&claim.text);
-                    for reference in &claim.evidence {
-                        if ui.small_button(format!("打开 {reference:?}")).clicked() {
+            if !report.summary_evidence.is_empty() {
+                ui.add_space(10.0);
+                ui.add(Label::new(section_label("摘要证据")));
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for reference in &report.summary_evidence {
+                        if evidence_chip(
+                            ui,
+                            IconKind::ExternalLink,
+                            format!("{reference:?}"),
+                            Some("打开证据".to_owned()),
+                            true,
+                        )
+                        .clicked()
+                        {
                             pending_navigation = Some(self.navigation_for(reference));
                         }
                     }
+                });
+            }
+            ui.add_space(8.0);
+            if !report.confirmed_facts.is_empty() {
+                collapsible(
+                    ui,
+                    "assistant_report_confirmed_facts",
+                    "已确认观察与证据",
+                    false,
+                    |ui| {
+                        for (index, fact) in report.confirmed_facts.iter().enumerate() {
+                            if index > 0 {
+                                ui.add_space(6.0);
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                paint_icon(ui, IconKind::Clock, 13.0, palette.text_muted);
+                                ui.add(Label::new(
+                                    mono(
+                                        fact.timestamp_unix_ms.map_or_else(
+                                            || "时间不可用".to_owned(),
+                                            format_timestamp,
+                                        ),
+                                    )
+                                    .size(11.5)
+                                    .color(palette.text_muted),
+                                ));
+                                ui.add(
+                                    Label::new(
+                                        body_small(fact.description.as_str()).color(palette.text),
+                                    )
+                                    .wrap(),
+                                );
+                                if evidence_chip(
+                                    ui,
+                                    IconKind::ExternalLink,
+                                    "打开来源",
+                                    Some(format!("{:?}", fact.evidence)),
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    pending_navigation = Some(self.navigation_for(&fact.evidence));
+                                }
+                            });
+                        }
+                    },
+                );
+            }
+            if !report.involved_processes.is_empty() {
+                collapsible(
+                    ui,
+                    "assistant_report_involved_processes",
+                    "涉及进程实例",
+                    false,
+                    |ui| {
+                        for process in &report.involved_processes {
+                            ui.add(Label::new(
+                                mono(format!(
+                                    "会话 {} · 进程启动事件 {}",
+                                    process.session_id, process.start_event_id
+                                ))
+                                .size(12.0)
+                                .color(palette.text_secondary),
+                            ));
+                        }
+                    },
+                );
+            }
+            if !report.key_metrics.is_empty() {
+                collapsible(
+                    ui,
+                    "assistant_report_key_metrics",
+                    "关键指标",
+                    false,
+                    |ui| {
+                        for (index, metric) in report.key_metrics.iter().enumerate() {
+                            if index > 0 {
+                                ui.add_space(6.0);
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add(Label::new(
+                                    mono(format!(
+                                        "{} · {} {} · {:?}",
+                                        metric.metric.metric_type,
+                                        metric.metric.value.map_or_else(
+                                            || "不可用".to_owned(),
+                                            |value| format!("{value:.2}")
+                                        ),
+                                        metric.metric.unit,
+                                        metric.metric.collection_status,
+                                    ))
+                                    .size(12.0)
+                                    .color(palette.text),
+                                ));
+                                ui.add(
+                                    Label::new(
+                                        mono(format!("{:?}", metric.evidence))
+                                            .size(11.5)
+                                            .color(palette.text_muted),
+                                    )
+                                    .wrap(),
+                                );
+                                if evidence_chip(
+                                    ui,
+                                    IconKind::ExternalLink,
+                                    "打开指标",
+                                    Some(format!("{:?}", metric.evidence)),
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    pending_navigation =
+                                        Some(self.navigation_for(&metric.evidence));
+                                }
+                            });
+                        }
+                    },
+                );
+            }
+            if !report.possible_causes.is_empty() {
+                collapsible(
+                    ui,
+                    "assistant_report_possible_causes",
+                    "基于证据的推断",
+                    false,
+                    |ui| {
+                        for (index, claim) in report.possible_causes.iter().enumerate() {
+                            if index > 0 {
+                                ui.add_space(8.0);
+                            }
+                            ui.add(Label::new(body_small(claim.text.as_str())).wrap());
+                            if !claim.evidence.is_empty() {
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    for reference in &claim.evidence {
+                                        if evidence_chip(
+                                            ui,
+                                            IconKind::ExternalLink,
+                                            format!("打开 {reference:?}"),
+                                            Some("打开证据".to_owned()),
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
+                                            pending_navigation =
+                                                Some(self.navigation_for(reference));
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    },
+                );
+            }
+            if !report.unverified_hypotheses.is_empty() {
+                collapsible(
+                    ui,
+                    "assistant_report_unverified_hypotheses",
+                    "未经验证的假设",
+                    false,
+                    |ui| {
+                        for (index, claim) in report.unverified_hypotheses.iter().enumerate() {
+                            if index > 0 {
+                                ui.add_space(6.0);
+                            }
+                            ui.add(Label::new(body_small(claim.text.as_str())).wrap());
+                            if !claim.evidence.is_empty() {
+                                ui.add(Label::new(muted("这些假设仍需验证。")).wrap());
+                            }
+                        }
+                    },
+                );
+            }
+            if !report.further_data.is_empty() {
+                collapsible(
+                    ui,
+                    "assistant_report_further_data",
+                    "需进一步采集的数据",
+                    false,
+                    |ui| {
+                        for recommendation in &report.further_data {
+                            bullet_row(ui, recommendation.as_str(), palette);
+                        }
+                    },
+                );
+            }
+            if !report.suggestions.is_empty() {
+                collapsible(
+                    ui,
+                    "assistant_report_suggestions",
+                    "建议的后续步骤",
+                    false,
+                    |ui| {
+                        ui.add(Label::new(muted("建议仅供参考，不会执行系统操作。")).wrap());
+                        ui.add_space(4.0);
+                        for suggestion in &report.suggestions {
+                            bullet_row(ui, suggestion.as_str(), palette);
+                        }
+                    },
+                );
+            }
+            if !report.limitations.is_empty() {
+                collapsible(
+                    ui,
+                    "assistant_report_limitations",
+                    "不确定性与数据限制",
+                    false,
+                    |ui| {
+                        for limitation in &report.limitations {
+                            bullet_row(ui, limitation.as_str(), palette);
+                        }
+                    },
+                );
+            }
+            ui.add_space(4.0);
+            divider(ui);
+            ui.horizontal_wrapped(|ui| {
+                if secondary_button_icon(ui, IconKind::Copy, "复制报告").clicked() {
+                    ui.ctx().copy_text(report_to_markdown(report));
                 }
-            });
-        }
-        if !report.unverified_hypotheses.is_empty() {
-            ui.collapsing("未经验证的假设", |ui| {
-                for claim in &report.unverified_hypotheses {
-                    ui.label(&claim.text);
-                    if !claim.evidence.is_empty() {
-                        ui.small("这些假设仍需验证。");
+                if ui
+                    .add_enabled_ui(!export_busy, |ui| {
+                        primary_button_icon(ui, IconKind::Download, "导出本地 JSON 报告")
+                    })
+                    .inner
+                    .clicked()
+                {
+                    self.start_export(report.clone());
+                }
+                if can_reanalyse {
+                    let label = if self.provider == UiProvider::ExternalCompatible {
+                        "使用外部模型重新分析"
+                    } else {
+                        "使用本地模型重新分析"
+                    };
+                    if secondary_button_icon(ui, IconKind::Refresh, label).clicked() {
+                        self.external_consent = false;
+                        if self.provider == UiProvider::ExternalCompatible {
+                            self.status = "重新分析前请查看证据预览并确认外部发送。".to_owned();
+                        } else if let Some(prepared) =
+                            self.prepared.as_ref().map(|prepared| PreparedQuery {
+                                plan: prepared.plan.clone(),
+                                context: prepared.context.clone(),
+                            })
+                        {
+                            self.start_model_request(&prepared, false);
+                        }
                     }
                 }
             });
-        }
-        if !report.further_data.is_empty() {
-            ui.collapsing("需进一步采集的数据", |ui| {
-                for recommendation in &report.further_data {
-                    ui.label(format!("• {recommendation}"));
-                }
-            });
-        }
-        if !report.suggestions.is_empty() {
-            ui.collapsing("建议的后续步骤", |ui| {
-                ui.small("建议仅供参考，不会执行系统操作。");
-                for suggestion in &report.suggestions {
-                    ui.label(format!("• {suggestion}"));
-                }
-            });
-        }
-        if !report.limitations.is_empty() {
-            ui.collapsing("不确定性与数据限制", |ui| {
-                for limitation in &report.limitations {
-                    ui.label(format!("• {limitation}"));
-                }
-            });
-        }
-        ui.horizontal(|ui| {
-            if ui.button("复制报告").clicked() {
-                ui.ctx().copy_text(report_to_markdown(report));
-            }
-            if ui
-                .add_enabled(
-                    self.export_worker.is_none(),
-                    egui::Button::new("导出本地 JSON 报告"),
-                )
-                .clicked()
-            {
-                self.start_export(report.clone());
-            }
-            if self.prepared.is_some() && self.provider != UiProvider::LocalEvidenceSummary {
-                let label = if self.provider == UiProvider::ExternalCompatible {
-                    "使用外部模型重新分析"
-                } else {
-                    "使用本地模型重新分析"
-                };
-                if ui.button(label).clicked() {
-                    self.external_consent = false;
-                    if self.provider == UiProvider::ExternalCompatible {
-                        self.status = "重新分析前请查看证据预览并确认外部发送。".to_owned();
-                    } else if let Some(prepared) =
-                        self.prepared.as_ref().map(|prepared| PreparedQuery {
-                            plan: prepared.plan.clone(),
-                            context: prepared.context.clone(),
-                        })
-                    {
-                        self.start_model_request(&prepared, false);
-                    }
-                }
+            if export_busy {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    badge(ui, "导出中", Tone::Accent);
+                    ui.add(Label::new(muted("正在写入本地报告导出…")).wrap());
+                });
             }
         });
-        if let Some(worker) = &self.export_worker {
-            let _ = worker;
-            ui.label("正在写入本地报告导出…");
-        }
+        ui.add_space(12.0);
         pending_navigation
     }
 
@@ -1650,174 +2198,670 @@ fn coverage_is_complete(coverage: &DiagnosticSourceCoverage) -> bool {
         && !coverage.query_limit_reached
 }
 
+fn coverage_state_tone(state: SourceCoverageState) -> Tone {
+    match state {
+        SourceCoverageState::Available => Tone::Success,
+        SourceCoverageState::Partial => Tone::Warning,
+        SourceCoverageState::NoData => Tone::Neutral,
+        SourceCoverageState::Unsupported => Tone::Warning,
+        SourceCoverageState::Failed => Tone::Danger,
+    }
+}
+
+fn diagnostic_coverage_tone(state: DiagnosticSourceState) -> Tone {
+    match state {
+        DiagnosticSourceState::Available => Tone::Success,
+        DiagnosticSourceState::Partial => Tone::Warning,
+        DiagnosticSourceState::Unavailable => Tone::Danger,
+        DiagnosticSourceState::NotRequested => Tone::Neutral,
+    }
+}
+
+fn severity_tone(severity: Severity) -> Tone {
+    match severity {
+        Severity::Informational => Tone::Neutral,
+        Severity::Warning => Tone::Warning,
+        Severity::High => Tone::Danger,
+    }
+}
+
+fn confidence_tone(confidence: ConfidenceLevel) -> Tone {
+    match confidence {
+        ConfidenceLevel::Low => Tone::Warning,
+        ConfidenceLevel::Moderate => Tone::Accent,
+        ConfidenceLevel::High => Tone::Success,
+    }
+}
+
+fn evidence_strength_tone(strength: EvidenceStrength) -> Tone {
+    match strength {
+        EvidenceStrength::None => Tone::Neutral,
+        EvidenceStrength::Limited => Tone::Warning,
+        EvidenceStrength::Moderate => Tone::Accent,
+        EvidenceStrength::Broad => Tone::Success,
+    }
+}
+
+/// Bullet row used inside report sections. Keeps the existing text while
+/// replacing the plain "• " prefix with a painted dot.
+fn bullet_row(ui: &mut egui::Ui, text: &str, palette: Palette) {
+    ui.horizontal_wrapped(|ui| {
+        let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 16.0), egui::Sense::hover());
+        ui.painter()
+            .circle_filled(dot_rect.center(), 2.0, palette.text_muted);
+        ui.add(Label::new(body_small(text).color(palette.text)).wrap());
+    });
+    ui.add_space(2.0);
+}
+
+/// Multi-line composer field that mirrors `ui_kit::search_input`'s surface,
+/// hover border and focus ring. `ui_kit` only provides a single-line search
+/// input, so this private helper fills the gap for the assistant question box.
+fn multiline_input(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    text: &mut String,
+    hint: &str,
+    rows: usize,
+    char_limit: usize,
+) -> egui::Response {
+    let palette = Palette::for_ui(ui);
+    let motion = Motion::for_ui(ui);
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
+    let focus_idx = ui.painter().add(egui::Shape::Noop);
+    let frame = egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .fill(egui::Color32::TRANSPARENT);
+    let out = frame.show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.add(
+            egui::TextEdit::multiline(text)
+                .id_salt(id_salt)
+                .frame(egui::Frame::NONE)
+                .margin(egui::Margin::symmetric(0, 2))
+                .hint_text(hint)
+                .font(body_font(14.0))
+                .text_color(palette.text)
+                .desired_rows(rows)
+                .desired_width(f32::INFINITY)
+                .char_limit(char_limit),
+        )
+    });
+    let text_response = out.inner;
+    let frame_response = out.response;
+    let focused = text_response.has_focus();
+    let hovered = frame_response.hovered();
+    let hover_t = motion.hover(ui, frame_response.id.with("composer-hover"), hovered);
+    let focus_t = motion.hover(ui, frame_response.id.with("composer-focus"), focused);
+    let fill = mix(palette.code_bg, palette.raised, hover_t * 0.5);
+    let base_border = mix(palette.border, palette.border_strong, hover_t);
+    let stroke_color = mix(base_border, palette.accent, focus_t);
+    let rect = frame_response.rect;
+    let painter = ui.painter();
+    painter.set(
+        bg_idx,
+        egui::Shape::Rect(egui::epaint::RectShape::new(
+            rect,
+            egui::CornerRadius::same(RADIUS_CONTROL),
+            fill,
+            egui::Stroke::new(1.0 + 0.5 * focus_t, stroke_color),
+            egui::StrokeKind::Inside,
+        )),
+    );
+    if focus_t > 0.01 {
+        painter.set(
+            focus_idx,
+            egui::Shape::Rect(egui::epaint::RectShape::new(
+                rect.expand(2.0),
+                egui::CornerRadius::same(RADIUS_CONTROL + 2),
+                egui::Color32::TRANSPARENT,
+                egui::Stroke::new(1.5, with_alpha(palette.accent, (focus_t * 155.0) as u8)),
+                egui::StrokeKind::Middle,
+            )),
+        );
+    } else {
+        painter.set(focus_idx, egui::Shape::Noop);
+    }
+    text_response
+}
+
+/// Compact evidence citation chip (24 px high, 6 px radius, accent tint, vector
+/// icon). `ui_kit` has no link/chip button; this helper composes one from the
+/// same palette, motion and focus-ring conventions.
+fn evidence_chip(
+    ui: &mut egui::Ui,
+    icon: IconKind,
+    text: impl Into<String>,
+    tooltip: Option<String>,
+    monospaced: bool,
+) -> egui::Response {
+    let palette = Palette::for_ui(ui);
+    let motion = Motion::for_ui(ui);
+    let enabled = ui.is_enabled();
+    let text = text.into();
+    let font = if monospaced {
+        mono_font(11.5)
+    } else {
+        body_font(12.0)
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.clone(), font.clone(), palette.accent);
+    let icon_side = 13.0;
+    let icon_gap = 5.0;
+    let pad_x = 8.0;
+    let height = 24.0;
+    let width = (pad_x * 2.0 + icon_side + icon_gap + galley.size().x).max(height);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+    let hovered = enabled && response.hovered();
+    let hover_t = motion.hover(ui, response.id.with("hover"), hovered);
+    let fill = mix(palette.accent_soft, palette.accent_soft_strong, hover_t);
+    let border = mix(palette.accent_border, palette.accent, hover_t);
+    let fg = mix(palette.accent, palette.text, hover_t * 0.35);
+    let painter = ui.painter();
+    painter.rect_filled(rect, egui::CornerRadius::same(RADIUS_CHIP), fill);
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::same(RADIUS_CHIP),
+        egui::Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    let icon_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + pad_x, rect.center().y - icon_side * 0.5),
+        egui::Vec2::splat(icon_side),
+    );
+    paint_icon_at(painter, icon_rect, icon, fg);
+    painter.text(
+        egui::pos2(rect.left() + pad_x + icon_side + icon_gap, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        &text,
+        font,
+        fg,
+    );
+    if enabled && response.has_focus() {
+        painter.rect_stroke(
+            rect.expand(2.0),
+            egui::CornerRadius::same(RADIUS_CHIP + 2),
+            egui::Stroke::new(1.5, palette.accent),
+            egui::StrokeKind::Middle,
+        );
+    }
+    let info_label = text.clone();
+    response
+        .widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, enabled, &info_label));
+    let response = if let Some(tooltip) = tooltip {
+        response.on_hover_text(tooltip)
+    } else {
+        response
+    };
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Full-width quiet list row used for conversation history and saved-record
+/// links. Renders content top-down (so long questions wrap) and paints hover /
+/// selected treatment behind it with the kit's motion and focus conventions.
+fn ghost_row<R>(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    selected: bool,
+    label: impl Into<String>,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> (egui::Response, R) {
+    let palette = Palette::for_ui(ui);
+    let motion = Motion::for_ui(ui);
+    let enabled = ui.is_enabled();
+    let info_label = label.into();
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
+    let frame = egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(10, 7))
+        .fill(egui::Color32::TRANSPARENT);
+    let out = frame.show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        add_contents(ui)
+    });
+    let rect = out.response.rect;
+    let response = ui.interact(
+        rect,
+        ui.make_persistent_id(("assistant_ghost_row", id_salt)),
+        egui::Sense::click(),
+    );
+    let hovered = enabled && response.hovered();
+    let hover_t = motion.hover(ui, response.id.with("hover"), hovered);
+    let fill = if selected {
+        mix(palette.accent_soft, palette.accent_soft_strong, hover_t)
+    } else {
+        with_alpha(
+            palette.hover,
+            (hover_t * 255.0).round().clamp(0.0, 255.0) as u8,
+        )
+    };
+    let border = if selected {
+        palette.accent_border
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    ui.painter().set(
+        bg_idx,
+        egui::Shape::Rect(egui::epaint::RectShape::new(
+            rect,
+            egui::CornerRadius::same(RADIUS_CONTROL),
+            fill,
+            egui::Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        )),
+    );
+    if enabled && response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            egui::CornerRadius::same(RADIUS_CONTROL + 2),
+            egui::Stroke::new(1.5, palette.accent),
+            egui::StrokeKind::Middle,
+        );
+    }
+    response.widget_info(move || {
+        egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, &info_label)
+    });
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    (response, out.inner)
+}
+
 fn render_knowledge_answer(
     ui: &mut egui::Ui,
     answer: &KnowledgeAnswer,
 ) -> Option<AssistantNavigation> {
-    ui.separator();
-    ui.heading("已保存知识");
-    ui.small("本地只读结果。证据链接指向已保存的 TraceLens 记录。");
+    let palette = Palette::for_ui(ui);
+    let mut navigation = None;
+    ui.horizontal_wrapped(|ui| {
+        paint_icon(ui, IconKind::KnowledgeBase, 18.0, palette.accent);
+        ui.add(Label::new(heading("已保存知识")));
+        badge(ui, "本地只读", Tone::Neutral);
+    });
+    ui.add_space(4.0);
+    ui.add(
+        Label::new(
+            body_small("本地只读结果。证据链接指向已保存的 TraceLens 记录。")
+                .color(palette.text_secondary),
+        )
+        .wrap(),
+    );
     if answer.history.is_empty() && answer.cases.is_empty() {
-        ui.label("没有已保存记录匹配此查询。请选择更宽的时间范围，或在知识库中保存诊断。");
+        ui.add_space(12.0);
+        empty_state(
+            ui,
+            IconKind::KnowledgeBase,
+            "未找到已保存记录",
+            "没有已保存记录匹配此查询。请选择更宽的时间范围，或在知识库中保存诊断。",
+        );
         return None;
     }
+    ui.add_space(8.0);
     if answer.limited {
-        ui.label("结果仅包含最新的匹配记录。计数描述的是该子集。");
+        warning_banner(ui, "结果仅包含最新的匹配记录。计数描述的是该子集。");
+        ui.add_space(8.0);
     }
-    let mut navigation = None;
     match answer.intent {
         KnowledgeIntent::RepeatedProblems => {
-            ui.heading("重复的规则发现");
-            ui.small("每一行统计具有相同已匹配规则 ID 和版本的已保存任务。这并不确立共同根因。");
+            ui.add_space(4.0);
+            ui.add(Label::new(
+                display_text("重复的规则发现", 15.0).color(palette.text),
+            ));
+            ui.add_space(4.0);
+            ui.add(
+                Label::new(muted(
+                    "每一行统计具有相同已匹配规则 ID 和版本的已保存任务。这并不确立共同根因。",
+                ))
+                .wrap(),
+            );
+            ui.add_space(8.0);
             let repeated = repeated_findings(&answer.history);
             if repeated.is_empty() {
-                ui.label("此结果中没有哪个匹配的规则版本出现在两份可用报告中。");
+                ui.add(
+                    Label::new(
+                        body_small("此结果中没有哪个匹配的规则版本出现在两份可用报告中。")
+                            .color(palette.text_secondary),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(8.0);
             }
-            for ((rule_id, version), entries) in repeated {
-                ui.label(format!(
-                    "{rule_id} v{version} · {} 个已保存任务",
-                    entries.len()
-                ));
-                for entry in entries {
-                    render_history_link(ui, &mut navigation, entry);
+            for (group_index, ((rule_id, version), entries)) in repeated.into_iter().enumerate() {
+                ui.horizontal_wrapped(|ui| {
+                    paint_icon(ui, IconKind::Diagnostics, 15.0, palette.signal);
+                    ui.add(Label::new(
+                        mono(format!("{rule_id} v{version}")).color(palette.text),
+                    ));
+                    badge(ui, format!("{} 个已保存任务", entries.len()), Tone::Signal);
+                });
+                ui.add_space(2.0);
+                for (entry_index, entry) in entries.into_iter().enumerate() {
+                    render_history_link(
+                        ui,
+                        &mut navigation,
+                        entry,
+                        ("repeated_history", group_index, entry_index),
+                    );
                 }
+                ui.add_space(8.0);
             }
         }
         KnowledgeIntent::Compare => {
-            ui.heading("已保存诊断对比");
-            ui.small("最多显示四条最新匹配。规则计数仅供参考，不能证明异常频率发生变化。");
+            ui.add_space(4.0);
+            ui.add(Label::new(
+                display_text("已保存诊断对比", 15.0).color(palette.text),
+            ));
+            ui.add_space(4.0);
+            ui.add(
+                Label::new(muted(
+                    "最多显示四条最新匹配。规则计数仅供参考，不能证明异常频率发生变化。",
+                ))
+                .wrap(),
+            );
+            ui.add_space(8.0);
             if answer.history.len() < 2 {
-                ui.label("至少需要两份已保存诊断。");
+                ui.add(
+                    Label::new(
+                        body_small("至少需要两份已保存诊断。").color(palette.text_secondary),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(8.0);
             }
             for item in &answer.history {
-                ui.label(format!(
-                    "{} · {:?} · {}",
-                    item.entry.scenario_id,
-                    item.entry.severity,
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(Label::new(
+                        mono(format!("{:?}", item.entry.scenario_id))
+                            .size(12.0)
+                            .color(palette.text),
+                    ));
+                    badge(
+                        ui,
+                        format!("{:?}", item.entry.severity),
+                        severity_tone(item.entry.severity),
+                    );
                     if item.report_available {
-                        format!("{} 个匹配的规则版本", item.matched_rules.len())
+                        ui.add(Label::new(
+                            body_small(format!("{} 个匹配的规则版本", item.matched_rules.len()))
+                                .color(palette.text_secondary),
+                        ));
                     } else {
-                        "规则报告不可用".to_owned()
+                        badge(ui, "规则报告不可用", Tone::Warning);
                     }
-                ));
+                });
             }
             if answer.history.len() >= 2 {
-                ui.label("当前不可进行对比。已保存记录尚未提供经过验证且相互匹配的采集配置、系统环境、采样间隔和数据完整性元数据，因此不提供数值变化。");
-                ui.small("打开知识库以查看记录及可用的源覆盖详情。");
+                ui.add_space(8.0);
+                warning_banner(
+                    ui,
+                    "当前不可进行对比。已保存记录尚未提供经过验证且相互匹配的采集配置、系统环境、采样间隔和数据完整性元数据，因此不提供数值变化。",
+                );
+                ui.add_space(6.0);
+                ui.add(Label::new(muted("打开知识库以查看记录及可用的源覆盖详情。")).wrap());
             }
+            ui.add_space(8.0);
         }
         KnowledgeIntent::Advice => {
-            ui.heading("下一步应采集什么");
+            ui.add_space(4.0);
+            ui.add(Label::new(
+                display_text("下一步应采集什么", 15.0).color(palette.text),
+            ));
+            ui.add_space(8.0);
             let mut has_gaps = false;
-            for item in &answer.history {
-                for coverage in &item.source_gaps {
+            for (item_index, item) in answer.history.iter().enumerate() {
+                for (gap_index, coverage) in item.source_gaps.iter().enumerate() {
                     has_gaps = true;
-                    ui.label(format!(
-                        "{:?} · {:?} · 已观察 {} · 丢失 {} · 查询上限 {}",
-                        coverage.source,
-                        coverage.state,
-                        coverage.observed_records,
-                        coverage.losses_reported,
-                        if coverage.query_limit_reached {
-                            "已达上限"
-                        } else {
-                            "未达上限"
-                        },
-                    ));
-                    ui.small("复现问题前，请检查该数据源的访问权限、采集设置和可用性。");
-                    render_history_link(ui, &mut navigation, &item.entry);
+                    ui.horizontal_wrapped(|ui| {
+                        badge(ui, format!("{:?}", coverage.source), Tone::Neutral);
+                        badge(
+                            ui,
+                            format!("{:?}", coverage.state),
+                            diagnostic_coverage_tone(coverage.state),
+                        );
+                        ui.add(Label::new(
+                            mono(format!("已观察 {}", coverage.observed_records))
+                                .size(12.0)
+                                .color(palette.text_secondary),
+                        ));
+                        ui.add(Label::new(
+                            mono(format!("丢失 {}", coverage.losses_reported))
+                                .size(12.0)
+                                .color(palette.text_secondary),
+                        ));
+                        badge(
+                            ui,
+                            if coverage.query_limit_reached {
+                                "查询上限 · 已达上限"
+                            } else {
+                                "查询上限 · 未达上限"
+                            },
+                            if coverage.query_limit_reached {
+                                Tone::Warning
+                            } else {
+                                Tone::Neutral
+                            },
+                        );
+                    });
+                    ui.add(
+                        Label::new(muted(
+                            "复现问题前，请检查该数据源的访问权限、采集设置和可用性。",
+                        ))
+                        .wrap(),
+                    );
+                    render_history_link(
+                        ui,
+                        &mut navigation,
+                        &item.entry,
+                        ("advice_history", item_index, gap_index),
+                    );
+                    ui.add_space(4.0);
                 }
             }
             if !has_gaps {
-                ui.label("这些已保存报告未发现特定的源缺口。如果问题再次出现，请在对比前使用相同的诊断场景记录复现窗口。");
+                ui.add(
+                    Label::new(
+                        body_small(
+                            "这些已保存报告未发现特定的源缺口。如果问题再次出现，请在对比前使用相同的诊断场景记录复现窗口。",
+                        )
+                        .color(palette.text_secondary),
+                    )
+                    .wrap(),
+                );
             }
-            ui.small("以往的解决方案可作为后续参考。应用前请根据当前系统的证据进行验证。");
+            ui.add_space(4.0);
+            ui.add(
+                Label::new(muted(
+                    "以往的解决方案可作为后续参考。应用前请根据当前系统的证据进行验证。",
+                ))
+                .wrap(),
+            );
+            ui.add_space(8.0);
         }
         KnowledgeIntent::History | KnowledgeIntent::Cases => {}
     }
-    for item in &answer.history {
-        ui.group(|ui| {
-            render_history_link(ui, &mut navigation, &item.entry);
-            ui.small(format!(
-                "诊断任务 #{} · {} 至 {} · {:?}{}",
-                item.entry.task_id,
-                format_knowledge_time(item.entry.start),
-                format_knowledge_time(item.entry.end),
-                item.entry.severity,
-                if item.entry.archived {
-                    " · 已归档"
-                } else {
-                    ""
-                },
-            ));
-            if !item.entry.tags.is_empty() {
-                ui.small(item.entry.tags.join(", "));
-            }
-        });
+    for (index, item) in answer.history.iter().enumerate() {
+        let _ = Card::new()
+            .padding(egui::Margin::symmetric(16, 12))
+            .show(ui, |ui| {
+                render_history_link(ui, &mut navigation, &item.entry, ("history_card", index));
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(Label::new(
+                        mono(format!("诊断任务 #{}", item.entry.task_id))
+                            .size(12.0)
+                            .color(palette.text_secondary),
+                    ));
+                    ui.add(Label::new(
+                        mono(format!(
+                            "{} 至 {}",
+                            format_knowledge_time(item.entry.start),
+                            format_knowledge_time(item.entry.end)
+                        ))
+                        .size(12.0)
+                        .color(palette.text_muted),
+                    ));
+                    badge(
+                        ui,
+                        format!("{:?}", item.entry.severity),
+                        severity_tone(item.entry.severity),
+                    );
+                    if item.entry.archived {
+                        badge(ui, "已归档", Tone::Neutral);
+                    }
+                });
+                if !item.entry.tags.is_empty() {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for tag in &item.entry.tags {
+                            badge(ui, tag.clone(), Tone::Neutral);
+                        }
+                    });
+                }
+            });
+        ui.add_space(8.0);
     }
-    for case in &answer.cases {
-        ui.group(|ui| {
-            if ui
-                .link(format!(
+    for (index, case) in answer.cases.iter().enumerate() {
+        let _ = Card::new()
+            .padding(egui::Margin::symmetric(16, 12))
+            .show(ui, |ui| {
+                let title_label = format!(
                     "案例 #{} · {} · {}",
                     case.case_id,
                     format_knowledge_time(case.created_at),
                     case.title
-                ))
-                .clicked()
-            {
-                navigation = Some(AssistantNavigation::KnowledgeRecord {
-                    id: case.case_id,
-                    kind: KnowledgeRecordKind::Case,
-                });
-            }
-            ui.label(&case.problem_description);
-            if let Some(confirmation) = &case.confirmation {
-                ui.label(format!(
-                    "用户确认的根因 · {} · {}",
-                    format_knowledge_time(confirmation.confirmed_at),
-                    confirmation.description
-                ));
-            } else {
-                ui.small("未记录用户确认的根因。");
-            }
-            for candidate in case.observed_candidates.iter().take(8) {
-                let origin = match candidate.origin {
-                    KnowledgeCandidateOrigin::RuleFinding => "规则发现",
-                    KnowledgeCandidateOrigin::AiInference => "AI 推断",
-                };
-                ui.small(format!("{origin} · {}", candidate.description));
-            }
-            ui.small(format!(
-                "已保存案例的证据置信度 · {:?}{}",
-                case.confidence,
-                if case.evidence_truncated {
-                    " · 证据列表已截断"
-                } else {
-                    ""
+                );
+                let (title_response, _) = ghost_row(
+                    ui,
+                    ("assistant_case_title", index),
+                    false,
+                    title_label,
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            paint_icon(ui, IconKind::KnowledgeBase, 15.0, palette.accent);
+                            ui.add(Label::new(
+                                mono(format!("案例 #{}", case.case_id)).color(palette.accent),
+                            ));
+                            ui.add(Label::new(
+                                mono(format_knowledge_time(case.created_at))
+                                    .size(11.5)
+                                    .color(palette.text_muted),
+                            ));
+                            ui.add(
+                                Label::new(body_small(case.title.as_str()).color(palette.text))
+                                    .wrap(),
+                            );
+                        });
+                    },
+                );
+                if title_response.clicked() {
+                    navigation = Some(AssistantNavigation::KnowledgeRecord {
+                        id: case.case_id,
+                        kind: KnowledgeRecordKind::Case,
+                    });
                 }
-            ));
-            if !case.solution.is_empty() {
-                ui.label(format!("已保存解决方案 · {}", case.solution));
-            }
-            ui.collapsing(format!("已保存证据 · {}", case.evidence.len()), |ui| {
-                for source in case.evidence.iter().take(20) {
-                    if let Some(reference) = knowledge_evidence_reference(source) {
-                        if ui.link(format!("{source:?}")).clicked() {
-                            navigation = Some(AssistantNavigation::Evidence {
-                                reference,
-                                record: None,
-                            });
-                        }
-                    } else {
-                        ui.small(format!("{source:?}"));
+                ui.add_space(4.0);
+                ui.add(
+                    Label::new(body_small(case.problem_description.as_str()).color(palette.text))
+                        .wrap(),
+                );
+                ui.add_space(6.0);
+                if let Some(confirmation) = &case.confirmation {
+                    ui.horizontal_wrapped(|ui| {
+                        badge(ui, "用户确认的根因", Tone::Success);
+                        ui.add(Label::new(
+                            mono(format_knowledge_time(confirmation.confirmed_at))
+                                .size(11.5)
+                                .color(palette.text_muted),
+                        ));
+                    });
+                    ui.add(
+                        Label::new(
+                            body_small(confirmation.description.as_str()).color(palette.text),
+                        )
+                        .wrap(),
+                    );
+                } else {
+                    ui.add(Label::new(muted("未记录用户确认的根因。")).wrap());
+                }
+                if !case.observed_candidates.is_empty() {
+                    ui.add_space(6.0);
+                    for candidate in case.observed_candidates.iter().take(8) {
+                        let (origin, tone) = match candidate.origin {
+                            KnowledgeCandidateOrigin::RuleFinding => ("规则发现", Tone::Accent),
+                            KnowledgeCandidateOrigin::AiInference => ("AI 推断", Tone::Signal),
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            badge(ui, origin, tone);
+                            ui.add(
+                                Label::new(
+                                    body_small(candidate.description.as_str())
+                                        .color(palette.text_secondary),
+                                )
+                                .wrap(),
+                            );
+                        });
                     }
                 }
-                if case.evidence.len() > 20 {
-                    ui.small("打开案例以查看其其他已保存引用。");
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    badge(
+                        ui,
+                        format!("已保存案例的证据置信度 · {:?}", case.confidence),
+                        confidence_tone(case.confidence),
+                    );
+                    if case.evidence_truncated {
+                        badge(ui, "证据列表已截断", Tone::Warning);
+                    }
+                });
+                if !case.solution.is_empty() {
+                    ui.add_space(4.0);
+                    ui.add(
+                        Label::new(
+                            body_small(format!("已保存解决方案 · {}", case.solution))
+                                .color(palette.text),
+                        )
+                        .wrap(),
+                    );
                 }
+                ui.add_space(4.0);
+                collapsible(
+                    ui,
+                    ("assistant_case_evidence", case.case_id),
+                    format!("已保存证据 · {}", case.evidence.len()),
+                    false,
+                    |ui| {
+                        for source in case.evidence.iter().take(20) {
+                            if let Some(reference) = knowledge_evidence_reference(source) {
+                                if evidence_chip(
+                                    ui,
+                                    IconKind::ExternalLink,
+                                    format!("{source:?}"),
+                                    Some("打开证据".to_owned()),
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    navigation = Some(AssistantNavigation::Evidence {
+                                        reference,
+                                        record: None,
+                                    });
+                                }
+                            } else {
+                                ui.add(
+                                    Label::new(
+                                        mono(format!("{source:?}"))
+                                            .size(11.5)
+                                            .color(palette.text_muted),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        }
+                        if case.evidence.len() > 20 {
+                            ui.add(Label::new(muted("打开案例以查看其其他已保存引用。")).wrap());
+                        }
+                    },
+                );
             });
-        });
+        ui.add_space(8.0);
     }
     navigation
 }
@@ -1826,16 +2870,30 @@ fn render_history_link(
     ui: &mut egui::Ui,
     navigation: &mut Option<AssistantNavigation>,
     entry: &StoredDiagnosticHistory,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
 ) {
-    if ui
-        .link(format!(
-            "历史 #{} · {} · {}",
-            entry.history_id,
-            format_knowledge_time(entry.created_at),
-            entry.title,
-        ))
-        .clicked()
-    {
+    let palette = Palette::for_ui(ui);
+    let label = format!(
+        "历史 #{} · {} · {}",
+        entry.history_id,
+        format_knowledge_time(entry.created_at),
+        entry.title
+    );
+    let (response, _) = ghost_row(ui, id_salt, false, label, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            paint_icon(ui, IconKind::ArrowRight, 14.0, palette.accent);
+            ui.add(Label::new(
+                mono(format!("历史 #{}", entry.history_id)).color(palette.accent),
+            ));
+            ui.add(Label::new(
+                mono(format_knowledge_time(entry.created_at))
+                    .size(11.5)
+                    .color(palette.text_muted),
+            ));
+            ui.add(Label::new(body_small(entry.title.as_str()).color(palette.text)).wrap());
+        });
+    });
+    if response.clicked() {
         *navigation = Some(AssistantNavigation::KnowledgeRecord {
             id: entry.history_id,
             kind: KnowledgeRecordKind::History,

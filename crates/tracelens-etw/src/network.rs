@@ -65,8 +65,9 @@ impl std::fmt::Display for NetworkEtwSessionError {
                 let diagnostic = diagnose_etw_start_error(error);
                 write!(
                     formatter,
-                    "start network ETW provider session: {error} ({}) {}",
+                    "start network ETW provider session: {error} ({}) {} {}",
                     diagnostic.summary(),
+                    diagnostic.user_message(),
                     diagnostic.recommendation
                 )
             }

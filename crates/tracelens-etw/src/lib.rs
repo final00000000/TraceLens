@@ -59,6 +59,32 @@ impl EtwStartDiagnostic {
             EtwStartFailureKind::Other => "ETW session startup failed for an unclassified reason",
         }
     }
+
+    /// A concise, user-facing explanation for the desktop shell.
+    ///
+    /// ETW startup errors are often shown after the storage layer has wrapped
+    /// the original Windows error. Keeping this text on the diagnostic makes
+    /// the failure actionable without requiring the UI to infer permissions
+    /// from a localized OS string or an error number.
+    pub fn user_message(&self) -> &'static str {
+        match self.kind {
+            EtwStartFailureKind::AccessDenied => {
+                "权限不足：当前 Windows 身份无法创建 ETW 会话或启用内核 Provider。系统监控中的 CPU、内存、磁盘和网卡指标仍可独立采集。若要录制进程、文件和网络 ETW 事件，请以管理员身份重新启动 TraceLens，或授予相应的 Windows tracing 权限。"
+            }
+            EtwStartFailureKind::SessionNameConflict => {
+                "ETW 会话名称冲突：同名会话已存在。请确认该会话属于 TraceLens 后停止它，再重试。"
+            }
+            EtwStartFailureKind::InvalidConfiguration => {
+                "ETW 配置无效：Windows 拒绝了当前 Provider、过滤器或会话配置。"
+            }
+            EtwStartFailureKind::ProviderUnavailable => {
+                "ETW Provider 不可用：当前 Windows 版本未提供所需 Provider 或事件架构。"
+            }
+            EtwStartFailureKind::Other => {
+                "ETW 会话启动失败：请查看原始 Windows 错误和数据源诊断后再重试。"
+            }
+        }
+    }
 }
 
 /// Classify a ferrisetw or Windows error without assuming that elevation is
@@ -164,8 +190,9 @@ impl std::fmt::Display for EtwSessionError {
                 let diagnostic = diagnose_etw_start_error(error);
                 write!(
                     f,
-                    "start ETW process provider session: {error} ({}) {}",
+                    "start ETW process provider session: {error} ({}) {} {}",
                     diagnostic.summary(),
+                    diagnostic.user_message(),
                     diagnostic.recommendation
                 )
             }
@@ -489,6 +516,7 @@ mod start_diagnostic_tests {
         assert_eq!(diagnostic.raw_os_error, Some(5));
         assert!(diagnostic.elevation_or_session_rights_likely);
         assert!(!diagnostic.likely_session_conflict);
+        assert!(diagnostic.user_message().starts_with("权限不足"));
     }
 
     #[test]

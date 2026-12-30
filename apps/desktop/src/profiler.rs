@@ -2,14 +2,25 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use eframe::egui;
-use tracelens_analysis::profiler::{CpuProfileSample, StackStatus};
+use eframe::egui::{
+    self, Align, CornerRadius, Label, Layout, Margin, Stroke, StrokeKind, UiBuilder, WidgetInfo,
+    vec2,
+};
+use tracelens_analysis::profiler::{CpuProfileSample, StackStatus, SymbolStatus};
 use tracelens_etw::{CpuProfileDepth, CpuProfilerConfig, CpuProfilerStats, EtwCpuProfiler};
 use tracelens_storage::{
     ProfileSampleQuery, ProfilerRunState, StorageService, StoredProfileSample, StoredProfilerRun,
 };
 
 use crate::app::SharedStorage;
+use crate::theme::{Palette, Tone, with_alpha};
+use crate::ui_icons::{IconKind, paint_icon_at};
+use crate::ui_kit::{
+    self, Card, Motion, RADIUS_CONTROL, badge, body_small, collapsible, empty_state,
+    empty_state_with_action, error_banner, ghost_button, live_dot, loading_state, mono, mono_font,
+    muted, page_header, pill_button, primary_button_icon, search_input, secondary_button_icon,
+    section, section_label, stat_tile, warning_banner,
+};
 
 const SAMPLE_BATCH_SIZE: usize = 256;
 type ProfilerRunsReply = Receiver<Result<Vec<StoredProfilerRun>, tracelens_storage::StorageError>>;
@@ -376,202 +387,508 @@ impl ProfilerCenter {
 
     pub fn render(&mut self, ui: &mut egui::Ui, storage: &SharedStorage) {
         self.poll(storage);
-        ui.heading("高级剖析器");
-        ui.label("样本来自 Windows 内核 SampledProfile 提供程序。深度模式会在同一会话中请求 ETW StackWalk 记录。");
-        ui.horizontal_wrapped(|ui| {
-            ui.label("采集模式");
-            ui.add_enabled_ui(!self.running, |ui| {
-                ui.selectable_value(&mut self.depth, CpuProfileDepth::Light, "轻量 · 指令指针");
-                ui.selectable_value(&mut self.depth, CpuProfileDepth::Deep, "深度 · 请求调用栈");
-            });
-            if self.running {
-                if ui.button("停止剖析").clicked() {
-                    self.stop();
+        if self.runs_reply.is_some() || self.samples_reply.is_some() {
+            // Keep polling while a bounded storage query is in flight, even when
+            // reduced motion suppresses the loading indicator's own repaint.
+            ui.ctx().request_repaint();
+        }
+        let palette = Palette::for_ui(ui);
+
+        let _ = page_header(
+            ui,
+            "高级剖析器",
+            "样本来自 Windows 内核 SampledProfile 提供程序。深度模式会在同一会话中请求 ETW StackWalk 记录。",
+            |ui| {
+                if secondary_button_icon(ui, IconKind::Refresh, "刷新历史").clicked() {
+                    self.request_runs(storage);
                 }
-            } else if ui.button("开始剖析").clicked() {
-                self.start(storage.clone());
-            }
-            if ui.button("刷新历史").clicked() {
-                self.request_runs(storage);
-            }
-        });
-        if self.status.starts_with("失败") {
-            ui.colored_label(egui::Color32::LIGHT_RED, format!("状态 · {}", self.status));
-        } else {
-            ui.label(format!("状态 · {}", self.status));
-        }
-        ui.small("采样频率由 Windows 性能配置源决定。TraceLens 不会更改全机范围的性能配置间隔。");
-        if let Some(message) = &self.message {
-            ui.colored_label(egui::Color32::LIGHT_RED, message);
-        }
-        if let Some(error) = &self.pid_filter_error {
-            ui.colored_label(egui::Color32::LIGHT_RED, error);
-        }
+            },
+        );
 
-        ui.group(|ui| {
-            ui.strong("采样质量");
-            ui.label(format!(
-                "{} 个样本已被接受存储 · 存储丢弃 {} · 回调丢弃 {} · 输出丢弃 {} · ETW 丢失事件 {} · 待定键冲突 {}",
-                self.stored_samples,
-                self.storage_drops,
-                self.latest_stats.callback_queue_drops + self.latest_stats.callback_disconnected_drops,
-                self.latest_stats.output_queue_drops,
-                self.latest_stats.etw_loss.map_or_else(|| if self.latest_stats.etw_query_error.is_some() { "不可用".to_owned() } else { "会话停止前不可用".to_owned() }, |loss| loss.events_lost.to_string()),
-                self.latest_stats.pending_key_collisions,
-            ));
-            ui.small(format!(
-                "SampledProfile 事件 {} · StackWalk 事件 {} · 未匹配样本 {} · 未匹配栈 {} · 格式错误的样本事件 {} · 格式错误的栈 {}",
-                self.latest_stats.sampled_profile_events,
-                self.latest_stats.stack_walk_events,
-                self.latest_stats.unmatched_samples,
-                self.latest_stats.unmatched_stack_walks,
-                self.latest_stats.malformed_sample_events,
-                self.latest_stats.malformed_stack_events,
-            ));
-            if let Some(error) = &self.latest_stats.etw_query_error {
-                ui.small(format!("ETW 最终计数器查询不可用 · {error}"));
-            }
-        });
-
-        ui.horizontal(|ui| {
-            ui.label("已存储运行");
-            let selected_run = self
-                .selected_run_id
-                .and_then(|id| self.runs.iter().find(|run| run.run_id == id));
-            let selected = match selected_run {
-                Some(run) => format!(
-                    "{} · {:?} · 深度 {} · {} 个样本",
-                    run.name,
-                    run.state,
-                    depth_display(&run.depth),
-                    run.sample_count
-                ),
-                None => match self.selected_run_id {
-                    Some(id) if self.running && self.run_id == Some(id) => {
-                        format!("运行 #{id} · 录制中")
-                    }
-                    Some(id) => format!("运行 #{id} · 不在已加载历史中"),
-                    None => "暂无剖析运行".to_owned(),
-                },
-            };
-            let mut changed = false;
-            egui::ComboBox::from_id_salt("profiler_run_selector")
-                .selected_text(selected)
-                .show_ui(ui, |ui| {
-                    for run in &self.runs {
-                        changed |= ui
-                            .selectable_value(
-                                &mut self.selected_run_id,
-                                Some(run.run_id),
-                                format!(
-                                    "{} · {:?} · 深度 {} · {} 个样本",
-                                    run.name,
-                                    run.state,
-                                    depth_display(&run.depth),
-                                    run.sample_count
-                                ),
-                            )
-                            .changed();
-                    }
-                });
-            ui.label("PID");
-            changed |= ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.process_filter)
-                        .hint_text("全部")
-                        .desired_width(100.0),
-                )
-                .changed();
-            if changed {
-                self.apply_sample_selection(storage);
-            }
-            if self.runs_reply.is_some() || self.samples_reply.is_some() {
-                ui.spinner();
-            }
-        });
-        if let Some(run) = self
-            .selected_run_id
-            .and_then(|id| self.runs.iter().find(|run| run.run_id == id))
-        {
-            ui.small(format!(
-                "运行 #{} · 深度 {} · {} 个已存储样本 · {} 个丢弃样本",
-                run.run_id,
-                depth_display(&run.depth),
-                run.sample_count,
-                run.dropped_samples
-            ));
-            if let Some(error) = &run.last_error {
-                ui.colored_label(egui::Color32::LIGHT_RED, format!("运行错误 · {error}"));
-            }
+        if let Some(message) = self.message.clone() {
+            error_banner(ui, message);
+            ui.add_space(8.0);
         }
-
-        let complete_stacks = self
-            .samples
-            .iter()
-            .filter(|stored| stored.sample.stack_status == StackStatus::Complete)
-            .count();
-        let incomplete_stacks = self.samples.len().saturating_sub(complete_stacks);
-        ui.label(format!("显示 {} 个查询样本（最多 {SAMPLE_QUERY_LIMIT} 个）· 完整栈 {complete_stacks} · 缺失/截断/失败栈 {incomplete_stacks}", self.samples.len()));
-        if self.samples.len() == SAMPLE_QUERY_LIMIT {
-            ui.colored_label(
-                egui::Color32::from_rgb(235, 166, 73),
-                "此受限查询已达到上限。得出结论前请缩小运行或 PID 范围。",
-            );
-        }
-        ui.separator();
-        ui.strong("样本详情");
-        ui.small("即使没有符号，地址记录仍然有用。只有当真实的本地 PDB 解析与观测到的模块映射建立关联后，才会显示函数名。");
-        egui::ScrollArea::vertical()
-            .id_salt("advanced_profiler_samples")
-            .max_height(360.0)
-            .show_rows(ui, 62.0, self.samples.len(), |ui, rows| {
-                for index in rows {
-                    let sample = &self.samples[index].sample;
-                    ui.group(|ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.strong(&sample.sample_id);
-                            ui.label(format!(
-                                "QPC {} · PID {} · TID {}",
-                                sample.qpc_timestamp,
-                                sample
-                                    .pid
-                                    .map_or_else(|| "未知".to_owned(), |pid| pid.to_string()),
-                                sample.tid
-                            ));
-                            ui.label(format!(
-                                "栈 {:?} · 符号 {:?}",
-                                sample.stack_status, sample.symbol_status
-                            ));
-                        });
-                        ui.label(format!("指令指针 0x{:X}", sample.instruction_pointer));
-                        if sample.frames.is_empty() {
-                            ui.small("未收到此样本的栈地址。");
-                        } else {
-                            ui.small(format!(
-                                "{} 个栈地址 · {}",
-                                sample.frames.len(),
-                                sample
-                                    .frames
-                                    .iter()
-                                    .map(|frame| format!(
-                                        "{}0x{:X}",
-                                        frame
-                                            .module
-                                            .as_deref()
-                                            .map_or(String::new(), |module| format!("{module}!")),
-                                        frame.address
-                                    ))
-                                    .collect::<Vec<_>>()
-                                    .join(" → ")
-                            ));
+        // -- Capture controls -------------------------------------------------
+        let running = self.running;
+        let current_depth = self.depth;
+        let run_id = self.run_id;
+        let (status_label, status_tone) = profiler_status_badge(&self.status, running);
+        let mut start_requested = false;
+        let mut stop_requested = false;
+        let mut new_depth = None;
+        let _ = Card::new().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                live_dot(ui, running, false);
+                badge(ui, status_label, status_tone);
+                if self.status.as_str() != status_label {
+                    let text_color = if matches!(status_tone, Tone::Danger | Tone::Warning) {
+                        palette.tone_fg(status_tone)
+                    } else {
+                        palette.text_secondary
+                    };
+                    ui.add(Label::new(
+                        body_small(self.status.clone()).color(text_color),
+                    ));
+                }
+                if let Some(id) = run_id {
+                    ui.add(Label::new(
+                        mono(format!("运行 #{id}")).color(palette.text_muted),
+                    ));
+                }
+            });
+            ui.add_space(10.0);
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), 34.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.add(Label::new(section_label("采集模式")));
+                    ui.add_enabled_ui(!running, |ui| {
+                        if pill_button(
+                            ui,
+                            "轻量 · 指令指针",
+                            current_depth == CpuProfileDepth::Light,
+                        )
+                        .clicked()
+                        {
+                            new_depth = Some(CpuProfileDepth::Light);
+                        }
+                        if pill_button(
+                            ui,
+                            "深度 · 请求调用栈",
+                            current_depth == CpuProfileDepth::Deep,
+                        )
+                        .clicked()
+                        {
+                            new_depth = Some(CpuProfileDepth::Deep);
                         }
                     });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if running {
+                            if primary_button_icon(ui, IconKind::Stop, "停止剖析").clicked() {
+                                stop_requested = true;
+                            }
+                        } else if primary_button_icon(ui, IconKind::Play, "开始剖析").clicked()
+                        {
+                            start_requested = true;
+                        }
+                    });
+                },
+            );
+            ui.add_space(8.0);
+            ui.add(
+                Label::new(muted(
+                    "采样频率由 Windows 性能配置源决定。TraceLens 不会更改全机范围的性能配置间隔。",
+                ))
+                .wrap(),
+            );
+        });
+        if let Some(depth) = new_depth {
+            self.depth = depth;
+        }
+        if start_requested {
+            self.start(storage.clone());
+        }
+        if stop_requested {
+            self.stop();
+        }
+
+        // -- Collection quality ------------------------------------------------
+        ui.add_space(12.0);
+        let stored_text = ui_kit::animated_count(
+            ui,
+            ui.make_persistent_id("profiler_quality_stored"),
+            self.stored_samples,
+        );
+        let storage_drops_text = ui_kit::animated_count(
+            ui,
+            ui.make_persistent_id("profiler_quality_storage_drops"),
+            self.storage_drops,
+        );
+        let queue_drops = self.latest_stats.callback_queue_drops
+            + self.latest_stats.callback_disconnected_drops
+            + self.latest_stats.output_queue_drops;
+        let queue_drops_text = ui_kit::animated_count(
+            ui,
+            ui.make_persistent_id("profiler_quality_queue_drops"),
+            queue_drops,
+        );
+        let (loss_value, loss_hint, loss_tone) = match self.latest_stats.etw_loss {
+            Some(loss) => {
+                let value = ui_kit::animated_count(
+                    ui,
+                    ui.make_persistent_id("profiler_quality_etw_loss"),
+                    u64::from(loss.events_lost),
+                );
+                let tone = if loss.events_lost > 0 {
+                    Tone::Danger
+                } else {
+                    Tone::Success
+                };
+                (value, "Windows ETW 会话丢失事件", tone)
+            }
+            None if self.latest_stats.etw_query_error.is_some() => (
+                "不可用".to_owned(),
+                "ETW 最终计数器查询不可用",
+                Tone::Warning,
+            ),
+            None => ("不可用".to_owned(), "会话停止前不可用", Tone::Neutral),
+        };
+        let storage_tone = if self.storage_drops > 0 {
+            Tone::Danger
+        } else {
+            Tone::Neutral
+        };
+        let queue_tone = if queue_drops > 0 {
+            Tone::Warning
+        } else {
+            Tone::Neutral
+        };
+        ui.columns(4, |columns| {
+            stat_tile(
+                &mut columns[0],
+                "已接受存储",
+                stored_text.clone(),
+                "已写入本地 SQLite 的剖析样本",
+                Tone::Neutral,
+            );
+            stat_tile(
+                &mut columns[1],
+                "存储丢弃",
+                storage_drops_text.clone(),
+                "已接受但未写入存储",
+                storage_tone,
+            );
+            stat_tile(
+                &mut columns[2],
+                "队列丢弃",
+                queue_drops_text.clone(),
+                "回调与输出队列丢弃",
+                queue_tone,
+            );
+            stat_tile(
+                &mut columns[3],
+                "ETW 丢失事件",
+                loss_value,
+                loss_hint,
+                loss_tone,
+            );
+        });
+
+        if let Some(error) = self.latest_stats.etw_query_error.clone() {
+            ui.add_space(8.0);
+            warning_banner(ui, format!("ETW 最终计数器查询不可用 · {error}"));
+        }
+
+        let stats = &self.latest_stats;
+        let left_rows = [
+            ("SampledProfile 事件", stats.sampled_profile_events),
+            ("StackWalk 事件", stats.stack_walk_events),
+            ("回调队列丢弃", stats.callback_queue_drops),
+            ("回调断开丢弃", stats.callback_disconnected_drops),
+            ("输出队列丢弃", stats.output_queue_drops),
+            ("待定键冲突", stats.pending_key_collisions),
+        ];
+        let right_rows = [
+            ("未匹配样本", stats.unmatched_samples),
+            ("未匹配栈", stats.unmatched_stack_walks),
+            ("格式错误的样本事件", stats.malformed_sample_events),
+            ("格式错误的栈", stats.malformed_stack_events),
+            ("存储丢弃样本", self.storage_drops),
+        ];
+        ui.add_space(4.0);
+        let _ = collapsible(
+            ui,
+            "profiler_quality_counters",
+            "详细采集计数器",
+            false,
+            |ui| {
+                ui.columns(2, |columns| {
+                    for (label, value) in left_rows {
+                        render_detail_metric(&mut columns[0], label, value);
+                    }
+                    for (label, value) in right_rows {
+                        render_detail_metric(&mut columns[1], label, value);
+                    }
+                });
+            },
+        );
+
+        // -- Stored runs -------------------------------------------------------
+        ui.add_space(4.0);
+        let _ = section(ui, "已存储运行", |ui| {
+            let runs_loading = self.runs_reply.is_some();
+            ui.horizontal_wrapped(|ui| {
+                ui.add(Label::new(
+                    body_small(format!(
+                        "已加载 {} 次运行（最多 {RUN_QUERY_LIMIT} 次）",
+                        self.runs.len()
+                    ))
+                    .color(palette.text_secondary),
+                ));
+                if runs_loading && !self.runs.is_empty() {
+                    ui.add(Label::new(muted("正在刷新运行记录…")));
                 }
             });
-        ui.separator();
-        ui.strong("调用树与火焰图");
-        ui.label("在特权 Windows 主机上使用真实事件验证 StackWalk 帧顺序之前，暂不渲染。当前主机拒绝了 ETW 会话创建，因此顺序敏感的图表会误导用户。");
-        ui.small("本地 DbgHelp 解析器作为平台 API 可用。自动采样模块映射和端到端符号解析尚未接通。未解析的帧仍以地址显示。");
+            ui.add_space(8.0);
+            if self.runs.is_empty() {
+                if runs_loading {
+                    let _ = loading_state(ui, "正在读取剖析运行记录…");
+                } else {
+                    let (title, description) = match self.selected_run_id {
+                        Some(id) if self.running && self.run_id == Some(id) => (
+                            "当前运行尚未写入历史".to_owned(),
+                            format!("运行 #{id} 仍在录制中，停止并保存后会出现在已存储运行列表。"),
+                        ),
+                        Some(id) => (
+                            "运行不在已加载历史中".to_owned(),
+                            format!(
+                                "所选运行 #{id} 未包含在当前加载的历史中；刷新历史可重新读取已存储的运行。"
+                            ),
+                        ),
+                        None => (
+                            "暂无剖析运行".to_owned(),
+                            "开始剖析会创建真实的 ETW 运行记录；刷新历史可读取已存储的运行。"
+                                .to_owned(),
+                        ),
+                    };
+                    let mut refresh = false;
+                    let _ = empty_state_with_action(
+                        ui,
+                        IconKind::AdvancedProfiler,
+                        title,
+                        description,
+                        |ui| {
+                            if secondary_button_icon(ui, IconKind::Refresh, "刷新历史").clicked()
+                            {
+                                refresh = true;
+                            }
+                        },
+                    );
+                    if refresh {
+                        self.request_runs(storage);
+                    }
+                }
+            } else {
+                let selected = self.selected_run_id;
+                let mut select_run = None;
+                let _ = Card::new().padding(Margin::same(8)).show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("profiler_run_list")
+                        .max_height(196.0)
+                        .show_rows(ui, 42.0, self.runs.len(), |ui, rows| {
+                            for index in rows {
+                                let run = &self.runs[index];
+                                if render_run_row(ui, run, selected == Some(run.run_id), false)
+                                    .clicked()
+                                {
+                                    select_run = Some(run.run_id);
+                                }
+                            }
+                        });
+                });
+                if let Some(run_id) = select_run {
+                    self.selected_run_id = Some(run_id);
+                    self.apply_sample_selection(storage);
+                }
+            }
+        });
+
+        // -- Sample detail -----------------------------------------------------
+        let _ = section(ui, "样本详情", |ui| {
+            ui.add(
+                Label::new(
+                    body_small(
+                        "即使没有符号，地址记录仍然有用。只有当真实的本地 PDB 解析与观测到的模块映射建立关联后，才会显示函数名。",
+                    )
+                    .color(palette.text_secondary),
+                )
+                .wrap(),
+            );
+            ui.add_space(12.0);
+
+            let selected_run = self
+                .selected_run_id
+                .and_then(|id| self.runs.iter().find(|run| run.run_id == id))
+                .cloned();
+            let mut query_changed = false;
+            ui.horizontal_wrapped(|ui| match selected_run.as_ref() {
+                Some(run) => {
+                    ui.add(Label::new(
+                        body_small(format!("{} · 运行 #{}", run.name, run.run_id))
+                            .color(palette.text),
+                    ));
+                    badge(
+                        ui,
+                        profiler_run_state_label(run.state),
+                        profiler_run_state_tone(run.state),
+                    );
+                    ui.add(Label::new(
+                        mono(format!("深度 {}", depth_display(&run.depth)))
+                            .color(palette.text_secondary),
+                    ));
+                    ui.add(Label::new(
+                        mono(format!("{} 个已存储样本", run.sample_count))
+                            .color(palette.text_secondary),
+                    ));
+                    ui.add(Label::new(
+                        mono(format!("{} 个丢弃样本", run.dropped_samples))
+                            .color(palette.text_secondary),
+                    ));
+                }
+                None => match self.selected_run_id {
+                    Some(id) if self.running && self.run_id == Some(id) => {
+                        badge(ui, format!("运行 #{id} · 录制中"), Tone::Success);
+                    }
+                    Some(id) => {
+                        badge(ui, format!("运行 #{id} · 不在已加载历史中"), Tone::Warning);
+                    }
+                    None => {
+                        ui.add(Label::new(muted("尚未选择运行")));
+                    }
+                },
+            });
+            if let Some(error) = selected_run
+                .as_ref()
+                .and_then(|run| run.last_error.as_deref())
+            {
+                ui.add_space(8.0);
+                error_banner(ui, format!("运行错误 · {error}"));
+            }
+            ui.add_space(8.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.add(Label::new(section_label("PID 筛选")));
+                ui.allocate_ui_with_layout(
+                    vec2(220.0, 0.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        if search_input(ui, "profiler_pid_filter", &mut self.process_filter, "全部")
+                            .changed()
+                        {
+                            query_changed = true;
+                        }
+                    },
+                );
+                if !self.process_filter.trim().is_empty() && ghost_button(ui, "清除筛选").clicked()
+                {
+                    self.process_filter.clear();
+                    query_changed = true;
+                }
+                if self.samples_reply.is_some() {
+                    ui.add(Label::new(muted("正在查询样本…")));
+                }
+            });
+            if query_changed {
+                self.apply_sample_selection(storage);
+            }
+            if let Some(error) = self.pid_filter_error.clone() {
+                ui.add_space(8.0);
+                error_banner(ui, error);
+            }
+            ui.add_space(8.0);
+
+            let complete_stacks = self
+                .samples
+                .iter()
+                .filter(|stored| stored.sample.stack_status == StackStatus::Complete)
+                .count();
+            let incomplete_stacks = self.samples.len().saturating_sub(complete_stacks);
+            let samples_loading = self.samples_reply.is_some();
+
+            if self.selected_run_id.is_some() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(Label::new(
+                        body_small(format!(
+                            "显示 {} 个查询样本（最多 {SAMPLE_QUERY_LIMIT} 个）",
+                            self.samples.len()
+                        ))
+                        .color(palette.text_secondary),
+                    ));
+                    badge(
+                        ui,
+                        format!("完整栈 {complete_stacks}"),
+                        if complete_stacks > 0 {
+                            Tone::Success
+                        } else {
+                            Tone::Neutral
+                        },
+                    );
+                    badge(
+                        ui,
+                        format!("缺失/截断/失败栈 {incomplete_stacks}"),
+                        if incomplete_stacks > 0 {
+                            Tone::Warning
+                        } else {
+                            Tone::Neutral
+                        },
+                    );
+                });
+                if self.samples.len() == SAMPLE_QUERY_LIMIT {
+                    ui.add_space(8.0);
+                    warning_banner(
+                        ui,
+                        "此受限查询已达到上限。得出结论前请缩小运行或 PID 范围。",
+                    );
+                }
+                ui.add_space(8.0);
+                if self.samples.is_empty() {
+                    if self.pid_filter_error.is_some() {
+                        ui.add(Label::new(muted("修正 PID 筛选后将重新查询样本。")).wrap());
+                    } else if samples_loading {
+                        let _ = loading_state(ui, "正在查询剖析样本…");
+                    } else {
+                        let description = if self.process_filter.trim().is_empty() {
+                            "所选运行没有已存储的样本。"
+                        } else {
+                            "当前 PID 筛选没有匹配的已存储样本。"
+                        };
+                        let _ = empty_state(
+                            ui,
+                            IconKind::AdvancedProfiler,
+                            "此条件下没有样本",
+                            description,
+                        );
+                    }
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("advanced_profiler_samples")
+                        .max_height(360.0)
+                        .show_rows(ui, 88.0, self.samples.len(), |ui, rows| {
+                            for index in rows {
+                                render_sample_card(ui, &self.samples[index].sample);
+                            }
+                        });
+                }
+            } else {
+                let description = if self.running {
+                    "剖析正在启动，ETW 样本写入后会在此显示。"
+                } else {
+                    "从上方运行历史中选择一次运行，或开始新的剖析以查看样本详情。"
+                };
+                let _ = empty_state(
+                    ui,
+                    IconKind::AdvancedProfiler,
+                    "尚未选择剖析运行",
+                    description,
+                );
+            }
+        });
+
+        // -- Withheld call tree / flame graph ----------------------------------
+        let _ = section(ui, "调用树与火焰图", |ui| {
+            warning_banner(
+                ui,
+                "在特权 Windows 主机上使用真实事件验证 StackWalk 帧顺序之前，暂不渲染。当前主机拒绝了 ETW 会话创建，因此顺序敏感的图表会误导用户。",
+            );
+            ui.add_space(8.0);
+            ui.add(
+                Label::new(muted(
+                    "本地 DbgHelp 解析器作为平台 API 可用。自动采样模块映射和端到端符号解析尚未接通。未解析的帧仍以地址显示。",
+                ))
+                .wrap(),
+            );
+        });
     }
 }
 
@@ -581,6 +898,273 @@ fn depth_display(depth: &str) -> &str {
         "deep" => "深度",
         other => other,
     }
+}
+
+fn profiler_status_badge(status: &str, running: bool) -> (&'static str, Tone) {
+    if running {
+        if status.starts_with("正在停止") {
+            ("正在停止", Tone::Warning)
+        } else if status.starts_with("正在启动") {
+            ("正在启动", Tone::Warning)
+        } else {
+            ("录制中", Tone::Success)
+        }
+    } else if status.starts_with("失败") || status.contains("意外停止") {
+        ("失败", Tone::Danger)
+    } else if status.contains("已停止并保存") {
+        ("已停止并保存", Tone::Accent)
+    } else if status == "空闲" {
+        ("空闲", Tone::Neutral)
+    } else {
+        ("已停止", Tone::Neutral)
+    }
+}
+
+fn profiler_run_state_label(state: ProfilerRunState) -> &'static str {
+    match state {
+        ProfilerRunState::Recording => "录制中",
+        ProfilerRunState::Completed => "已完成",
+        ProfilerRunState::Failed => "失败",
+        ProfilerRunState::Interrupted => "已中断",
+    }
+}
+
+fn profiler_run_state_tone(state: ProfilerRunState) -> Tone {
+    match state {
+        ProfilerRunState::Recording => Tone::Success,
+        ProfilerRunState::Completed => Tone::Accent,
+        ProfilerRunState::Failed => Tone::Danger,
+        ProfilerRunState::Interrupted => Tone::Warning,
+    }
+}
+
+fn stack_status_label(status: &StackStatus) -> &'static str {
+    match status {
+        StackStatus::Complete => "栈完整",
+        StackStatus::Truncated => "栈截断",
+        StackStatus::Missing => "栈缺失",
+        StackStatus::DecodeFailed => "栈解码失败",
+    }
+}
+
+fn stack_status_tone(status: &StackStatus) -> Tone {
+    match status {
+        StackStatus::Complete => Tone::Success,
+        StackStatus::Truncated => Tone::Warning,
+        StackStatus::Missing => Tone::Neutral,
+        StackStatus::DecodeFailed => Tone::Danger,
+    }
+}
+
+fn symbol_status_info(status: &SymbolStatus) -> (&'static str, Tone, Option<&str>) {
+    match status {
+        SymbolStatus::Resolved => ("符号已解析", Tone::Success, None),
+        SymbolStatus::Unavailable => ("符号不可用", Tone::Neutral, None),
+        SymbolStatus::Partial => ("符号部分解析", Tone::Warning, None),
+        SymbolStatus::Failed { message } => ("符号解析失败", Tone::Danger, Some(message.as_str())),
+    }
+}
+
+fn render_detail_metric(ui: &mut egui::Ui, label: &str, value: u64) {
+    let palette = Palette::for_ui(ui);
+    ui.horizontal(|ui| {
+        ui.add(Label::new(
+            body_small(label.to_owned()).color(palette.text_secondary),
+        ));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add(Label::new(
+                mono(ui_kit::format_count(value)).color(palette.text),
+            ));
+        });
+    });
+}
+
+fn render_run_row(
+    ui: &mut egui::Ui,
+    run: &StoredProfilerRun,
+    selected: bool,
+    reduce_motion: bool,
+) -> egui::Response {
+    let palette = Palette::for_ui(ui);
+    let motion = Motion::resolve(ui, reduce_motion);
+    let enabled = ui.is_enabled();
+    let width = ui.available_width().max(120.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 42.0), egui::Sense::hover());
+    let response = ui.interact(
+        rect,
+        ui.make_persistent_id(("profiler_run_row", run.run_id)),
+        egui::Sense::click(),
+    );
+    let hovered = enabled && response.hovered();
+    let focused = enabled && response.has_focus();
+    let hover_t = motion.hover(ui, response.id.with("run-hover"), hovered);
+    let select_t = motion.select(ui, response.id.with("run-selected"), selected);
+
+    let hover_fill = with_alpha(
+        palette.hover,
+        (hover_t * 255.0).round().clamp(0.0, 255.0) as u8,
+    );
+    let fill = if select_t > 0.0 {
+        ui_kit::mix(hover_fill, palette.accent_soft_strong, select_t)
+    } else {
+        hover_fill
+    };
+    let border = if select_t > 0.01 {
+        ui_kit::mix(palette.border, palette.accent_border, select_t)
+    } else {
+        with_alpha(
+            palette.border,
+            (hover_t * 180.0).round().clamp(0.0, 255.0) as u8,
+        )
+    };
+    let painter = ui.painter();
+    if fill.to_srgba_unmultiplied()[3] > 0 {
+        painter.rect_filled(rect, CornerRadius::same(RADIUS_CONTROL), fill);
+    }
+    if border.to_srgba_unmultiplied()[3] > 0 {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(RADIUS_CONTROL),
+            Stroke::new(1.0, border),
+            StrokeKind::Inside,
+        );
+    }
+    if focused {
+        painter.rect_stroke(
+            rect.expand(2.0),
+            CornerRadius::same(RADIUS_CONTROL + 2),
+            Stroke::new(1.5, palette.accent),
+            StrokeKind::Middle,
+        );
+    }
+
+    let inner = rect.shrink2(vec2(12.0, 8.0));
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    child.spacing_mut().item_spacing.x = 8.0;
+    child.horizontal(|ui| {
+        let (icon_rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
+        if selected {
+            paint_icon_at(
+                ui.painter(),
+                icon_rect.shrink(1.0),
+                IconKind::Check,
+                palette.accent,
+            );
+        }
+        let name_color = if selected {
+            palette.text
+        } else {
+            ui_kit::mix(palette.text_secondary, palette.text, hover_t)
+        };
+        ui.add(Label::new(body_small(run.name.clone()).color(name_color)));
+        badge(
+            ui,
+            profiler_run_state_label(run.state),
+            profiler_run_state_tone(run.state),
+        );
+        ui.add(Label::new(
+            mono(format!("#{}", run.run_id)).color(palette.text_muted),
+        ));
+        ui.add(Label::new(muted(format!(
+            "深度 {}",
+            depth_display(&run.depth)
+        ))));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if run.dropped_samples > 0 {
+                badge(ui, format!("丢弃 {}", run.dropped_samples), Tone::Warning);
+            }
+            ui.add(Label::new(
+                mono(format!("{} 个样本", run.sample_count)).color(palette.text_secondary),
+            ));
+        });
+    });
+    response.widget_info(|| WidgetInfo::selected(egui::Role::Button, enabled, selected, &run.name));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn render_sample_card(ui: &mut egui::Ui, sample: &CpuProfileSample) {
+    let palette = Palette::for_ui(ui);
+    let _ = Card::new()
+        .padding(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.horizontal(|ui| {
+                ui.add(Label::new(
+                    mono(sample.sample_id.clone()).color(palette.text),
+                ));
+                badge(
+                    ui,
+                    stack_status_label(&sample.stack_status),
+                    stack_status_tone(&sample.stack_status),
+                );
+                let (symbol_label, symbol_tone, symbol_error) =
+                    symbol_status_info(&sample.symbol_status);
+                let symbol_badge = badge(ui, symbol_label, symbol_tone);
+                if let Some(error) = symbol_error {
+                    let _ = symbol_badge.on_hover_text(format!("符号解析失败：{error}"));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add(Label::new(
+                        mono(format!("TID {}", sample.tid)).color(palette.text_secondary),
+                    ));
+                    let pid = sample
+                        .pid
+                        .map_or_else(|| "未知".to_owned(), |pid| pid.to_string());
+                    ui.add(Label::new(
+                        mono(format!("PID {pid}")).color(palette.text_secondary),
+                    ));
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.add(Label::new(
+                    mono(format!("QPC {}", sample.qpc_timestamp)).color(palette.text_secondary),
+                ));
+                ui.add(Label::new(
+                    mono(format!("指令指针 0x{:X}", sample.instruction_pointer))
+                        .color(palette.text),
+                ));
+                if !sample.frames.is_empty() {
+                    ui.add(Label::new(muted(format!(
+                        "{} 个栈地址",
+                        sample.frames.len()
+                    ))));
+                }
+            });
+            if sample.frames.is_empty() {
+                ui.add(Label::new(muted("未收到此样本的栈地址。")));
+            } else {
+                let frames = sample
+                    .frames
+                    .iter()
+                    .map(|frame| {
+                        format!(
+                            "{}0x{:X}",
+                            frame
+                                .module
+                                .as_deref()
+                                .map_or(String::new(), |module| format!("{module}!")),
+                            frame.address
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" → ");
+                let full = frames.clone();
+                let _ = ui
+                    .add(
+                        Label::new(
+                            egui::RichText::new(frames)
+                                .font(mono_font(12.0))
+                                .color(palette.text_secondary),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(full);
+            }
+        });
 }
 
 fn with_service<T>(
@@ -1363,6 +1947,90 @@ mod tests {
                 .as_deref()
                 .is_some_and(|error| error.contains("存储服务不可用"))
         );
+    }
+
+    #[test]
+    fn profiler_renders_populated_runs_samples_and_quality_states() {
+        use crate::theme::{ACCENT_ION, ThemeMode};
+        use eframe::egui::{self, Rect, pos2, vec2};
+        use tracelens_analysis::profiler::StackFrame;
+
+        let empty: SharedStorage = Arc::new(Mutex::new(None));
+        let mut center = ProfilerCenter::default();
+        center.runs = vec![
+            StoredProfilerRun {
+                run_id: 1,
+                name: "CPU 剖析".to_owned(),
+                state: ProfilerRunState::Completed,
+                depth: "deep".to_owned(),
+                started_at: std::time::SystemTime::UNIX_EPOCH,
+                ended_at: None,
+                config_json: "{}".to_owned(),
+                stats_json: "{}".to_owned(),
+                sample_count: 2,
+                dropped_samples: 0,
+                last_error: None,
+            },
+            StoredProfilerRun {
+                run_id: 2,
+                name: "中断的运行".to_owned(),
+                state: ProfilerRunState::Interrupted,
+                depth: "light".to_owned(),
+                started_at: std::time::SystemTime::UNIX_EPOCH,
+                ended_at: None,
+                config_json: "{}".to_owned(),
+                stats_json: "{}".to_owned(),
+                sample_count: 0,
+                dropped_samples: 3,
+                last_error: Some("停止剖析器：会话中断".to_owned()),
+            },
+        ];
+        center.selected_run_id = Some(1);
+        let mut complete = profile_sample("profile-complete", 100, Some(11));
+        complete.stack_status = StackStatus::Complete;
+        complete.symbol_status = SymbolStatus::Resolved;
+        complete.frames = vec![StackFrame {
+            address: 0x7FF8_1234,
+            module: Some("ntdll.dll".to_owned()),
+            symbol: None,
+        }];
+        center.samples = vec![
+            StoredProfileSample {
+                sample_row_id: 1,
+                sample: complete,
+            },
+            stored_sample(2, "profile-missing", None),
+        ];
+        center.stored_samples = 42;
+        center.storage_drops = 1;
+        let mut stats = CpuProfilerStats::default();
+        stats.sampled_profile_events = 120;
+        stats.stack_walk_events = 80;
+        stats.callback_queue_drops = 2;
+        stats.output_queue_drops = 1;
+        stats.pending_key_collisions = 3;
+        center.latest_stats = stats;
+        center.status = "已停止并保存".to_owned();
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            for reduced in [false, true] {
+                let ctx = egui::Context::default();
+                mode.apply_with_options(&ctx, ACCENT_ION, reduced);
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1120.0, 2200.0))),
+                    ..Default::default()
+                };
+                let output = ctx.run_ui(input, |ui| {
+                    center.render(ui, &empty);
+                });
+                assert!(
+                    !output.shapes.is_empty(),
+                    "profiler should paint in {mode:?} reduced={reduced}"
+                );
+                output.drop_without_applying_deltas();
+                assert_eq!(center.selected_run_id, Some(1));
+            }
+        }
     }
 
     #[test]
