@@ -7,6 +7,9 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
+const METRIC_BACKPRESSURE_RETRY_LIMIT: usize = 10;
+const METRIC_BACKPRESSURE_RETRY_DELAY: Duration = Duration::from_millis(10);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MetricGroup {
     Cpu,
@@ -451,11 +454,14 @@ pub struct SamplingSchedule {
 impl Default for SamplingSchedule {
     fn default() -> Self {
         Self {
-            cpu: Duration::from_secs(1),
-            memory: Duration::from_secs(2),
-            disk: Duration::from_secs(1),
-            network: Duration::from_secs(1),
-            gpu: Duration::from_secs(2),
+            // Process and GPU counters fan out into many rows per sample on
+            // busy machines. Keep the standard profile responsive while
+            // leaving enough time for bounded SQLite batches to drain.
+            cpu: Duration::from_secs(2),
+            memory: Duration::from_secs(5),
+            disk: Duration::from_secs(2),
+            network: Duration::from_secs(2),
+            gpu: Duration::from_secs(10),
         }
     }
 }
@@ -489,8 +495,23 @@ pub struct MetricCollectorStats {
     pub sample_batches_submitted: u64,
     pub samples_submitted: u64,
     pub samples_dropped: u64,
+    pub backpressure_retries: u64,
     pub source_records_rejected: u64,
     pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MetricSubmitError {
+    Backpressure(String),
+    Fatal(String),
+}
+
+impl std::fmt::Display for MetricSubmitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Backpressure(message) | Self::Fatal(message) => f.write_str(message),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -522,7 +543,8 @@ impl std::fmt::Display for MetricsError {
 
 impl std::error::Error for MetricsError {}
 
-type SubmitMetrics = dyn FnMut(i64, Vec<MetricSample>) -> Result<(), String> + Send + 'static;
+type SubmitMetrics =
+    dyn FnMut(i64, &[MetricSample]) -> Result<(), MetricSubmitError> + Send + 'static;
 
 /// A single sampler worker with independent fixed-rate schedules and explicit
 /// stop/join control. The submit callback runs on the sampler thread.
@@ -537,7 +559,7 @@ impl MetricCollector {
         run_id: i64,
         source: S,
         schedule: SamplingSchedule,
-        submit: impl FnMut(i64, Vec<MetricSample>) -> Result<(), String> + Send + 'static,
+        submit: impl FnMut(i64, &[MetricSample]) -> Result<(), MetricSubmitError> + Send + 'static,
     ) -> Result<Self, MetricsError>
     where
         S: MetricSource + Send,
@@ -557,7 +579,7 @@ impl MetricCollector {
         run_id: i64,
         factory: impl FnOnce() -> Result<Box<dyn MetricSource>, String> + Send + 'static,
         schedule: SamplingSchedule,
-        submit: impl FnMut(i64, Vec<MetricSample>) -> Result<(), String> + Send + 'static,
+        submit: impl FnMut(i64, &[MetricSample]) -> Result<(), MetricSubmitError> + Send + 'static,
     ) -> Result<Self, MetricsError> {
         if run_id <= 0 {
             return Err(MetricsError::InvalidRunId(run_id));
@@ -637,7 +659,7 @@ fn run_sampling_loop(
     let now = Instant::now();
     let mut due = MetricGroup::ALL.map(|group| (group, now));
     let mut stats = MetricCollectorStats::default();
-    loop {
+    'sampling: loop {
         let current = Instant::now();
         for group in MetricGroup::ALL {
             let next_due = due
@@ -659,15 +681,38 @@ fn run_sampling_loop(
             samples.retain(|sample| sample.validate().is_ok());
             if !samples.is_empty() {
                 let count = samples.len() as u64;
-                match submit(run_id, samples) {
-                    Ok(()) => {
-                        stats.sample_batches_submitted =
-                            stats.sample_batches_submitted.saturating_add(1);
-                        stats.samples_submitted = stats.samples_submitted.saturating_add(count);
-                    }
-                    Err(error) => {
-                        stats.last_error = Some(error);
-                        stats.samples_dropped = stats.samples_dropped.saturating_add(count);
+                let mut retry_count = 0;
+                loop {
+                    match submit(run_id, &samples) {
+                        Ok(()) => {
+                            stats.sample_batches_submitted =
+                                stats.sample_batches_submitted.saturating_add(1);
+                            stats.samples_submitted = stats.samples_submitted.saturating_add(count);
+                            break;
+                        }
+                        Err(MetricSubmitError::Backpressure(error)) => {
+                            if retry_count >= METRIC_BACKPRESSURE_RETRY_LIMIT {
+                                stats.last_error = Some(error);
+                                stats.samples_dropped = stats.samples_dropped.saturating_add(count);
+                                break;
+                            }
+                            retry_count += 1;
+                            stats.backpressure_retries =
+                                stats.backpressure_retries.saturating_add(1);
+                            match stop.recv_timeout(METRIC_BACKPRESSURE_RETRY_DELAY) {
+                                Ok(()) | Err(RecvTimeoutError::Disconnected) => {
+                                    stats.samples_dropped =
+                                        stats.samples_dropped.saturating_add(count);
+                                    break 'sampling;
+                                }
+                                Err(RecvTimeoutError::Timeout) => {}
+                            }
+                        }
+                        Err(error) => {
+                            stats.last_error = Some(error.to_string());
+                            stats.samples_dropped = stats.samples_dropped.saturating_add(count);
+                            break;
+                        }
                     }
                 }
             }
@@ -705,13 +750,13 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
 mod tests {
     use super::{
         CollectionStatus, CounterRate, CpuUtilization, MetricCollector, MetricGroup, MetricSample,
-        MetricSource, MetricType, SamplingSchedule, counter_rate, cpu_utilization_percent,
-        pages_to_bytes, process_cpu_percent,
+        MetricSource, MetricSubmitError, MetricType, SamplingSchedule, counter_rate,
+        cpu_utilization_percent, pages_to_bytes, process_cpu_percent,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
-    use std::time::{Duration, SystemTime};
+    use std::time::{Duration, Instant, SystemTime};
 
     #[test]
     fn counter_rate_handles_first_reset_invalid_and_valid_samples() {
@@ -731,6 +776,16 @@ mod tests {
             counter_rate(Some(100), 300, Duration::from_secs(2)),
             CounterRate::Available(100.0)
         );
+    }
+
+    #[test]
+    fn default_schedule_limits_high_cardinality_write_pressure() {
+        let schedule = SamplingSchedule::default();
+        assert_eq!(schedule.cpu, Duration::from_secs(2));
+        assert_eq!(schedule.memory, Duration::from_secs(5));
+        assert_eq!(schedule.disk, Duration::from_secs(2));
+        assert_eq!(schedule.network, Duration::from_secs(2));
+        assert_eq!(schedule.gpu, Duration::from_secs(10));
     }
 
     #[test]
@@ -846,6 +901,64 @@ mod tests {
         assert!(stats.samples_submitted > 0);
         assert_eq!(stats.samples_dropped, 0);
         assert!(observed_submissions.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn transient_queue_backpressure_retries_without_dropping_the_batch() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let callback_attempts = Arc::clone(&attempts);
+        let schedule = SamplingSchedule {
+            cpu: Duration::from_secs(1),
+            memory: Duration::from_secs(1),
+            disk: Duration::from_secs(1),
+            network: Duration::from_secs(1),
+            gpu: Duration::from_secs(1),
+        };
+        let mut collector = MetricCollector::start(
+            12,
+            CountingSource(Arc::new(Mutex::new(Vec::new()))),
+            schedule,
+            move |_, _| {
+                if callback_attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                    Err(MetricSubmitError::Backpressure("queue full".to_owned()))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(25));
+        collector.request_stop();
+        let stats = collector.join().unwrap();
+        assert!(stats.backpressure_retries > 0);
+        assert!(stats.samples_submitted > 0);
+        assert_eq!(stats.samples_dropped, 0);
+        assert_eq!(stats.last_error, None);
+    }
+
+    #[test]
+    fn sustained_backpressure_is_bounded_and_stop_remains_responsive() {
+        let schedule = SamplingSchedule {
+            cpu: Duration::from_millis(5),
+            memory: Duration::from_millis(5),
+            disk: Duration::from_millis(5),
+            network: Duration::from_millis(5),
+            gpu: Duration::from_millis(5),
+        };
+        let mut collector = MetricCollector::start(
+            13,
+            CountingSource(Arc::new(Mutex::new(Vec::new()))),
+            schedule,
+            |_, _| Err(MetricSubmitError::Backpressure("queue full".to_owned())),
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(20));
+        let stopped_at = Instant::now();
+        collector.request_stop();
+        let stats = collector.join().unwrap();
+        assert!(stopped_at.elapsed() < Duration::from_millis(100));
+        assert!(stats.backpressure_retries > 0);
+        assert!(stats.samples_dropped > 0);
     }
 
     #[test]

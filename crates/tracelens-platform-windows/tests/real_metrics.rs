@@ -4,7 +4,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use tracelens_metrics::{
-    CollectionStatus, MetricCollector, MetricSample, MetricSource, MetricType, SamplingSchedule,
+    CollectionStatus, MetricCollector, MetricSample, MetricSource, MetricSubmitError, MetricType,
+    SamplingSchedule,
 };
 use tracelens_platform_windows::WindowsMetricSource;
 
@@ -25,8 +26,8 @@ fn sampler_factory_collects_real_current_process_and_system_metrics() {
         schedule,
         move |_, samples| {
             sample_sender
-                .send(samples)
-                .map_err(|error| error.to_string())
+                .send(samples.to_vec())
+                .map_err(|error| MetricSubmitError::Fatal(error.to_string()))
         },
     )
     .expect("Windows metric source should initialize on the sampler thread");

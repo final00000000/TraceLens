@@ -4,9 +4,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
+#[cfg(windows)]
+use tracelens_metrics::CollectionStatus;
 use tracelens_metrics::{
     MetricGroup, MetricSample, MetricSource, MetricType, ProcessInstanceId, SamplingSchedule,
 };
+#[cfg(windows)]
+use tracelens_platform_windows::WindowsMetricSource;
 use tracelens_storage::{
     MetricOrder, MetricQuery, MonitorRunState, StorageService, StorageServiceOptions,
 };
@@ -286,6 +290,57 @@ fn monitor_run_batches_queries_and_stops_sampler() {
         .recv()
         .unwrap()
         .unwrap();
+    service.shutdown().unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn real_windows_metric_run_persists_system_samples_to_sqlite() {
+    let directory = TempDirectory::new();
+    let service = StorageService::start(options(&directory)).unwrap();
+    let started = service
+        .start_metric_run(
+            "real Windows metric integration",
+            || Ok(Box::new(WindowsMetricSource::new()) as Box<dyn MetricSource>),
+            SamplingSchedule::default(),
+        )
+        .unwrap()
+        .recv()
+        .unwrap()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(750));
+    let stopped = service
+        .stop_metric_run(started.run_id)
+        .unwrap()
+        .recv()
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(stopped.state, MonitorRunState::Completed);
+    assert!(stopped.sample_count > 0);
+    let physical_memory = service
+        .query_metrics(MetricQuery {
+            run_id: started.run_id,
+            after: None,
+            from: None,
+            through: None,
+            metric_type: Some(MetricType::PhysicalMemoryTotalBytes),
+            process_id: None,
+            process_creation_time_100ns: None,
+            limit: 10,
+            order: MetricOrder::NewestFirst,
+        })
+        .unwrap()
+        .recv()
+        .unwrap()
+        .unwrap();
+    assert!(
+        physical_memory.iter().any(|record| {
+            record.sample.collection_status == CollectionStatus::Available
+                && record.sample.metric_value.is_some_and(|value| value > 0.0)
+        }),
+        "the real Windows memory API should persist a non-zero system total"
+    );
     service.shutdown().unwrap();
 }
 

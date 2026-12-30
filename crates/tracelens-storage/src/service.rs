@@ -16,7 +16,9 @@ use tracelens_correlation::{
     ALGORITHM_VERSION, CancellationToken, PROCESS_START_BURST_ALGORITHM_VERSION, ProcessAnalyzer,
     ProcessEventRecord, ProcessStartBurst, ProcessStartBurstConfig, ProcessStartBurstDetector,
 };
-use tracelens_metrics::{MetricCollector, MetricSample, MetricSource, SamplingSchedule};
+use tracelens_metrics::{
+    MetricCollector, MetricSample, MetricSource, MetricSubmitError, SamplingSchedule,
+};
 use tracelens_model::TraceEvent;
 use tracelens_network::NetworkEvent;
 
@@ -1429,7 +1431,7 @@ impl StorageService {
     ) -> Result<(), MetricIngestError> {
         submit_metric_batch(
             run_id,
-            samples,
+            &samples,
             &self.metrics,
             &self.shared_metric_stats,
             &self.metric_ingress,
@@ -2779,7 +2781,14 @@ fn handle_control(
                                 true,
                                 submit_sample_limit,
                             )
-                            .map_err(|error| error.to_string())
+                            .map_err(|error| {
+                                let message = error.to_string();
+                                if matches!(&error, MetricIngestError::QueueFull { .. }) {
+                                    MetricSubmitError::Backpressure(message)
+                                } else {
+                                    MetricSubmitError::Fatal(message)
+                                }
+                            })
                         },
                     ) {
                         Ok(collector) => {
@@ -2888,15 +2897,16 @@ fn handle_control(
                     collector.request_stop();
                     match collector.join() {
                         Ok(collector_stats) => {
-                            metric_stats.dropped_samples.fetch_add(
-                                collector_stats.source_records_rejected,
-                                Ordering::Relaxed,
-                            );
+                            let collector_drops = collector_stats
+                                .samples_dropped
+                                .saturating_add(collector_stats.source_records_rejected);
+                            metric_stats
+                                .dropped_samples
+                                .fetch_add(collector_drops, Ordering::Relaxed);
                             (
                                 state,
                                 last_error.or(collector_stats.last_error),
-                                source_drops
-                                    .saturating_add(collector_stats.source_records_rejected),
+                                source_drops.saturating_add(collector_drops),
                             )
                         }
                         Err(error) => (
@@ -4201,7 +4211,7 @@ fn drain_event_receiver(
 #[allow(clippy::too_many_arguments)]
 fn submit_metric_batch(
     run_id: i64,
-    samples: Vec<MetricSample>,
+    samples: &[MetricSample],
     sender: &SyncSender<QueuedMetrics>,
     stats: &SharedMetricStats,
     ingress: &Arc<Mutex<HashMap<i64, MetricRunIngress>>>,
@@ -4211,11 +4221,13 @@ fn submit_metric_batch(
     if samples.is_empty() {
         return Ok(());
     }
-    for sample in &samples {
+    for sample in samples {
         if let Err(error) = sample.validate() {
-            stats
-                .dropped_samples
-                .fetch_add(samples.len() as u64, Ordering::Relaxed);
+            if !collector {
+                stats
+                    .dropped_samples
+                    .fetch_add(samples.len() as u64, Ordering::Relaxed);
+            }
             return Err(MetricIngestError::InvalidSample {
                 run_id,
                 message: error.to_string(),
@@ -4226,18 +4238,22 @@ fn submit_metric_batch(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(run) = ingress.get_mut(&run_id) else {
-        stats
-            .dropped_samples
-            .fetch_add(samples.len() as u64, Ordering::Relaxed);
+        if !collector {
+            stats
+                .dropped_samples
+                .fetch_add(samples.len() as u64, Ordering::Relaxed);
+        }
         return Err(MetricIngestError::RunNotAccepting {
             run_id,
             sample_count: samples.len(),
         });
     };
     if !run.accepting_samples || (!collector && !run.accepting_external) {
-        stats
-            .dropped_samples
-            .fetch_add(samples.len() as u64, Ordering::Relaxed);
+        if !collector {
+            stats
+                .dropped_samples
+                .fetch_add(samples.len() as u64, Ordering::Relaxed);
+        }
         return Err(MetricIngestError::RunNotAccepting {
             run_id,
             sample_count: samples.len(),
@@ -4247,19 +4263,24 @@ fn submit_metric_batch(
     // Count the queue limit in samples, not only in group-batch messages, so a
     // high-process-count host cannot queue unbounded metric payloads.
     if !stats.try_reserve_samples(sample_count as u64, max_queued_samples) {
-        run.queue_drops = run.queue_drops.saturating_add(sample_count as u64);
         stats
             .queue_saturated_samples
             .fetch_add(sample_count as u64, Ordering::Relaxed);
-        stats
-            .dropped_samples
-            .fetch_add(sample_count as u64, Ordering::Relaxed);
+        if !collector {
+            run.queue_drops = run.queue_drops.saturating_add(sample_count as u64);
+            stats
+                .dropped_samples
+                .fetch_add(sample_count as u64, Ordering::Relaxed);
+        }
         return Err(MetricIngestError::QueueFull {
             run_id,
             sample_count,
         });
     }
-    match sender.try_send(QueuedMetrics { run_id, samples }) {
+    match sender.try_send(QueuedMetrics {
+        run_id,
+        samples: samples.to_vec(),
+    }) {
         Ok(()) => {
             stats
                 .submitted_samples
@@ -4268,13 +4289,15 @@ fn submit_metric_batch(
         }
         Err(TrySendError::Full(queued)) => {
             stats.release_queued_samples(queued.samples.len() as u64);
-            run.queue_drops = run.queue_drops.saturating_add(queued.samples.len() as u64);
             stats
                 .queue_saturated_samples
                 .fetch_add(queued.samples.len() as u64, Ordering::Relaxed);
-            stats
-                .dropped_samples
-                .fetch_add(queued.samples.len() as u64, Ordering::Relaxed);
+            if !collector {
+                run.queue_drops = run.queue_drops.saturating_add(queued.samples.len() as u64);
+                stats
+                    .dropped_samples
+                    .fetch_add(queued.samples.len() as u64, Ordering::Relaxed);
+            }
             Err(MetricIngestError::QueueFull {
                 run_id: queued.run_id,
                 sample_count: queued.samples.len(),
@@ -4282,9 +4305,11 @@ fn submit_metric_batch(
         }
         Err(TrySendError::Disconnected(queued)) => {
             stats.release_queued_samples(queued.samples.len() as u64);
-            stats
-                .dropped_samples
-                .fetch_add(queued.samples.len() as u64, Ordering::Relaxed);
+            if !collector {
+                stats
+                    .dropped_samples
+                    .fetch_add(queued.samples.len() as u64, Ordering::Relaxed);
+            }
             Err(MetricIngestError::WorkerStopped {
                 run_id: queued.run_id,
                 sample_count: queued.samples.len(),
@@ -4618,13 +4643,16 @@ fn stop_metric_run_worker(
             collector.request_stop();
             match collector.join() {
                 Ok(collector_stats) => {
+                    let collector_drops = collector_stats
+                        .samples_dropped
+                        .saturating_add(collector_stats.source_records_rejected);
                     stats
                         .dropped_samples
-                        .fetch_add(collector_stats.source_records_rejected, Ordering::Relaxed);
+                        .fetch_add(collector_drops, Ordering::Relaxed);
                     (
                         MonitorRunState::Completed,
                         collector_stats.last_error,
-                        collector_stats.source_records_rejected,
+                        collector_drops,
                     )
                 }
                 Err(error) => (MonitorRunState::Failed, Some(error.to_string()), 0),
@@ -4680,13 +4708,16 @@ fn stop_active_metric_runs(
                 collector.request_stop();
                 match collector.join() {
                     Ok(collector_stats) => {
+                        let collector_drops = collector_stats
+                            .samples_dropped
+                            .saturating_add(collector_stats.source_records_rejected);
                         stats
                             .dropped_samples
-                            .fetch_add(collector_stats.source_records_rejected, Ordering::Relaxed);
+                            .fetch_add(collector_drops, Ordering::Relaxed);
                         (
                             MonitorRunState::Interrupted,
                             collector_stats.last_error,
-                            collector_stats.source_records_rejected,
+                            collector_drops,
                         )
                     }
                     Err(error) => (MonitorRunState::Failed, Some(error.to_string()), 0),
