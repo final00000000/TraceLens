@@ -215,65 +215,65 @@ impl Page {
         (
             "概览",
             &[
-                (Self::Dashboard, "仪表盘", "⌂"),
-                (Self::SystemMonitor, "系统监控", "◉"),
+                (Self::Dashboard, "仪表盘", "·"),
+                (Self::SystemMonitor, "系统监控", "·"),
             ],
         ),
         (
             "探索",
             &[
-                (Self::Timeline, "时间线", "◷"),
-                (Self::EventExplorer, "事件浏览器", "≡"),
-                (Self::ProcessExplorer, "进程浏览器", "▣"),
-                (Self::FileSystem, "文件系统", "▧"),
-                (Self::NetworkLab, "网络实验台", "⌁"),
-                (Self::Sessions, "会话", "▤"),
+                (Self::Timeline, "时间线", "·"),
+                (Self::EventExplorer, "事件浏览器", "·"),
+                (Self::ProcessExplorer, "进程浏览器", "·"),
+                (Self::FileSystem, "文件系统", "·"),
+                (Self::NetworkLab, "网络实验台", "·"),
+                (Self::Sessions, "会话", "·"),
             ],
         ),
         (
             "诊断",
             &[
-                (Self::Diagnostics, "诊断", "⚕"),
-                (Self::PerformanceLab, "性能实验室", "▥"),
-                (Self::AdvancedProfiler, "高级剖析器", "⌁"),
-                (Self::AdvancedAnalysis, "高级分析", "⌘"),
+                (Self::Diagnostics, "诊断", "·"),
+                (Self::PerformanceLab, "性能实验室", "·"),
+                (Self::AdvancedProfiler, "高级剖析器", "·"),
+                (Self::AdvancedAnalysis, "高级分析", "·"),
             ],
         ),
-        ("自动化", &[(Self::PluginManager, "插件管理器", "⬢")]),
+        ("自动化", &[(Self::PluginManager, "插件管理器", "·")]),
         (
             "智能",
             &[
-                (Self::AiAssistant, "AI 助手", "✦"),
-                (Self::KnowledgeBase, "知识库", "▤"),
+                (Self::AiAssistant, "AI 助手", "·"),
+                (Self::KnowledgeBase, "知识库", "·"),
             ],
         ),
         (
             "系统",
             &[
-                (Self::DataSources, "数据源", "◌"),
-                (Self::Settings, "设置", "⚙"),
+                (Self::DataSources, "数据源", "·"),
+                (Self::Settings, "设置", "·"),
             ],
         ),
     ];
 
     const ALL: [(Self, &'static str, &'static str); 17] = [
-        (Self::Dashboard, "仪表盘", "⌂"),
-        (Self::ProcessExplorer, "进程浏览器", "▣"),
-        (Self::EventExplorer, "事件浏览器", "≡"),
-        (Self::Timeline, "时间线", "◷"),
-        (Self::Sessions, "会话", "▤"),
-        (Self::SystemMonitor, "系统监控", "◉"),
-        (Self::NetworkLab, "网络实验台", "⌁"),
-        (Self::PerformanceLab, "性能实验室", "▥"),
-        (Self::AdvancedProfiler, "高级剖析器", "⌁"),
-        (Self::AdvancedAnalysis, "高级分析", "⌘"),
-        (Self::FileSystem, "文件系统", "▧"),
-        (Self::DataSources, "数据源", "◌"),
-        (Self::Diagnostics, "诊断", "⚕"),
-        (Self::KnowledgeBase, "知识库", "▤"),
-        (Self::AiAssistant, "AI 助手", "✦"),
-        (Self::PluginManager, "插件管理器", "⬢"),
-        (Self::Settings, "设置", "⚙"),
+        (Self::Dashboard, "仪表盘", "·"),
+        (Self::ProcessExplorer, "进程浏览器", "·"),
+        (Self::EventExplorer, "事件浏览器", "·"),
+        (Self::Timeline, "时间线", "·"),
+        (Self::Sessions, "会话", "·"),
+        (Self::SystemMonitor, "系统监控", "·"),
+        (Self::NetworkLab, "网络实验台", "·"),
+        (Self::PerformanceLab, "性能实验室", "·"),
+        (Self::AdvancedProfiler, "高级剖析器", "·"),
+        (Self::AdvancedAnalysis, "高级分析", "·"),
+        (Self::FileSystem, "文件系统", "·"),
+        (Self::DataSources, "数据源", "·"),
+        (Self::Diagnostics, "诊断", "·"),
+        (Self::KnowledgeBase, "知识库", "·"),
+        (Self::AiAssistant, "AI 助手", "·"),
+        (Self::PluginManager, "插件管理器", "·"),
+        (Self::Settings, "设置", "·"),
     ];
 
     fn label(self) -> &'static str {
@@ -3218,7 +3218,10 @@ impl TraceLensApp {
                         for (index, (page, label, icon)) in matches.iter().enumerate() {
                             let result = ui.selectable_label(
                                 false,
-                                format!("{icon}   {label}{}", if index == 0 { "   ↵" } else { "" }),
+                                format!(
+                                    "{icon}   {label}{}",
+                                    if index == 0 { "   回车" } else { "" }
+                                ),
                             );
                             if result.clicked() || (activate_first && index == 0) {
                                 selected = Some(*page);
@@ -3250,7 +3253,7 @@ impl TraceLensApp {
                     self.navigate_to(page);
                 }
             }
-            if ui.small_button("⌕  搜索页面  Ctrl+K").clicked() {
+            if ui.small_button("搜索页面  Ctrl+K").clicked() {
                 self.open_command_palette();
             }
         });
