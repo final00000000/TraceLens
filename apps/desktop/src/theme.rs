@@ -41,8 +41,8 @@ const ACCENT_ID: &str = "tracelens.accent_rgb";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ThemeMode {
-    #[default]
     Light,
+    #[default]
     Dark,
 }
 
@@ -55,7 +55,7 @@ pub struct ThemeSettings {
 impl Default for ThemeSettings {
     fn default() -> Self {
         Self {
-            mode: ThemeMode::Light,
+            mode: ThemeMode::Dark,
             accent_rgb: ACCENT_ION,
         }
     }
@@ -765,9 +765,10 @@ mod tests {
     }
 
     #[test]
-    fn new_preferences_default_to_light_theme() {
-        assert_eq!(ThemeMode::default(), ThemeMode::Light);
-        assert_eq!(ThemeSettings::default().mode, ThemeMode::Light);
+    fn new_preferences_default_to_dark_theme() {
+        assert_eq!(ThemeMode::default(), ThemeMode::Dark);
+        assert_eq!(ThemeSettings::default().mode, ThemeMode::Dark);
+        assert_eq!(ThemeSettings::default().accent_rgb, ACCENT_ION);
     }
 
     #[test]
