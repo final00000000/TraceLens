@@ -125,7 +125,8 @@ directly instead of hardcoding `Color32` literals in pages.
 
 ### 2.4 Accent overrides
 
-`ThemeSettings::default()` is `ThemeMode::Dark` + `ACCENT_ION` (`#5BC8D6`, `[0x5B, 0xC8, 0xD6]`).
+`ThemeSettings::default()` is `ThemeMode::Light` + `ACCENT_ION` (`#5BC8D6`, `[0x5B, 0xC8, 0xD6]`).
+Unversioned preferences from earlier builds migrate to the light default once (via `UiPreferences.schema_version`); explicit theme choices saved afterward are preserved.
 Curated presets are exported as `ACCENT_PRESETS`:
 
 ```rust
@@ -974,8 +975,8 @@ accessibility label exist.
 pub const ACCENT_ION: [u8; 3] = [0x5B, 0xC8, 0xD6];
 pub const ACCENT_PRESETS: &[(&str, [u8; 3])];
 
-pub struct ThemeSettings { pub mode: ThemeMode, pub accent_rgb: [u8; 3] } // Default: Dark + ion cyan
-impl Default for ThemeSettings { /* Dark, ACCENT_ION */ }
+pub struct ThemeSettings { pub mode: ThemeMode, pub accent_rgb: [u8; 3] } // Default: Light + ion cyan
+impl Default for ThemeSettings { /* Light, ACCENT_ION */ }
 
 impl ThemeMode {
     pub fn apply(self, context: &egui::Context, accent_rgb: [u8; 3]); // backward compatible

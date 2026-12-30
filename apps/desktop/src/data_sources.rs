@@ -8,12 +8,13 @@ use tracelens_collector::{
     CollectorId, CollectorManager, CollectorMetrics, CollectorStatus, RecoveryStatus,
     source_catalog,
 };
+use tracelens_metrics::{CollectionStatus, MetricType};
 #[cfg(windows)]
-use tracelens_metrics::{CollectionStatus, MetricGroup, MetricSource};
+use tracelens_metrics::{MetricGroup, MetricSource};
 #[cfg(windows)]
 use tracelens_platform_windows::WindowsMetricSource;
 use tracelens_storage::{
-    MetricStorageStats, NetworkCollectorLiveStatus, StorageStats, StoredSession,
+    MetricStorageStats, NetworkCollectorLiveStatus, StorageStats, StoredMetricSample, StoredSession,
 };
 
 use crate::theme::Palette;
@@ -56,6 +57,55 @@ pub struct PresetExpiry {
 struct PresetOwnership {
     target: PresetTarget,
     deadline: Option<Instant>,
+}
+
+#[derive(Default)]
+struct MetricObservation {
+    available: usize,
+    partial: usize,
+    unsupported: usize,
+    failed: usize,
+    no_data: usize,
+    last_error: Option<String>,
+}
+
+fn metric_collector_id(metric_type: MetricType) -> Option<CollectorId> {
+    match metric_type {
+        MetricType::SystemCpuUtilizationPercent
+        | MetricType::CpuCoreUtilizationPercent
+        | MetricType::ProcessCpuUtilizationPercent
+        | MetricType::ProcessCpuTimeNanoseconds
+        | MetricType::CpuFrequencyMegahertz
+        | MetricType::ContextSwitchesPerSecond => Some(CollectorId::CpuMetrics),
+        MetricType::PhysicalMemoryTotalBytes
+        | MetricType::PhysicalMemoryUsedBytes
+        | MetricType::PhysicalMemoryAvailableBytes
+        | MetricType::CommitMemoryUsedBytes
+        | MetricType::CommitMemoryLimitBytes
+        | MetricType::ProcessWorkingSetBytes
+        | MetricType::ProcessPrivateBytes
+        | MetricType::ProcessMemoryDeltaBytes => Some(CollectorId::MemoryMetrics),
+        MetricType::DiskReadBytesPerSecond
+        | MetricType::DiskWriteBytesPerSecond
+        | MetricType::DiskReadOperationsPerSecond
+        | MetricType::DiskWriteOperationsPerSecond
+        | MetricType::DiskAverageReadResponseMilliseconds
+        | MetricType::DiskAverageWriteResponseMilliseconds
+        | MetricType::DiskQueueLength
+        | MetricType::DiskActivePercent
+        | MetricType::ProcessIoReadBytesPerSecond
+        | MetricType::ProcessIoWriteBytesPerSecond => Some(CollectorId::DiskMetrics),
+        MetricType::NetworkDownloadBytesPerSecond
+        | MetricType::NetworkUploadBytesPerSecond
+        | MetricType::NetworkTotalDownloadBytesPerSecond
+        | MetricType::NetworkTotalUploadBytesPerSecond
+        | MetricType::TcpConnectionCount
+        | MetricType::ProcessTcpConnectionCount => Some(CollectorId::NetworkInterfaceMetrics),
+        MetricType::GpuEngineUtilizationPercent
+        | MetricType::GpuDedicatedMemoryBytes
+        | MetricType::GpuSharedMemoryBytes => Some(CollectorId::GpuMetrics),
+        MetricType::TemperatureCelsius | MetricType::PowerWatts => None,
+    }
 }
 
 pub struct DataSourcesCenter {
@@ -343,6 +393,100 @@ impl DataSourcesCenter {
         let _ = self.manager.mark_stopped(id);
     }
 
+    /// Update metric-source health from persisted samples. Starting a worker
+    /// only proves that its thread was created, so groups remain Starting until
+    /// their first real observations arrive.
+    pub fn update_metric_sample_status(&mut self, samples: &[StoredMetricSample]) {
+        let mut observations = std::collections::BTreeMap::<CollectorId, MetricObservation>::new();
+        for stored in samples {
+            let Some(id) = metric_collector_id(stored.sample.metric_type) else {
+                continue;
+            };
+            let observation = observations.entry(id).or_default();
+            match stored.sample.collection_status {
+                CollectionStatus::Available => observation.available += 1,
+                CollectionStatus::Partial => {
+                    observation.available += 1;
+                    observation.partial += 1;
+                }
+                CollectionStatus::Unsupported => observation.unsupported += 1,
+                CollectionStatus::Failed => observation.failed += 1,
+                CollectionStatus::FirstSample
+                | CollectionStatus::CounterReset
+                | CollectionStatus::NoData => observation.no_data += 1,
+            }
+            if observation.last_error.is_none() {
+                observation.last_error = stored.sample.error_message.clone();
+            }
+        }
+
+        for (id, observation) in observations {
+            let (status, capability, detail, error) = if observation.available > 0 {
+                let degraded = observation.partial > 0
+                    || observation.unsupported > 0
+                    || observation.failed > 0;
+                (
+                    if degraded {
+                        CollectorStatus::Degraded
+                    } else {
+                        CollectorStatus::Running
+                    },
+                    if degraded {
+                        CapabilityState::Degraded
+                    } else {
+                        CapabilityState::Available
+                    },
+                    format!(
+                        "已收到 {} 个真实指标样本{}。",
+                        observation.available,
+                        if degraded {
+                            "，部分指标不可用"
+                        } else {
+                            ""
+                        }
+                    ),
+                    observation.last_error,
+                )
+            } else if observation.failed > 0 {
+                (
+                    CollectorStatus::Failed,
+                    CapabilityState::Error,
+                    "采样已执行，但没有获得有效指标值。".to_owned(),
+                    observation.last_error,
+                )
+            } else if observation.unsupported > 0 {
+                (
+                    CollectorStatus::Degraded,
+                    CapabilityState::Unsupported,
+                    "此设备或 Windows 数据源不提供该类指标。".to_owned(),
+                    observation.last_error,
+                )
+            } else {
+                (
+                    CollectorStatus::Degraded,
+                    CapabilityState::Degraded,
+                    format!(
+                        "采样已执行 {} 次，等待计数器产生有效数据。",
+                        observation.no_data
+                    ),
+                    observation.last_error,
+                )
+            };
+            let administrator_required = self
+                .manager
+                .capability(id)
+                .and_then(|capability| capability.administrator_required);
+            let _ = self.manager.set_capability(CollectorCapability {
+                collector_id: id,
+                state: capability,
+                checked_at: Some(SystemTime::now()),
+                detail,
+                administrator_required,
+            });
+            let _ = self.manager.observe_status(id, status, error);
+        }
+    }
+
     pub fn update_runtime(
         &mut self,
         active_session: Option<&StoredSession>,
@@ -451,7 +595,12 @@ impl DataSourcesCenter {
             let _ = self.manager.observe_status(
                 id,
                 if metrics_active {
-                    CollectorStatus::Running
+                    match current_status {
+                        CollectorStatus::NotChecked | CollectorStatus::Stopped => {
+                            CollectorStatus::Starting
+                        }
+                        status => status,
+                    }
                 } else if matches!(
                     current_status,
                     CollectorStatus::Starting
@@ -1630,7 +1779,78 @@ fn probe_usn_capability() -> (CapabilityState, String, Option<bool>) {
 #[cfg(test)]
 mod tests {
     use super::DataSourcesCenter;
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn metric_groups_wait_for_real_samples_and_keep_unsupported_hardware_visible() {
+        use super::{CapabilityState, CollectorId, CollectorStatus};
+        use tracelens_metrics::{CollectionStatus, MetricSample, MetricType};
+        use tracelens_storage::StoredMetricSample;
+
+        let mut center = DataSourcesCenter::new_without_probe();
+        let network = super::NetworkCollectorLiveStatus::default();
+        center.update_runtime(None, &network, true);
+        assert_eq!(
+            center
+                .manager
+                .health(CollectorId::CpuMetrics)
+                .unwrap()
+                .status,
+            CollectorStatus::Starting
+        );
+
+        let cpu = StoredMetricSample {
+            metric_id: 1,
+            run_id: 5,
+            sample: MetricSample::available(
+                SystemTime::now(),
+                MetricType::SystemCpuUtilizationPercent,
+                12.0,
+                "test source",
+                None,
+                None,
+            ),
+        };
+        let gpu = StoredMetricSample {
+            metric_id: 2,
+            run_id: 5,
+            sample: MetricSample::unavailable(
+                SystemTime::now(),
+                MetricType::GpuEngineUtilizationPercent,
+                CollectionStatus::Unsupported,
+                "test source",
+                None,
+                None,
+                Some("GPU counter is unavailable".to_owned()),
+            ),
+        };
+        center.update_metric_sample_status(&[cpu, gpu]);
+
+        assert_eq!(
+            center
+                .manager
+                .health(CollectorId::CpuMetrics)
+                .unwrap()
+                .status,
+            CollectorStatus::Running
+        );
+        assert_eq!(
+            center
+                .manager
+                .health(CollectorId::GpuMetrics)
+                .unwrap()
+                .status,
+            CollectorStatus::Degraded
+        );
+        assert_eq!(
+            center
+                .manager
+                .capability(CollectorId::GpuMetrics)
+                .unwrap()
+                .state,
+            CapabilityState::Unsupported
+        );
+    }
 
     #[test]
     fn elapsed_preset_reports_only_the_sources_owned_by_that_start() {

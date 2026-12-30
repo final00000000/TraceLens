@@ -72,6 +72,7 @@ const NETWORK_RANKING_LIMIT: usize = 50;
 const NETWORK_ANOMALY_LIMIT: usize = 100;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 const METRIC_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+const UI_PREFERENCES_SCHEMA_VERSION: u8 = 1;
 
 pub(crate) type SharedStorage = Arc<Mutex<Option<StorageService>>>;
 pub(crate) type StartupWorker = Arc<Mutex<Option<JoinHandle<()>>>>;
@@ -333,6 +334,11 @@ fn page_icon(page: Page) -> IconKind {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct UiPreferences {
+    /// Preferences written before schema versioning are migrated to the
+    /// product's light-theme default exactly once. Later explicit choices are
+    /// preserved across launches.
+    #[serde(default)]
+    schema_version: u8,
     theme: ThemeSettings,
     page: Page,
     recent_pages: Vec<Page>,
@@ -344,6 +350,10 @@ struct UiPreferences {
 
 impl UiPreferences {
     fn normalized(mut self) -> Self {
+        if self.schema_version < UI_PREFERENCES_SCHEMA_VERSION {
+            self.theme.mode = ThemeMode::Light;
+        }
+        self.schema_version = UI_PREFERENCES_SCHEMA_VERSION;
         if self.theme.accent_rgb == crate::theme::LEGACY_DEFAULT_ACCENT {
             self.theme.accent_rgb = crate::theme::ACCENT_ION;
         }
@@ -364,6 +374,7 @@ impl UiPreferences {
 impl Default for UiPreferences {
     fn default() -> Self {
         Self {
+            schema_version: UI_PREFERENCES_SCHEMA_VERSION,
             theme: ThemeSettings::default(),
             page: Page::Dashboard,
             recent_pages: vec![Page::Dashboard],
@@ -1459,9 +1470,10 @@ impl TraceLensApp {
                     ];
                     match action {
                         MetricRunAction::Start => {
-                            for id in status_ids {
-                                self.data_sources.mark_running(id);
-                            }
+                            // `start_metric_run` confirms a worker exists, not
+                            // that each Windows counter source returned data.
+                            // Keep the groups Starting until persisted samples
+                            // establish their individual health.
                         }
                         MetricRunAction::Stop(_) => {
                             for id in status_ids {
@@ -1494,7 +1506,10 @@ impl TraceLensApp {
                     self.monitor_runs_reply = None;
                     self.info_message = Some(match action {
                         MetricRunAction::Start => {
-                            format!("系统监控已开始 · 运行 {}", run.run_id)
+                            format!(
+                                "系统监控任务已启动 · 运行 {} · 正在等待各数据源首轮实测",
+                                run.run_id
+                            )
                         }
                         MetricRunAction::Stop(run_id) => {
                             format!("系统监控已停止 · 运行 {run_id}")
@@ -1541,6 +1556,13 @@ impl TraceLensApp {
                 Ok(Ok(mut samples)) => {
                     samples.reverse();
                     let changed = samples != self.metric_samples;
+                    if self.selected_monitor_run_id.is_some_and(|run_id| {
+                        self.monitor_runs.iter().any(|run| {
+                            run.run_id == run_id && run.state == MonitorRunState::Recording
+                        })
+                    }) {
+                        self.data_sources.update_metric_sample_status(&samples);
+                    }
                     self.metric_samples = samples;
                     self.metric_query_loaded = true;
                     if changed {
@@ -1644,7 +1666,7 @@ impl TraceLensApp {
         }
         if matches!(
             self.page,
-            Page::SystemMonitor | Page::NetworkLab | Page::PerformanceLab
+            Page::DataSources | Page::SystemMonitor | Page::NetworkLab | Page::PerformanceLab
         ) && self.last_metric_refresh.elapsed() >= METRIC_REFRESH_INTERVAL
         {
             self.request_metric_samples();
@@ -3143,7 +3165,7 @@ impl TraceLensApp {
                     let can_start = self.has_service() && self.session_action_reply.is_none();
                     if ui
                         .add_enabled_ui(can_start, |ui| {
-                            primary_button_icon(ui, IconKind::Play, "开始实时采集")
+                            primary_button_icon(ui, IconKind::Play, "开始 ETW 深度追踪")
                         })
                         .inner
                         .clicked()
@@ -3672,6 +3694,10 @@ impl TraceLensApp {
         let active = live.is_some();
         let mut refresh_sessions = false;
         let mut browse_events = false;
+        let mut quick_start_live = false;
+        let mut open_system_monitor = false;
+        let mut open_data_sources = false;
+        let mut open_diagnostics = false;
         page_header(
             ui,
             "仪表盘",
@@ -3687,10 +3713,6 @@ impl TraceLensApp {
         );
         if refresh_sessions {
             self.request_sessions();
-        }
-        if browse_events {
-            self.set_page(Page::EventExplorer);
-            self.reset_event_page();
         }
 
         // The one bold moment: an honest live/idle signal readout.
@@ -3759,7 +3781,9 @@ impl TraceLensApp {
                                         .color(palette.text_secondary),
                                 ));
                                 ui.add(Label::new(
-                                    body_small("开始采集以观测真实的 Windows 进程启动与退出事件。")
+                                    body_small(
+                                        "开始 ETW 深度追踪以观测真实的 Windows 进程启动与退出事件。性能指标请到系统监控页面开始监控。",
+                                    )
                                         .color(palette.text_muted),
                                 ));
                             }
@@ -3810,7 +3834,7 @@ impl TraceLensApp {
                                     self.has_service() && self.session_action_reply.is_none();
                                 if ui
                                     .add_enabled_ui(can_start, |ui| {
-                                        primary_button_icon(ui, IconKind::Play, "开始实时采集")
+                                        primary_button_icon(ui, IconKind::Play, "开始 ETW 深度追踪")
                                     })
                                     .inner
                                     .clicked()
@@ -3837,6 +3861,111 @@ impl TraceLensApp {
             self.stop_live(session_id);
         }
 
+        ui.add_space(14.0);
+        let _ = Card::new()
+            .padding(egui::Margin::symmetric(18, 14))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let _ = paint_icon(ui, IconKind::Info, 16.0, palette.accent);
+                    ui.add(Label::new(heading("第一次使用？从这里开始").color(palette.text)));
+                });
+                ui.add_space(4.0);
+                ui.add(Label::new(
+                    body_small("事件追踪和性能指标监控是两项独立任务。按下面的步骤采集、查看并检查数据源状态。")
+                        .color(palette.text_secondary),
+                ));
+                ui.add_space(10.0);
+                ui.columns(3, |columns| {
+                    columns[0].add(Label::new(heading("1 · 采集事件").color(palette.text)));
+                    columns[0].add(Label::new(
+                        body_small("开始 ETW 深度追踪后，执行你想观察的操作。成功接收的事件会保存到本机会话。")
+                            .color(palette.text_muted),
+                    ));
+                    columns[0].add_space(8.0);
+                    if columns[0]
+                        .add_enabled_ui(!active && self.has_service(), |ui| {
+                            primary_button_icon(ui, IconKind::Play, "开始 ETW 追踪")
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        quick_start_live = true;
+                    }
+
+                    columns[1].add(Label::new(heading("2 · 查看记录").color(palette.text)));
+                    columns[1].add(Label::new(
+                        body_small("在事件浏览器或时间线选择会话，使用时间和进程筛选定位记录。")
+                            .color(palette.text_muted),
+                    ));
+                    columns[1].add_space(8.0);
+                    if secondary_button_icon(
+                        &mut columns[1],
+                        IconKind::EventExplorer,
+                        "打开事件浏览器",
+                    )
+                    .clicked()
+                    {
+                        browse_events = true;
+                    }
+
+                    columns[2].add(Label::new(heading("3 · 看性能指标").color(palette.text)));
+                    columns[2].add(Label::new(
+                        body_small("CPU、内存、磁盘和网络指标在系统监控中单独启动并选择时间窗口。")
+                            .color(palette.text_muted),
+                    ));
+                    columns[2].add_space(8.0);
+                    if secondary_button_icon(
+                        &mut columns[2],
+                        IconKind::SystemMonitor,
+                        "打开系统监控",
+                    )
+                    .clicked()
+                    {
+                        open_system_monitor = true;
+                    }
+                });
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ghost_button_icon(ui, IconKind::DataSources, "检查数据源与权限").clicked() {
+                        open_data_sources = true;
+                    }
+                    if ghost_button_icon(ui, IconKind::Diagnostics, "打开诊断").clicked() {
+                        open_diagnostics = true;
+                    }
+                    ui.add(Label::new(
+                        muted("采集按钮可用不代表每个 Provider 都已成功运行。请在数据源页查看逐项状态和错误。")
+                            .color(palette.text_muted),
+                    ));
+                });
+            });
+        if quick_start_live {
+            self.start_live();
+        }
+        if browse_events {
+            if let Some(session) = live.as_ref() {
+                self.selected_session_id = Some(session.session_id);
+            }
+            self.set_page(Page::EventExplorer);
+            self.reset_event_page();
+        }
+        if open_system_monitor {
+            self.set_page(Page::SystemMonitor);
+        }
+        if open_data_sources {
+            self.set_page(Page::DataSources);
+        }
+        if open_diagnostics {
+            self.set_page(Page::Diagnostics);
+        }
+
+        let _ = egui::CollapsingHeader::new("功能地图 · 这几个页面分别做什么？")
+            .id_salt("dashboard_feature_map")
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label("探索 · 时间线、事件浏览器、进程浏览器、文件系统、网络实验台和会话用于查看已采集的记录。先选择会话，再缩小时间范围或按进程筛选。\n诊断 · 诊断页包含场景、规则和任务历史；性能实验室分析已有指标，高级剖析器依赖真实采样数据。\n自动化与智能 · 插件管理器查看本地 WASM 扩展；AI 助手基于采集证据回答，知识库保存诊断历史和报告。外部 AI 请求会先显示数据预览并要求本次授权。\n系统 · 数据源查看能力和运行错误，设置调整主题、强调色和界面选项。");
+            });
+
         ui.add_space(20.0);
         ui.horizontal(|ui| {
             ui.add(Label::new(heading("最近会话").color(palette.text)));
@@ -3855,11 +3984,11 @@ impl TraceLensApp {
                     ui,
                     IconKind::Sessions,
                     "暂无会话",
-                    "开始实时采集以创建真实的 ETW 追踪，或检查本地追踪存储。",
+                    "开始 ETW 深度追踪以创建真实的事件记录，或检查本地追踪存储。性能指标请到系统监控页面开始监控。",
                     |ui| {
                         if ui
                             .add_enabled_ui(can_start, |ui| {
-                                primary_button_icon(ui, IconKind::Play, "开始实时采集")
+                                primary_button_icon(ui, IconKind::Play, "开始 ETW 深度追踪")
                             })
                             .inner
                             .clicked()
@@ -5393,11 +5522,11 @@ impl TraceLensApp {
                 ui,
                 IconKind::Sessions,
                 "暂无已存储会话",
-                "开始实时采集以创建真实的 ETW 追踪，或检查本地追踪存储。",
+                "开始 ETW 深度追踪以创建真实的事件记录，或检查本地追踪存储。性能指标请到系统监控页面开始监控。",
                 |ui| {
                     if ui
                         .add_enabled_ui(has_service, |ui| {
-                            primary_button_icon(ui, IconKind::Play, "开始实时采集")
+                            primary_button_icon(ui, IconKind::Play, "开始 ETW 深度追踪")
                         })
                         .inner
                         .clicked()
@@ -5697,7 +5826,7 @@ impl TraceLensApp {
         }
         if let Some(error) = &run.last_error {
             ui.add_space(6.0);
-            error_banner(ui, format!("采集器错误 · {error}"));
+            render_monitor_run_notice(ui, &run, error);
         }
 
         ui.add_space(12.0);
@@ -6240,7 +6369,7 @@ impl TraceLensApp {
             });
             if let Some(error) = &run.last_error {
                 ui.add_space(6.0);
-                error_banner(ui, format!("采集器错误 · {error}"));
+                render_monitor_run_notice(ui, &run, error);
             }
         } else {
             ui.horizontal_wrapped(|ui| {
@@ -7493,7 +7622,7 @@ impl TraceLensApp {
         }
         if let Some(error) = &run.last_error {
             ui.add_space(6.0);
-            error_banner(ui, format!("采集错误 · {error}"));
+            render_monitor_run_notice(ui, &run, error);
         }
 
         ui.add_space(8.0);
@@ -8893,6 +9022,7 @@ impl eframe::App for TraceLensApp {
             storage,
             "tracelens.ui",
             &UiPreferences {
+                schema_version: UI_PREFERENCES_SCHEMA_VERSION,
                 theme: ThemeSettings {
                     mode: self.theme,
                     accent_rgb: self.accent_rgb,
@@ -11235,6 +11365,25 @@ fn monitor_state_text(state: MonitorRunState) -> &'static str {
     }
 }
 
+fn render_monitor_run_notice(ui: &mut egui::Ui, run: &StoredMonitorRun, error: &str) {
+    if error.contains("metric queue is full") {
+        let activity = if run.state == MonitorRunState::Recording {
+            "采集任务仍在运行"
+        } else {
+            "采集任务已结束"
+        };
+        warning_banner(
+            ui,
+            format!(
+                "数据不完整 · SQLite 写入队列达到容量。{activity}，已保存 {} 条样本，丢弃 {} 条。降低采样频率或选择轻量监控可减少积压。",
+                run.sample_count, run.dropped_samples
+            ),
+        );
+    } else {
+        error_banner(ui, format!("采集错误 · {error}"));
+    }
+}
+
 fn small_stat(ui: &mut egui::Ui, label: &str, value: u64) {
     let palette = Palette::for_ui(ui);
     ui.add(Label::new(
@@ -11700,6 +11849,7 @@ mod tests {
     #[test]
     fn restored_preferences_are_deduplicated_and_limited_to_five_pages() {
         let preferences = super::UiPreferences {
+            schema_version: super::UI_PREFERENCES_SCHEMA_VERSION,
             theme: super::ThemeSettings::default(),
             page: Page::NetworkLab,
             recent_pages: vec![
@@ -11730,6 +11880,7 @@ mod tests {
     #[test]
     fn legacy_default_accent_migrates_to_ion_cyan() {
         let preferences = super::UiPreferences {
+            schema_version: super::UI_PREFERENCES_SCHEMA_VERSION,
             theme: super::ThemeSettings {
                 mode: ThemeMode::Dark,
                 accent_rgb: crate::theme::LEGACY_DEFAULT_ACCENT,
@@ -11755,6 +11906,7 @@ mod tests {
     #[test]
     fn ui_preferences_round_trip_theme_and_recent_pages() {
         let preferences = super::UiPreferences {
+            schema_version: super::UI_PREFERENCES_SCHEMA_VERSION,
             theme: super::ThemeSettings {
                 mode: ThemeMode::Light,
                 accent_rgb: [48, 190, 174],
@@ -11784,6 +11936,22 @@ mod tests {
             "旧偏好没有减少动态效果字段时应默认关闭"
         );
         assert_eq!(decoded.page, Page::Dashboard);
+        let migrated = decoded.normalized();
+        assert_eq!(migrated.theme.mode, ThemeMode::Light);
+        assert_eq!(
+            migrated.schema_version,
+            super::UI_PREFERENCES_SCHEMA_VERSION
+        );
+
+        let intentional_dark = super::UiPreferences {
+            theme: super::ThemeSettings {
+                mode: ThemeMode::Dark,
+                ..super::ThemeSettings::default()
+            },
+            ..super::UiPreferences::default()
+        }
+        .normalized();
+        assert_eq!(intentional_dark.theme.mode, ThemeMode::Dark);
 
         let enabled = super::UiPreferences {
             reduce_motion: true,
@@ -12882,6 +13050,18 @@ mod tests {
             .unwrap();
             let session = service
                 .create_session("Restored page test fixture")
+                .unwrap()
+                .recv()
+                .unwrap()
+                .unwrap();
+            let monitor_run = service
+                .create_monitor_run("Restored page monitor fixture")
+                .unwrap()
+                .recv()
+                .unwrap()
+                .unwrap();
+            service
+                .finish_monitor_run(monitor_run.run_id, MonitorRunState::Completed, None)
                 .unwrap()
                 .recv()
                 .unwrap()
